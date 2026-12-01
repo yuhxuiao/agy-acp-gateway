@@ -801,11 +801,24 @@ func (s *AcpProjectSession) awaitHelperFullMcpName() string {
 // configOptionTimeout bounds session/set_config_option. agy answers it locally in 1-5 ms
 // (probe 2026-11-11, P1), so a slow reply means the engine is wedged, not that the model is busy.
 var configOptionTimeout = 5 * time.Second
+var modelPinColdStartRetryDelay = 300 * time.Millisecond
+
+func isTransientColdStartModelPinErr(configID, expectedValue string, err error) bool {
+	if configID != "model" || err == nil || GetModel(expectedValue) == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	if !strings.Contains(lower, "-32602") {
+		return false
+	}
+	return strings.Contains(lower, "unknown model") || strings.Contains(lower, "model not found")
+}
 
 // setAndVerifySessionConfigOption requires a positive acknowledgement: agy returns the full
 // configOptions list whose entry for configID must carry currentValue == expectedValue.
-// Missing results, missing entries and mismatches all fail. Only transport errors are retried once;
-// -32602 (unknown model/tier, tier not offered for the model) fails immediately.
+// Missing results, missing entries and mismatches all fail. Transport errors are retried once;
+// -32602 fails immediately except for a single cold-start catalog sync retry when pinning an
+// active catalog model returns "unknown model".
 func setAndVerifySessionConfigOption(sessionID, configID, expectedValue string, timeout time.Duration) error {
 	return setAndVerifySessionConfigOptionWith(GlobalEngine, sessionID, configID, expectedValue, timeout)
 }
@@ -833,6 +846,12 @@ func setAndVerifySessionConfigOptionWithRaw(eng acp.Engine, sessionID, configID,
 			lastErr = err
 			var rpcErr *acpRPCError
 			if errors.As(err, &rpcErr) || strings.Contains(err.Error(), "-32602") {
+				if attempt == 0 && isTransientColdStartModelPinErr(configID, expectedValue, err) {
+					if d := modelPinColdStartRetryDelay; d > 0 {
+						time.Sleep(d)
+					}
+					continue
+				}
 				return nil, err
 			}
 			continue

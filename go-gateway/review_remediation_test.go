@@ -65,7 +65,7 @@ func TestReviewLiveModelSwitchMustBeConfirmed(t *testing.T) {
 			sid := "r1-" + tc.name
 			msgs := []map[string]any{{"role": "user", "content": "turn one"}}
 			code, out := reviewPost(t, baseURL, "/v1/messages", sid, reviewMessages("gemini-3.8-flash-low", msgs, nil))
-			if code != 200 || !strings.Contains(out, "model=gemini-3.8-flash tier=low") {
+			if code != 200 || !strings.Contains(out, "model=gemini-4-hydrogen tier=low") {
 				t.Fatalf("first turn: %d %s", code, out)
 			}
 			var first map[string]any
@@ -77,7 +77,7 @@ func TestReviewLiveModelSwitchMustBeConfirmed(t *testing.T) {
 			}
 			// The next request for the original model re-pins and continues on the same session.
 			code, out = reviewPost(t, baseURL, "/v1/messages", sid, reviewMessages("gemini-3.8-flash-low", msgs, nil))
-			if code != 200 || !strings.Contains(out, "model=gemini-3.8-flash tier=low turn=2") {
+			if code != 200 || !strings.Contains(out, "model=gemini-4-hydrogen tier=low turn=2") {
 				t.Fatalf("recovery turn: %d %s", code, out)
 			}
 		})
@@ -88,9 +88,9 @@ func TestReviewLiveModelSwitchMustBeConfirmed(t *testing.T) {
 func TestReviewNewSessionEmptyAckFailsClosed(t *testing.T) {
 	GlobalEngine.StopEngine()
 	defer GlobalEngine.StopEngine()
-	t.Setenv("FAKE_ACP_EMPTY_ACK_MODEL", "gemini-4-argon")
+	t.Setenv("FAKE_ACP_EMPTY_ACK_MODEL", "gemini-4-neon")
 	s := NewAcpProjectSession("empty-ack", "/tmp", "")
-	s.ModelID = "gemini-4-argon"
+	s.ModelID = "gemini-4-neon"
 	if err := s.ensureBooted(nil, "medium"); err == nil || s.SessionID != "" {
 		t.Fatalf("empty acknowledgement accepted: err=%v sid=%q", err, s.SessionID)
 	}
@@ -115,8 +115,8 @@ func TestReviewResumeRepinsModelAndTier(t *testing.T) {
 	defer cleanup()
 	sid := "p3-resume"
 	msgs := []map[string]any{{"role": "user", "content": "turn one"}}
-	code, out := reviewPost(t, baseURL, "/v1/messages", sid, reviewMessages("gemini-4-argon-low", msgs, nil))
-	if code != 200 || !strings.Contains(out, "model=gemini-4-argon tier=low") {
+	code, out := reviewPost(t, baseURL, "/v1/messages", sid, reviewMessages("gemini-4-neon-low", msgs, nil))
+	if code != 200 || !strings.Contains(out, "model=gemini-4-neon tier=low") {
 		t.Fatalf("first: %d %s", code, out)
 	}
 	// hibernate every worker, keeping resume state
@@ -126,8 +126,8 @@ func TestReviewResumeRepinsModelAndTier(t *testing.T) {
 		s.HibernateWorker("test_resume", false)
 	}
 	msgs = append(msgs, map[string]any{"role": "assistant", "content": first["content"]}, map[string]any{"role": "user", "content": "turn two"})
-	code, out = reviewPost(t, baseURL, "/v1/messages", sid, reviewMessages("gemini-4-argon-low", msgs, nil))
-	if code != 200 || !strings.Contains(out, "model=gemini-4-argon tier=low turn=2") {
+	code, out = reviewPost(t, baseURL, "/v1/messages", sid, reviewMessages("gemini-4-neon-low", msgs, nil))
+	if code != 200 || !strings.Contains(out, "model=gemini-4-neon tier=low turn=2") {
 		t.Fatalf("resumed turn must run on the pinned model and tier: %d %s", code, out)
 	}
 }

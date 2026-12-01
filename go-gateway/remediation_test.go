@@ -436,11 +436,11 @@ func TestLogAndCaptureRedaction(t *testing.T) {
 func TestSessionModelPinFailsClosed(t *testing.T) {
 	GlobalEngine.StopEngine()
 	defer GlobalEngine.StopEngine()
-	t.Setenv("FAKE_ACP_REJECT_MODEL", "gemini-4-argon")
+	t.Setenv("FAKE_ACP_REJECT_MODEL", "gemini-4-neon")
 	s := NewAcpProjectSession("model-pin-test", "/tmp", "")
-	s.ModelID = "gemini-4-argon"
+	s.ModelID = "gemini-4-neon"
 	err := s.ensureBooted(nil, "medium")
-	if err == nil || !strings.Contains(err.Error(), "gemini-4-argon") {
+	if err == nil || !strings.Contains(err.Error(), "gemini-4-neon") {
 		t.Fatalf("expected model pin failure, got %v", err)
 	}
 	if s.SessionID != "" {

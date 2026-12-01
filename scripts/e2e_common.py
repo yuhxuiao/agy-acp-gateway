@@ -2,7 +2,7 @@
 
 Fake mode (default) only talks to an instance proven by a receipt to run the fake ACP binary
 (see scripts/fake_instance.py and agy_upgrade.gateway_instance). Live mode is limited to one
-model, gemini-3.8-flash-low, must be requested explicitly, and refuses the main 18890 instance
+model, gemini-4-hydrogen-low, must be requested explicitly, and refuses the main 18890 instance
 unless --allow-main-instance is given. Every scenario returns {"ok": bool, ...}; callers exit
 non-zero when any scenario fails.
 """
@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 
-LIVE_MODEL = "gemini-3.8-flash-low"
+LIVE_MODEL = "gemini-4-hydrogen-low"
 MAIN_PORTS = {18889, 18890, 18891}
 FAKE_OK_RE = re.compile(r"FAKE_OK model=(\S+) tier=(\S+) turn=(\d+)")
 SYS = "Primary working directory: /tmp"
@@ -224,10 +224,10 @@ def _anthropic_turn(port, sid, model, msgs, tools=True):
 
 
 def scenario_model_switch(port, mode, model):
-    """Fake: one conversation switches Flash -> Carbon -> Argon(high) -> Sonnet and must keep its session.
-    Live: a single Flash turn (no switching under the single-model authorization)."""
+    """Fake: one conversation switches Hydrogen(low) -> Carbon -> Neon(xhigh) -> Hydrogen(xhigh) -> Opus(high) -> Sonnet and must keep its session.
+    Live: a single Hydrogen-low turn (no switching under the single-model authorization)."""
     sid = f"e2e-switch-{time.time_ns()}"
-    plan = ["gemini-3.8-flash-low", "gemini-4-carbon", "gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh", "gemini-4-argon-high", "claude-sonnet-5-5"] if mode == "fake" else [model]
+    plan = ["gemini-4-hydrogen-low", "gemini-4-carbon", "gemini-4-neon-xhigh", "gemini-4-hydrogen-xhigh", "claude-opus-5-5-high", "claude-sonnet-5-5"] if mode == "fake" else [model]
     msgs, turns, ok = [], [], True
     for i, name in enumerate(plan, 1):
         msgs.append({"role": "user", "content": f"Turn {i}: reply only OK{i}."})
@@ -255,8 +255,8 @@ def scenario_model_switch(port, mode, model):
 def scenario_protocols(port, mode, model):
     """OpenAI chat/Responses and Gemini v1beta, non-stream and stream, must report and execute the requested model."""
     fake = mode == "fake"
-    cases = [("chat", False, "gemini-4-carbon"), ("responses", False, "gemini-3.8-flash"), ("gemini", False, "gemini-4-carbon"),
-             ("chat", True, "gemini-4-carbon"), ("responses", True, "gemini-3.8-flash-low"), ("gemini", True, "gemini-4-hydrogen-xhigh")] if fake else \
+    cases = [("chat", False, "gemini-4-carbon"), ("responses", False, "gemini-4-hydrogen"), ("gemini", False, "gemini-4-carbon"),
+             ("chat", True, "gemini-4-carbon"), ("responses", True, "gemini-4-hydrogen-low"), ("gemini", True, "gemini-4-hydrogen-xhigh")] if fake else \
             [("chat", False, model), ("responses", False, model)]
     rows, ok = [], True
     for kind, stream, name in cases:
@@ -323,19 +323,19 @@ TIER_CASES = [
     ("anthropic budget 32000", "/v1/messages", {"model": "claude-sonnet-5-5", "max_tokens": 40000, "thinking": {"type": "enabled", "budget_tokens": 32000}}, "high"),
     ("anthropic budget 2048", "/v1/messages", {"model": "claude-sonnet-5-5", "max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 2048}}, "low"),
     ("anthropic no thinking", "/v1/messages", {"model": "claude-sonnet-5-5", "max_tokens": 1000}, "medium"),
-    ("openai reasoning_effort=xhigh", "/v1/chat/completions", {"model": "gemini-3.8-flash", "reasoning_effort": "xhigh"}, "high"),
+    ("openai reasoning_effort=xhigh", "/v1/chat/completions", {"model": "gemini-4-carbon", "reasoning_effort": "xhigh"}, "high"),
     ("hydrogen reasoning_effort=xhigh", "/v1/chat/completions", {"model": "gemini-4-hydrogen", "reasoning_effort": "xhigh"}, "xhigh"),
     ("neon reasoning_effort=xhigh", "/v1/chat/completions", {"model": "gemini-4-neon", "reasoning_effort": "xhigh"}, "xhigh"),
     ("hydrogen output_config.effort=max", "/v1/messages", {"model": "gemini-4-hydrogen", "max_tokens": 1000, "output_config": {"effort": "max"}}, "xhigh"),
     ("neon output_config.effort=max", "/v1/messages", {"model": "gemini-4-neon", "max_tokens": 1000, "output_config": {"effort": "max"}}, "xhigh"),
-    ("responses effort=minimal", "/v1/responses", {"model": "gemini-3.8-flash", "reasoning": {"effort": "minimal"}}, "low"),
-    ("suffix -high, effort=low wins", "/v1/chat/completions", {"model": "gemini-3.8-flash-high", "reasoning_effort": "low"}, "low"),
+    ("responses effort=minimal", "/v1/responses", {"model": "gemini-4-hydrogen", "reasoning": {"effort": "minimal"}}, "low"),
+    ("suffix -high, effort=low wins", "/v1/chat/completions", {"model": "gemini-4-hydrogen-high", "reasoning_effort": "low"}, "low"),
     ("gemini v1beta thinkingLevel=XHIGH", "/v1beta/models/gemini-4-hydrogen:generateContent",
      {"generationConfig": {"thinkingConfig": {"thinkingLevel": "THINKING_LEVEL_XHIGH"}}}, "xhigh"),
-    ("gemini v1beta thinkingBudget=0", "/v1beta/models/gemini-3.8-flash-high:generateContent",
+    ("gemini v1beta thinkingBudget=0", "/v1beta/models/gemini-4-hydrogen-high:generateContent",
      {"generationConfig": {"thinkingConfig": {"thinkingBudget": 0}}}, "low"),
 ]
-LIVE_TIER_CASES = [("live flash low", "/v1/responses", {"model": LIVE_MODEL}, "low")]
+LIVE_TIER_CASES = [("live hydrogen low", "/v1/responses", {"model": LIVE_MODEL}, "low")]
 
 
 def session_new_tier(log, sid, wait=3.0):

@@ -121,7 +121,7 @@ func TestResolveRequestedModelAndThinkingTier(t *testing.T) {
 		wantTier string
 	}{
 		{"claude-sonnet-4-5", nil, "gemini-4-carbon", "medium"},
-		{"gemini-4-argon-high", nil, "gemini-4-argon", "high"},
+		{"gemini-4-argon-high", nil, "gemini-4-carbon", "high"},
 		{"gemini-4-carbon", nil, "gemini-4-carbon", "medium"},
 		{"gemini-4-carbon-low", nil, "gemini-4-carbon", "low"},
 		{"gemini-4-carbon-xhigh", nil, "gemini-4-carbon", "high"},
@@ -135,13 +135,13 @@ func TestResolveRequestedModelAndThinkingTier(t *testing.T) {
 		{"gemini-4-hydrogen-xhigh", nil, "gemini-4-hydrogen", "xhigh"},
 		{"hydrogen", map[string]any{"reasoning_effort": "xhigh"}, "gemini-4-hydrogen", "xhigh"},
 		{"gemini-4-hydrogen", map[string]any{"output_config": map[string]any{"effort": "max"}}, "gemini-4-hydrogen", "xhigh"},
-		{"gemini-4-pro", nil, "gemini-4-argon", "medium"},
+		{"gemini-4-pro", nil, "gemini-4-carbon", "medium"},
 		{"claude-opus-5-5", map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": 32000}}, "claude-opus-5-5", "high"},
 		{"claude-sonnet-5-5", map[string]any{"thinking": map[string]any{"type": "enabled", "budget_tokens": 2048}}, "claude-sonnet-5-5", "low"},
-		{"gemini-3.8-flash", map[string]any{"reasoning_effort": "xhigh"}, "gemini-3.8-flash", "high"},
-		{"gpt-oss-120b", map[string]any{"reasoning_effort": "high"}, "gpt-oss-120b-medium", "medium"},
-		{"gpt-oss", nil, "gpt-oss-120b-medium", "medium"},
-		{"gpt-oss-120b-medium", map[string]any{"reasoning_effort": "low"}, "gpt-oss-120b-medium", "medium"},
+		{"gemini-3.8-flash", map[string]any{"reasoning_effort": "xhigh"}, "gemini-4-hydrogen", "xhigh"},
+		{"gpt-oss-120b", map[string]any{"reasoning_effort": "high"}, "gemini-4-hydrogen", "high"},
+		{"gpt-oss", nil, "gemini-4-hydrogen", "medium"},
+		{"gpt-oss-120b-medium", map[string]any{"reasoning_effort": "low"}, "gemini-4-hydrogen", "low"},
 		{"gemini-pro-orchestrator", nil, "gemini-pro-orchestrator", "high"},
 		{"gemini-pro-orchestrator-low", nil, "gemini-pro-orchestrator", "high"},
 		{"gemini-pro-orchestrator-neon", map[string]any{"reasoning_effort": "low"}, "gemini-pro-orchestrator-neon", "high"},
@@ -157,24 +157,25 @@ func TestResolveRequestedModelAndThinkingTier(t *testing.T) {
 }
 
 func TestGptOssActiveAndRetiredFlashWorkerHistoryOnly(t *testing.T) {
-	if m := GetModel("gpt-oss-120b-medium"); m == nil || m.FixedTier != "medium" {
-		t.Fatalf("expected gpt-oss-120b-medium to be active/routable with fixed tier medium, got %+v", m)
+	retiredIDs := map[string]bool{
+		"gpt-oss-120b-medium":     true,
+		"gemini-3.8-flash":        true,
+		"gemini-4-argon":          true,
+		"gemini-flash-worker-agy": true,
 	}
-	foundGptOss := false
 	for _, m := range ListModelsForAPI() {
 		id, _ := m["id"].(string)
-		if id == "gpt-oss-120b-medium" {
-			foundGptOss = true
-		}
-		if id == "gemini-flash-worker-agy" {
-			t.Fatal("retired gemini-flash-worker-agy should not be listed in /v1/models")
+		if retiredIDs[id] {
+			t.Fatalf("retired %s should not be listed in /v1/models", id)
 		}
 	}
-	if !foundGptOss {
-		t.Fatal("gpt-oss-120b-medium missing from /v1/models")
-	}
-	if GetModel("gemini-flash-worker-agy") != nil {
-		t.Fatal("retired gemini-flash-worker-agy must not be routable")
+	for id := range retiredIDs {
+		if GetModel(id) != nil {
+			t.Fatalf("retired %s must not be returned by GetModel", id)
+		}
+		if GetModelOrRetired(id) == nil {
+			t.Fatalf("retired %s must remain available via GetModelOrRetired for historical pricing", id)
+		}
 	}
 	if m, tier := ModelFromEnum(342); m.ID != "gpt-oss-120b-medium" || tier != "medium" {
 		t.Fatalf("GPT-OSS enum lost: %s/%s", m.ID, tier)
@@ -188,18 +189,18 @@ func TestGptOssActiveAndRetiredFlashWorkerHistoryOnly(t *testing.T) {
 	if m, tier := ModelFromEnum(1322); m.ID != "gemini-3.8-flash" || tier != "high" {
 		t.Fatalf("gemini-3.8-flash-tiered enum 1322 lost: %s/%s", m.ID, tier)
 	}
+	if m, tier := ModelFromEnum(1417); m.ID != "gemini-4-argon" || tier != "high" {
+		t.Fatalf("gemini-4-argon enum 1417 lost: %s/%s", m.ID, tier)
+	}
 }
 
 func TestListModelsForAPICanonicalOnly(t *testing.T) {
 	want := []string{
 		"gemini-4-carbon",
 		"gemini-4-neon",
-		"gemini-4-argon",
 		"gemini-4-hydrogen",
-		"gemini-3.8-flash",
 		"claude-opus-5-5",
 		"claude-sonnet-5-5",
-		"gpt-oss-120b-medium",
 		"gemini-pro-orchestrator",
 		"gemini-pro-orchestrator-neon",
 		"gemini-pro-orchestrator-argon",
@@ -248,9 +249,9 @@ func TestModelFromEnumNeon(t *testing.T) {
 }
 
 func TestPriceUsageTiers(t *testing.T) {
-	// Gemini 4 Argon/Carbon: official flat introductory price ($2 in / $0.10 cached / $10 out per 1M) at any context size
+	// Gemini 4 Argon (retired historical) / Carbon (active): official flat introductory price ($2 in / $0.10 cached / $10 out per 1M) at any context size
 	for _, id := range []string{"gemini-4-argon", "gemini-4-carbon"} {
-		m := GetModel(id)
+		m := GetModelOrRetired(id)
 		for _, cr := range []int{100000, 500000} {
 			p := PriceUsage(m, 100000, cr, 1000, 0, 0)
 			want := (100000*2.0 + float64(cr)*0.10 + 1000*10.0) / 1e6
@@ -281,7 +282,7 @@ func TestPriceUsageTiers(t *testing.T) {
 		{"gemini-4-argon", 289745, 0, 5, 0.00289768}, // no long-context premium
 	}
 	for _, c := range gemini {
-		got := PriceUsage(GetModel(c.id), c.in, c.cr, c.out, 0, 0).CostUsd
+		got := PriceUsage(GetModelOrRetired(c.id), c.in, c.cr, c.out, 0, 0).CostUsd
 		want := c.fraction * DefaultGeminiPricing.Cap5hUsd
 		if math.Abs(got-want)/want > 0.02 {
 			t.Errorf("%s in=%d cr=%d out=%d: cost %.6f, measured %.6f", c.id, c.in, c.cr, c.out, got, want)

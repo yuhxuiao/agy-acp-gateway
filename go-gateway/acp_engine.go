@@ -299,6 +299,7 @@ type SharedAcpEngine struct {
 	capsMu           sync.RWMutex
 	caps             acpCapabilities
 	mu               sync.Mutex
+	modeStopMu       sync.Mutex
 	cmd              *exec.Cmd
 	startedBin       string
 	startedHome      string
@@ -381,6 +382,103 @@ func (e *SharedAcpEngine) ActiveAgentMode() string {
 		}
 	}
 	return effectiveAgyAgentMode()
+}
+
+func (e *SharedAcpEngine) hasSessionListeners() bool {
+	if e == nil {
+		return false
+	}
+	hasAny := false
+	e.sessionListeners.Range(func(_, _ any) bool {
+		hasAny = true
+		return false
+	})
+	return hasAny
+}
+
+func (e *SharedAcpEngine) hasPendingRPCs() bool {
+	if e == nil {
+		return false
+	}
+	hasAny := false
+	e.pending.Range(func(_, _ any) bool {
+		hasAny = true
+		return false
+	})
+	return hasAny
+}
+
+// ModeSwitchPending reports whether a live non-imagegen ACP engine was booted under a different
+// agent mode than effectiveAgyAgentMode() and is waiting to restart on the new mode.
+func (e *SharedAcpEngine) ModeSwitchPending() bool {
+	if e == nil || e.agentName == ImageGenAgentName {
+		return false
+	}
+	e.mu.Lock()
+	alive := e.cmd != nil && e.cmd.Process != nil
+	started := e.startedAgentMode
+	e.mu.Unlock()
+	if !alive || started == "" {
+		return false
+	}
+	return started != effectiveAgyAgentMode()
+}
+
+// StopIfAgentModeChanged stops the primary engine immediately if its booted agent mode differs from
+// effectiveAgyAgentMode() and there are 0 active session listeners, 0 pending RPCs, 0 in-flight
+// prompts, and 0 busy/spawning gateway sessions; otherwise returns pending=true so the engine
+// restarts safely once active work drains. Auxiliary engines (ws-media / ws-imagegen) are managed
+// under their own managers and are not stopped directly here.
+func (e *SharedAcpEngine) StopIfAgentModeChanged() (stopped bool, pending bool) {
+	if e == nil || e.auxiliary || e.agentName == ImageGenAgentName {
+		return false, false
+	}
+	e.modeStopMu.Lock()
+	defer e.modeStopMu.Unlock()
+	e.mu.Lock()
+	alive := e.cmd != nil && e.cmd.Process != nil
+	started := e.startedAgentMode
+	busyTransition := e.booting || e.stopping
+	e.mu.Unlock()
+	target := effectiveAgyAgentMode()
+	if !alive || started == "" || started == target {
+		return false, false
+	}
+	if busyTransition || e.hasSessionListeners() || e.hasPendingRPCs() || promptsInFlightCount() > 0 {
+		return false, true
+	}
+	if gs := activeGatewayPool.Load(); gs != nil && gs.engine() == e {
+		gs.workerAdmitMu.Lock()
+		if !e.ModeSwitchPending() {
+			gs.workerAdmitMu.Unlock()
+			return false, false
+		}
+		if e.IsBooting() || e.hasSessionListeners() || e.hasPendingRPCs() || promptsInFlightCount() > 0 || gs.hasBusyOrSpawningSessions() {
+			gs.workerAdmitMu.Unlock()
+			return false, true
+		}
+		e.StopEngine()
+		gs.workerAdmitMu.Unlock()
+	} else {
+		e.StopEngine()
+	}
+	if e.ModeSwitchPending() {
+		return false, true
+	}
+	// Now that the previous engine has stopped, it is safe to sync PureApiHome hooks/settings
+	// for the target mode (e.g., removing hooks.json after a default -> custom switch).
+	EnsurePureApiHomeForMode(effectiveAgyAgentMode())
+	publishEngineInfo()
+	return true, false
+}
+
+// WaitModeSwitchIdle waits for any in-flight StopIfAgentModeChanged drain goroutine to finish.
+func (e *SharedAcpEngine) WaitModeSwitchIdle() {
+	if e == nil {
+		return
+	}
+	e.modeStopMu.Lock()
+	e.modeStopMu.Unlock()
 }
 
 func (e *SharedAcpEngine) IsBooting() bool {
@@ -484,7 +582,7 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	}
 	isImageGen := agentName == ImageGenAgentName
 	isMediaRelay := agentName == MediaRelayAgentName
-	mainMode := resolveEffectiveAgentMode(snap.AgyAcpAgentMode, PatchedAgyBin)
+	mainMode := effectiveAgyAgentMode()
 	effectiveMode := mainMode
 	if isImageGen {
 		// ws-imagegen uses a dedicated image quota pool (#1680) and requires --agent ws-imagegen.
@@ -492,7 +590,12 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 		// must continue reflecting mainMode and never be deleted when ws-imagegen starts.
 		effectiveMode = AgentModeCustom
 	}
-	EnsurePureApiHomeForMode(mainMode)
+	pureHomeMode := mainMode
+	if (isImageGen || isMediaRelay) && GlobalEngine != nil && GlobalEngine.IsAlive() && GlobalEngine.ActiveAgentMode() == AgentModeDefault {
+		// Never strip PureApiHome/config/hooks.json while a live default-mode main engine is still draining.
+		pureHomeMode = AgentModeDefault
+	}
+	EnsurePureApiHomeForMode(pureHomeMode)
 	geminiDir := PureApiHome
 	procCwd := DefaultCwd
 	if !isMediaRelay && !isImageGen && effectiveMode == AgentModeDefault {
@@ -1171,16 +1274,25 @@ func (e *SharedAcpEngine) UnregisterSession(sid string) {
 		return
 	}
 	e.sessionListeners.Delete(sid)
+	if !e.auxiliary && !e.hasSessionListeners() && !e.hasPendingRPCs() && promptsInFlightCount() == 0 && e.ModeSwitchPending() {
+		go func() {
+			_, _ = e.StopIfAgentModeChanged()
+		}()
+	}
+}
+
+func (e *SharedAcpEngine) UnregisterListener(sid string) {
+	e.UnregisterSession(sid)
 }
 
 func (e *SharedAcpEngine) CloseSession(sid string) error {
 	if sid == "" || !e.IsAlive() {
-		e.sessionListeners.Delete(sid)
+		e.UnregisterSession(sid)
 		return nil
 	}
 	_, err := e.RPC("session/close", map[string]any{"sessionId": sid}, 10*time.Second)
 	if isBenignCloseSessionErr(err) {
-		e.sessionListeners.Delete(sid)
+		e.UnregisterSession(sid)
 		return nil
 	}
 	return err

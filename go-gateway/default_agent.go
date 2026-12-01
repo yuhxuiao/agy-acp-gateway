@@ -81,7 +81,52 @@ var (
 	skillYamlNameRe = regexp.MustCompile(`(?m)^name:\s*["']?([A-Za-z0-9_.-]+)["']?\s*$`)
 
 	defaultAgentFSmu sync.Mutex
+
+	runtimeAgentModeMu       sync.RWMutex
+	runtimeAgentModeOverride string
 )
+
+// parseAgentModeChoice validates an explicit runtime/dashboard agent mode choice
+// ("", "auto", "custom", or "default") and returns "" for auto/empty, AgentModeCustom, or AgentModeDefault.
+func parseAgentModeChoice(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", AgentModeAuto:
+		return "", true
+	case AgentModeCustom:
+		return AgentModeCustom, true
+	case AgentModeDefault:
+		return AgentModeDefault, true
+	default:
+		return "", false
+	}
+}
+
+// SetRuntimeAgentModeOverride sets or clears the thread-safe runtime ACP agent mode override.
+// "" or "auto" clears the override; "custom" sets AgentModeCustom; "default" sets AgentModeDefault.
+func SetRuntimeAgentModeOverride(mode string) {
+	norm, ok := parseAgentModeChoice(mode)
+	if !ok {
+		switch normalizeAgentModeConfig(mode) {
+		case AgentModeCustom:
+			norm = AgentModeCustom
+		case AgentModeDefault:
+			norm = AgentModeDefault
+		default:
+			norm = ""
+		}
+	}
+	runtimeAgentModeMu.Lock()
+	runtimeAgentModeOverride = norm
+	runtimeAgentModeMu.Unlock()
+}
+
+// GetRuntimeAgentModeOverride returns the active runtime ACP agent mode override ("", "custom", or "default").
+func GetRuntimeAgentModeOverride() string {
+	runtimeAgentModeMu.RLock()
+	ov := runtimeAgentModeOverride
+	runtimeAgentModeMu.RUnlock()
+	return ov
+}
 
 // normalizeAgentModeConfig normalizes AGY_ACP_AGENT_MODE into "auto", "custom", or "default".
 func normalizeAgentModeConfig(raw string) string {
@@ -141,38 +186,87 @@ func isAgyVersionAtLeast(ver string, wantMaj, wantMin, wantPat int) bool {
 
 // resolveAgentModeForVersion resolves the effective runtime agent mode ("custom" or "default")
 // from the configured AGY_ACP_AGENT_MODE and a parsed or raw agy semver string.
-// Under "auto", agy <= 1.5.16 uses "custom" (--agent ws-bridge) and agy >= 1.5.17 uses "default" (1x).
-func resolveAgentModeForVersion(configuredMode, ver string) string {
+// Under "auto" (default), all agy versions use "custom" (--agent ws-bridge) for clean context
+// and 1x billing; operators can switch to "default" live via the dashboard or AGY_ACP_AGENT_MODE=default.
+func resolveAgentModeForVersion(configuredMode, _ string) string {
 	switch normalizeAgentModeConfig(configuredMode) {
-	case AgentModeCustom:
-		return AgentModeCustom
 	case AgentModeDefault:
 		return AgentModeDefault
 	default:
-		if isAgyVersionAtLeast(ver, 1, 5, 17) {
-			return AgentModeDefault
-		}
 		return AgentModeCustom
 	}
 }
 
 // resolveEffectiveAgentMode resolves the effective runtime agent mode ("custom" or "default")
 // from the configured AGY_ACP_AGENT_MODE and the target agy binary semver.
-// Under "auto", agy <= 1.5.16 uses "custom" (--agent ws-bridge) and agy >= 1.5.17 uses "default" (1x).
-func resolveEffectiveAgentMode(configuredMode, binPath string) string {
+// Under "auto" (default), all agy versions resolve to "custom" (--agent ws-bridge).
+func resolveEffectiveAgentMode(configuredMode, _ string) string {
 	switch normalizeAgentModeConfig(configuredMode) {
-	case AgentModeCustom:
-		return AgentModeCustom
 	case AgentModeDefault:
 		return AgentModeDefault
 	default:
-		return resolveAgentModeForVersion(configuredMode, detectAgySemver(binPath))
+		return AgentModeCustom
 	}
 }
 
-func effectiveAgyAgentMode() string {
+// effectiveAgentModeMeta returns the effective runtime agent mode ("custom" or "default"),
+// the configured mode ("custom", "default", or "auto"), and the source ("runtime", "env", or "default").
+func effectiveAgentModeMeta() (effectiveMode, configuredMode, source string) {
+	if ov := GetRuntimeAgentModeOverride(); ov != "" {
+		return ov, ov, "runtime"
+	}
 	cfg := gwcfg.Current()
-	return resolveEffectiveAgentMode(cfg.AgyAcpAgentMode, PatchedAgyBin)
+	cfgMode := normalizeAgentModeConfig(cfg.AgyAcpAgentMode)
+	eff := resolveEffectiveAgentMode(cfgMode, PatchedAgyBin)
+	if cfgMode != AgentModeAuto {
+		return eff, cfgMode, "env"
+	}
+	return eff, AgentModeAuto, "default"
+}
+
+func effectiveAgyAgentMode() string {
+	eff, _, _ := effectiveAgentModeMeta()
+	return eff
+}
+
+// ApplyRuntimeAgentMode updates the runtime ACP agent mode override, hibernates idle warm
+// sessions when a live engine's mode differs, stops idle main/media engines (or marks a pending
+// switch until active sessions drain), syncs PureApiHome hooks/settings without removing hooks
+// while a default-mode engine is still running, and logs AGENT_MODE_SWITCHED.
+func ApplyRuntimeAgentMode(mode string) (effectiveMode string, stoppedEngine bool, pendingSwitch bool) {
+	prevEff := effectiveAgyAgentMode()
+	SetRuntimeAgentModeOverride(mode)
+	eff, cfgMode, src := effectiveAgentModeMeta()
+	if eff == AgentModeDefault {
+		// Strictly additive: ensure PreToolUse hooks.json exists before any default-mode session starts.
+		EnsurePureApiHomeForMode(AgentModeDefault)
+	}
+	wasModePending := GlobalEngine != nil && GlobalEngine.ModeSwitchPending()
+	if gs := activeGatewayPool.Load(); gs != nil {
+		gs.prepareAgentModeSwitch()
+	}
+	if GlobalEngine != nil {
+		stoppedEngine, pendingSwitch = GlobalEngine.StopIfAgentModeChanged()
+		if !stoppedEngine && !pendingSwitch && wasModePending && !GlobalEngine.IsAlive() {
+			stoppedEngine = true
+		}
+	}
+	StopMediaRelayEngineIfModeChanged()
+	if eff != AgentModeDefault {
+		// Only remove PureApiHome/config/hooks.json once no default-mode main engine remains alive.
+		if GlobalEngine == nil || !GlobalEngine.IsAlive() || GlobalEngine.ActiveAgentMode() != AgentModeDefault {
+			EnsurePureApiHomeForMode(eff)
+		}
+	}
+	LogEvent("AGENT_MODE_SWITCHED", fmt.Sprintf("Runtime ACP agent mode set to %s (config=%s, source=%s)", eff, cfgMode, src), map[string]any{
+		"prevAgentMode": prevEff,
+		"agentMode":     eff,
+		"configMode":    cfgMode,
+		"source":        src,
+		"stoppedEngine": stoppedEngine,
+		"pendingSwitch": pendingSwitch,
+	})
+	return eff, stoppedEngine, pendingSwitch
 }
 
 func buildPreToolUseHookCommandForOS(goos, exePath string, isMedia bool) string {

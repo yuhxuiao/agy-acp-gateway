@@ -611,6 +611,28 @@
     background: var(--surface-pure); color: var(--ink); font-weight: 600;
     box-shadow: var(--sh-keycap);
   }
+  .agent-mode-ctrl {
+    display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: none;
+  }
+  .agent-mode-lbl {
+    font-size: 12px; font-weight: 500; color: var(--ink-3); user-select: none;
+  }
+  .seg.mode-seg {
+    padding: 2px; border-radius: var(--r-sm); border-color: var(--line-2);
+  }
+  .seg.mode-seg button {
+    height: 26px; padding: 0 9px; border-radius: 6px; font-size: 12px;
+  }
+  .seg.mode-seg button:disabled {
+    opacity: 0.56; cursor: wait; pointer-events: none;
+  }
+  .pool-ctrl-bar .seg.mode-seg { padding: 2px; }
+  .pool-ctrl-bar .seg.mode-seg button { height: 22px; padding: 0 8px; font-size: 11.5px; border-radius: 5px; }
+  .mode-pending-hint {
+    display: inline-flex; align-items: center; gap: 3px; font-size: 11px; font-weight: 500;
+    padding: 1.5px 7px; border-radius: var(--r-xs);
+    color: var(--warn); background: var(--warn-soft); border: 1px solid rgba(163, 95, 11, 0.3);
+  }
   .cli-select {
     height: 32px; padding: 0 28px 0 11px; border-radius: var(--r-sm); border: 1px solid var(--line-2);
     background: var(--surface-pure) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%235b5f6a' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 9px center;
@@ -1082,7 +1104,7 @@
     .stats { border-left: 0; }
     .stat:first-child { padding-left: 0; }
   }
-  @media (max-width: 1080px) {
+  @media (max-width: 1180px) {
     .top { flex-wrap: wrap; }
     .status { flex-wrap: wrap; justify-content: flex-start; }
   }
@@ -1197,6 +1219,13 @@
     </div>
     <div class="status">
       <span class="pill" title="活跃驻留会话与最近刷新时间"><span class="dot" id="live-dot"></span><span id="live-txt">就绪</span><span class="pill-sep"></span><span class="mono" id="sync-time">--</span></span>
+      <div class="agent-mode-ctrl" id="top-agent-mode">
+        <span class="agent-mode-lbl" title="切换 agy 引擎上下文模式: 自定义纯净 (ws-bridge) 或 官方默认 Agent">运行模式</span>
+        <div class="seg mode-seg" data-agent-mode-seg="top" role="group" aria-label="运行模式">
+          <button type="button" value="custom" data-set-agent-mode="custom" class="on" aria-pressed="true" title="使用 --agent ws-bridge 纯净上下文, 无默认提示词开销 (默认 1x)">自定义纯净</button>
+          <button type="button" value="default" data-set-agent-mode="default" aria-pressed="false" title="使用官方默认 Agent + PreToolUse 钩子护栏, 若官方重启自定义 Agent 限流或倍增计费可一键切换">官方默认</button>
+        </div>
+      </div>
       <button class="btn" id="acc-btn" onclick="openAccModal()" title="管理隔离账号、代理与渠道分组"><span data-ic="waypoints"></span><span id="acc-btn-txt">账号</span></button>
       <button class="btn" id="auto-btn" onclick="toggleAuto()" title="暂停或恢复自动轮询刷新"><span data-ic="pause" id="auto-ic"></span><span id="auto-txt">自动</span></button>
       <button class="btn solid" id="sync-btn" onclick="syncQuota()" title="立即强制刷新官方额度"><span data-ic="refresh-cw"></span>同步</button>
@@ -1740,26 +1769,60 @@ const leftShort = (iso) => {
   if (h > 0) return h + 'h' + m + 'm';
   return Math.max(1, m) + 'm';
 };
+const MODEL_CATALOG = [
+  { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', family: 'gemini', quotaGroup: 'gemini' },
+  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', family: 'gemini', quotaGroup: 'gemini' },
+  { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', family: 'gemini', quotaGroup: 'gemini' },
+  { id: 'gemini-pro-orchestrator', label: 'Gemini Pro Orchestrator', family: 'gemini', quotaGroup: 'gemini' },
+  { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Pro Orchestrator Neon', family: 'gemini', quotaGroup: 'gemini' },
+  { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Pro Orchestrator Argon', family: 'gemini', quotaGroup: 'gemini' },
+  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', family: 'claude', quotaGroup: '3p' },
+  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', family: 'claude', quotaGroup: '3p' },
+  { id: 'gemini-3.1-flash-image', label: 'Gemini 3.1 Flash Image', family: 'gemini', quotaGroup: 'gemini', kind: 'image' },
+];
+const RETIRED_MODEL_IDS = new Set(['gemini-3.8-flash', 'gemini-4-argon', 'gpt-oss-120b-medium', 'gemini-flash-worker-agy']);
+const HISTORICAL_MODEL_META = {
+  'gemini-3.8-flash': { label: 'Gemini 3.8 Flash', family: 'gemini', color: 'var(--gem)', quotaGroup: 'gemini' },
+  'gemini-4-argon': { label: 'Gemini 4 Argon', family: 'gemini', color: 'var(--gem)', quotaGroup: 'gemini' },
+  'gpt-oss-120b-medium': { label: 'GPT-OSS 120B', family: 'gpt', color: 'var(--gpt)', quotaGroup: '3p' },
+  'gemini-flash-worker-agy': { label: 'Gemini Flash Worker (AGY)', family: 'gemini', color: 'var(--gem)', quotaGroup: 'gemini' },
+};
 const famOf = (id) => {
   const s = String(id || '').trim().toLowerCase().replace(/^models\//, '');
+  if (Object.hasOwn(HISTORICAL_MODEL_META, s) && HISTORICAL_MODEL_META[s].family) {
+    return HISTORICAL_MODEL_META[s].family;
+  }
   return /^claude/.test(s) ? 'claude' : /^gpt/.test(s) ? 'gpt' : /^gemini/.test(s) ? 'gemini' : 'other';
 };
 const modelFamilyOf = (family, id) => {
   const fk = String(family || '').trim().toLowerCase();
   return (fk && Object.hasOwn(FAM, fk)) ? fk : famOf(id);
 };
+function modelColorOf(family, id) {
+  const mid = String(id || '').trim().toLowerCase().replace(/^models\//, '');
+  if (!family && Object.hasOwn(HISTORICAL_MODEL_META, mid) && HISTORICAL_MODEL_META[mid].color) {
+    return HISTORICAL_MODEL_META[mid].color;
+  }
+  const fk = modelFamilyOf(family, id);
+  return (FAM[fk] || FAM.other).color;
+}
 function modelLabelOf(label, id) {
   const lbl = String(label || '').trim();
-  if (lbl) return lbl;
   const mid = String(id || '').trim();
-  if (!mid) return '--';
-  const low = mid.toLowerCase();
+  if (lbl && (!mid || lbl.toLowerCase() !== mid.toLowerCase())) return lbl;
+  if (!mid) return lbl || '--';
+  const low = mid.toLowerCase().replace(/^models\//, '');
   const gwModels = (state.data && state.data.gateway && Array.isArray(state.data.gateway.models)) ? state.data.gateway.models : [];
   const fromGw = gwModels.find(m => m && String(m.id || '').toLowerCase() === low);
   if (fromGw && fromGw.label) return String(fromGw.label);
   const fromCat = getAvailableModelCatalog().find(m => m && String(m.id || '').toLowerCase() === low);
   if (fromCat && fromCat.label) return String(fromCat.label);
-  return mid;
+  const fromStd = MODEL_CATALOG.find(m => m && String(m.id || '').toLowerCase() === low);
+  if (fromStd && fromStd.label) return String(fromStd.label);
+  if (Object.hasOwn(HISTORICAL_MODEL_META, low) && HISTORICAL_MODEL_META[low].label) {
+    return HISTORICAL_MODEL_META[low].label;
+  }
+  return lbl || mid;
 }
 const hitColor = (p) => p >= 95 ? 'var(--ok)' : p >= 60 ? 'var(--warn)' : p > 0 ? 'var(--bad)' : 'var(--ink-4)';
 const cwdBase = (p) => {
@@ -1839,8 +1902,8 @@ function buildPools() {
       <div class="pool-foot" id="f-${key}"></div>
       <div id="a-${key}"></div>
     </div>`;
-  document.getElementById('pool-gem').innerHTML = tpl('gem', 'Gemini 额度池', 'Neon · Carbon · Argon · Hydrogen · Flash · Orchestrator', 'var(--gem)');
-  document.getElementById('pool-3p').innerHTML = tpl('tp', 'Claude / 3P 额度池', 'Opus 5.5 · Sonnet 5.5 · GPT-OSS 120B', 'var(--cla)');
+  document.getElementById('pool-gem').innerHTML = tpl('gem', 'Gemini 额度池', 'Carbon · Neon · Hydrogen · Orchestrator · Flash Image', 'var(--gem)');
+  document.getElementById('pool-3p').innerHTML = tpl('tp', 'Claude / 3P 额度池', 'Opus 5.5 · Sonnet 5.5', 'var(--cla)');
 }
 
 const POOL_GAUGE_TXT = { loading: '同步中', error: '读取失败', not_enabled: '未开通' };
@@ -2316,14 +2379,20 @@ function resolveAccountGatewayInfo(item, rootData = null) {
     liveGw = rd.gateway;
   }
   const gw = (src.gateway && typeof src.gateway === 'object') ? src.gateway : (liveGw || {});
+  const upData = (src.primary && typeof up !== 'undefined' && up && up.data) ? up.data : null;
   const agyVersion = String(gw.agyVersion || src.agyVersion || (liveGw && liveGw.agyVersion) || '').trim();
   const rawAlive = gw.engineAlive !== undefined ? gw.engineAlive
     : (src.engineAlive !== undefined ? src.engineAlive : (liveGw ? liveGw.engineAlive : undefined));
   const engineAlive = rawAlive === undefined ? null : !!rawAlive;
   const binarySwitchPending = !!(gw.binarySwitchPending || src.binarySwitchPending || (liveGw && liveGw.binarySwitchPending));
-  const agentMode = String(gw.agentMode || src.agentMode || (liveGw && liveGw.agentMode) || '').trim().toLowerCase();
-  const agentModeConfig = String(gw.agentModeConfig || src.agentModeConfig || (liveGw && liveGw.agentModeConfig) || '').trim().toLowerCase();
-  return { agyVersion, engineAlive, binarySwitchPending, agentMode, agentModeConfig };
+  const rawModePending = gw.agentModeSwitchPending !== undefined ? gw.agentModeSwitchPending
+    : (src.agentModeSwitchPending !== undefined ? src.agentModeSwitchPending
+      : (liveGw && liveGw.agentModeSwitchPending !== undefined ? liveGw.agentModeSwitchPending
+        : (upData ? upData.agentModeSwitchPending : false)));
+  const agentModeSwitchPending = !!rawModePending;
+  const agentMode = String(gw.agentMode || src.agentMode || (liveGw && liveGw.agentMode) || (upData && upData.agentMode) || '').trim().toLowerCase();
+  const agentModeConfig = String(gw.agentModeTarget || gw.agentModeConfig || src.agentModeTarget || src.agentModeConfig || (liveGw && (liveGw.agentModeTarget || liveGw.agentModeConfig)) || (upData && (upData.agentModeTarget || upData.agentModeConfig)) || '').trim().toLowerCase();
+  return { agyVersion, engineAlive, binarySwitchPending, agentModeSwitchPending, agentMode, agentModeConfig };
 }
 
 function collectActiveAgyVersions(list, rootData = null) {
@@ -2369,7 +2438,6 @@ function isBlockedAgyVersion(ver, agentMode = '') {
     return true;
   }
   if (DEFAULT_BLOCKED_AGY_VERSIONS.has(v)) return true;
-  if (mode === 'custom' && parseAgySemverAtLeast(v, 1, 5, 17)) return true;
   return false;
 }
 
@@ -2378,25 +2446,28 @@ function buildAgyVersionBadgeHTML(gwInfo, isMixed = false, opts = {}) {
   const mode = String(gwInfo.agentMode || '').trim().toLowerCase();
   const modeCfg = String(gwInfo.agentModeConfig || '').trim().toLowerCase();
   const pending = !!gwInfo.binarySwitchPending;
+  const modePending = !opts.isDisabled && !!gwInfo.agentModeSwitchPending;
   const mixed = !!isMixed && !opts.isDisabled;
   const blocked = !opts.isDisabled && isBlockedAgyVersion(gwInfo.agyVersion, mode);
-  const warn = pending || mixed || blocked;
+  const warn = pending || modePending || mixed || blocked;
   const isDefault1x = !opts.isDisabled && mode === 'default';
-  if (!warn && !isDefault1x && !opts.alwaysShow) return '';
+  const isCustomMode = !opts.isDisabled && mode === 'custom';
+  if (!warn && !isDefault1x && !isCustomMode && !opts.alwaysShow) return '';
   const tipParts = ['agy 二进制版本: ' + gwInfo.agyVersion];
   if (isDefault1x) {
     tipParts.push('Default Agent 1x 模式' + (modeCfg ? ' (' + modeCfg + ')' : ''));
+  } else if (isCustomMode) {
+    tipParts.push('自定义纯净模式 (--agent ws-bridge, 1x)' + (modeCfg ? ' (' + modeCfg + ')' : ''));
   }
   if (blocked) {
-    const canonV = extractCanonicalAgySemver(gwInfo.agyVersion);
-    if (mode === 'custom' && parseAgySemverAtLeast(canonV, 1, 5, 17) && !DEFAULT_BLOCKED_AGY_VERSIONS.has(canonV)) {
-      tipParts.push('Custom 模式下触发 agy#1890 4x 扣额, 建议切换 AGY_ACP_AGENT_MODE=auto/default 或回退至 1.5.16');
-    } else {
-      tipParts.push('已知受限版本 (agy#1890 4x 扣额 / agy#1872), 建议升级至 1.5.19+ (Default 1x) 或回退至 1.5.16');
-    }
+    tipParts.push('已知受限版本 (agy#1890 4x 扣额 / agy#1872), 建议升级至 1.5.19+ 或回退至 1.5.16');
   }
   if (gwInfo.engineAlive === true) tipParts.push('引擎运行中');
   else if (gwInfo.engineAlive === false) tipParts.push('引擎空闲待命');
+  if (modePending) {
+    const targetLbl = modeCfg === 'default' ? '官方默认' : (modeCfg === 'custom' ? '自定义纯净' : '新模式');
+    tipParts.push('运行模式已切至' + targetLbl + ', 待当前活跃对话结束后生效');
+  }
   if (pending) tipParts.push('新版本已就绪, 待当前引擎空闲后热切换');
   if (mixed) {
     const allVers = Array.isArray(opts.allVersions) && opts.allVersions.length ? ' (' + opts.allVersions.join(', ') + ')' : '';
@@ -2405,12 +2476,19 @@ function buildAgyVersionBadgeHTML(gwInfo, isMixed = false, opts = {}) {
   if (!warn && isDefault1x) {
     return '<span class="pool-badge ver-pill" data-agent-mode="default" title="' + esc(tipParts.join(' · ')) + '">' + esc('agy ' + gwInfo.agyVersion + ' · Default 1x') + '</span>';
   }
+  if (!warn && isCustomMode) {
+    return '<span class="pool-badge ver-pill" data-agent-mode="custom" title="' + esc(tipParts.join(' · ')) + '">' + esc('agy ' + gwInfo.agyVersion + ' · Custom') + '</span>';
+  }
   const tags = [];
+  if (!blocked && isDefault1x) tags.push('Default 1x');
+  else if (!blocked && isCustomMode) tags.push('Custom');
   if (blocked) tags.push('受限版本');
+  if (modePending) tags.push('待空闲生效');
   if (pending) tags.push('待切换');
   if (mixed) tags.push('混跑');
   const label = 'agy ' + gwInfo.agyVersion + (tags.length ? ' · ' + tags.join('/') : '');
-  const modeAttr = isDefault1x ? ' data-agent-mode="default"' : '';
+  const modeAttr = (isDefault1x ? ' data-agent-mode="default"' : (isCustomMode ? ' data-agent-mode="custom"' : '')) +
+    (modePending ? ' data-mode-pending="1"' : '');
   return '<span class="pool-badge ver-pill' + (warn ? ' warn' : '') + '"' + modeAttr + ' title="' + esc(tipParts.join(' · ')) + '">' + esc(label) + '</span>';
 }
 
@@ -2834,6 +2912,141 @@ function mergedPoolCandidates(fallbackList) {
   return Array.isArray(fallbackList) ? fallbackList : [];
 }
 
+let agentModeSaving = false;
+function normalizeExplicitAgentMode(val) {
+  const m = String(val || '').trim().toLowerCase();
+  return (m === 'custom' || m === 'default') ? m : '';
+}
+function resolveDashboardAgentModeState(rootData = null) {
+  const rd = rootData || state.data || {};
+  const gw = (rd && rd.gateway) || {};
+  const upData = (typeof up !== 'undefined' && up && up.data) ? up.data : null;
+  const rdRouting = (rd && rd.poolRouting && rd.poolRouting.routing) || null;
+  const accRouting = (typeof accState !== 'undefined' && accState && accState.routing) ? accState.routing : null;
+  const runningMode = normalizeExplicitAgentMode(gw.agentMode)
+    || normalizeExplicitAgentMode(upData && upData.agentMode);
+  const cfgMode = normalizeExplicitAgentMode(gw.agentModeTarget)
+    || normalizeExplicitAgentMode(gw.agentModeConfig)
+    || normalizeExplicitAgentMode(rdRouting && rdRouting.acpAgentMode)
+    || normalizeExplicitAgentMode(upData && upData.agentModeTarget)
+    || normalizeExplicitAgentMode(upData && upData.agentModeConfig)
+    || normalizeExplicitAgentMode(accRouting && accRouting.acpAgentMode);
+  const anyInstPending = Array.isArray(rd && rd.instances) && rd.instances.some(inst => {
+    if (!inst) return false;
+    const sched = inst.schedState || (inst.disabled || inst.enabled === false ? 'disabled' : 'active');
+    if (sched === 'disabled') return false;
+    return !!((inst.gateway && inst.gateway.agentModeSwitchPending) || inst.agentModeSwitchPending);
+  });
+  const rawPending = gw.agentModeSwitchPending !== undefined
+    ? gw.agentModeSwitchPending
+    : (upData && upData.agentModeSwitchPending !== undefined ? upData.agentModeSwitchPending : false);
+  const pending = !!(rawPending || anyInstPending);
+  const selectedMode = (pending && cfgMode)
+    ? cfgMode
+    : (runningMode || cfgMode || 'custom');
+  return {
+    selectedMode,
+    runningMode: runningMode || selectedMode,
+    cfgMode,
+    pending,
+  };
+}
+function buildAgentModeToggleHTML(scopePrefix = 'top', rootData = null) {
+  const st = resolveDashboardAgentModeState(rootData);
+  const disAttr = agentModeSaving ? ' disabled' : '';
+  const busyAttr = agentModeSaving ? ' aria-busy="true"' : '';
+  const isCustom = st.selectedMode === 'custom';
+  const isDefault = st.selectedMode === 'default';
+  const customTip = '使用 --agent ws-bridge 纯净上下文, 无默认提示词开销 (默认 1x)';
+  const defaultTip = '使用官方默认 Agent + PreToolUse 钩子护栏, 若官方重启自定义 Agent 限流或倍增计费可一键切换';
+  const lblTip = '切换 agy 引擎上下文模式: 自定义纯净 (ws-bridge) 或 官方默认 Agent';
+  const pendingHTML = st.pending
+    ? '<span class="mode-pending-hint" title="已保存新运行模式, 当前活跃对话结束后自动热切换">待空闲生效</span>'
+    : '';
+  return '<span class="agent-mode-lbl" title="' + esc(lblTip) + '">运行模式</span>' +
+    '<div class="seg mode-seg" data-agent-mode-seg="' + esc(scopePrefix) + '" role="group" aria-label="运行模式"' + busyAttr + '>' +
+    '<button type="button" value="custom" data-set-agent-mode="custom" class="' + (isCustom ? 'on' : '') + '" aria-pressed="' + (isCustom ? 'true' : 'false') + '" title="' + esc(customTip) + '"' + disAttr + '>自定义纯净</button>' +
+    '<button type="button" value="default" data-set-agent-mode="default" class="' + (isDefault ? 'on' : '') + '" aria-pressed="' + (isDefault ? 'true' : 'false') + '" title="' + esc(defaultTip) + '"' + disAttr + '>官方默认</button>' +
+    '</div>' +
+    pendingHTML;
+}
+function renderAgentModeControls(rootData = null) {
+  setHTML('top-agent-mode', buildAgentModeToggleHTML('top', rootData));
+}
+async function setAgentMode(mode) {
+  const nextMode = normalizeExplicitAgentMode(mode);
+  if (!nextMode || agentModeSaving) return;
+  const cur = resolveDashboardAgentModeState(state.data);
+  if (!cur.pending && cur.selectedMode === nextMode && cur.runningMode === nextMode) return;
+  agentModeSaving = true;
+  domCache.delete('top-agent-mode');
+  domCache.delete('acc-pool-bar');
+  renderAgentModeControls(state.data);
+  const backdrop = document.getElementById('acc-backdrop');
+  if (backdrop && !backdrop.hidden && typeof accState !== 'undefined' && accState.tab === 'accounts') {
+    renderModalPoolBar(false);
+  }
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/accounts/agent-mode', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify({ mode: nextMode }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.ok === false) {
+      throw new Error(d.error || ('HTTP ' + r.status));
+    }
+    const appliedMode = normalizeExplicitAgentMode(d.mode || d.agentModeTarget || d.agentModeConfig || nextMode) || nextMode;
+    const isPending = !!(d.agentModeSwitchPending || d.pending);
+    const runningMode = normalizeExplicitAgentMode(d.agentMode) || (isPending ? cur.runningMode : appliedMode);
+    if (d.routing && typeof d.routing === 'object') {
+      if (typeof accState !== 'undefined') accState.routing = d.routing;
+      if (state.data && state.data.poolRouting) {
+        state.data.poolRouting.routing = d.routing;
+      }
+    } else if (typeof accState !== 'undefined' && accState.routing) {
+      accState.routing.acpAgentMode = appliedMode;
+      if (state.data && state.data.poolRouting && state.data.poolRouting.routing) {
+        state.data.poolRouting.routing.acpAgentMode = appliedMode;
+      }
+    }
+    if (state.data && state.data.gateway) {
+      state.data.gateway.agentMode = runningMode;
+      state.data.gateway.agentModeConfig = appliedMode;
+      state.data.gateway.agentModeTarget = appliedMode;
+      state.data.gateway.agentModeSwitchPending = isPending;
+    }
+    if (typeof up !== 'undefined' && up && up.data) {
+      up.data.agentMode = runningMode;
+      up.data.agentModeConfig = appliedMode;
+      up.data.agentModeTarget = appliedMode;
+      up.data.agentModeSwitchPending = isPending;
+    }
+    const modeLbl = appliedMode === 'default' ? '官方默认' : '自定义纯净';
+    showAccToast(isPending ? ('运行模式已切至 ' + modeLbl + '，待当前活跃对话结束后生效') : ('运行模式已切换为 ' + modeLbl));
+    domCache.delete('top-agent-mode');
+    domCache.delete('pool-ctrl-bar');
+    domCache.delete('acc-pool-bar');
+    await Promise.all([
+      load(false, false),
+      loadUpgrade(),
+      loadAccounts(),
+    ]);
+  } catch (e) {
+    showAccToast('切换运行模式失败: ' + (e && e.message ? e.message : String(e)), true);
+  } finally {
+    agentModeSaving = false;
+    domCache.delete('top-agent-mode');
+    domCache.delete('acc-pool-bar');
+    renderAgentModeControls(state.data);
+    const bd = document.getElementById('acc-backdrop');
+    if (bd && !bd.hidden && typeof accState !== 'undefined' && accState.tab === 'accounts') {
+      renderModalPoolBar(false);
+    }
+  }
+}
+
 function buildPoolCtrlBarHTML(routing, poolStats, candidates, scopePrefix) {
   const r = routing || {};
   const ps = poolStats || {};
@@ -2886,8 +3099,12 @@ function buildPoolCtrlBarHTML(routing, poolStats, candidates, scopePrefix) {
     ? ('自定义 5 小时工具安全检查上限: ' + formatMonitorPresetHint(curPreset, r))
     : curPresetMeta.tip;
   const presetDisAttr = advRoutingSaving ? ' disabled' : '';
+  const modalModeCtrl = scopePrefix === 'modal'
+    ? '<div class="agent-mode-ctrl">' + buildAgentModeToggleHTML('modal') + '</div>'
+    : '';
 
   return '<div class="pool-ctrl-left">' +
+    modalModeCtrl +
     '<select class="cli-select" data-pool-strat="' + esc(scopePrefix) + '" aria-label="池路由策略" title="全局多账号调度策略">' + strategyOptionsHTML(curStrat, false) + '</select>' +
     (showActiveSel ? '<select class="cli-select" data-pool-active="' + esc(scopePrefix) + '" aria-label="首选账号" title="手动指定首选活跃账号">' + activeOpts + '</select>' : '') +
     '<select class="cli-select" data-pool-mon-preset="' + esc(scopePrefix) + '" aria-label="工具安全检查上限预设" title="' + esc(curPresetTip) + '"' + presetDisAttr + '>' + monitorPresetOptionsHTML(curPreset, true) + '</select>' +
@@ -3386,10 +3603,7 @@ function renderBanners(d, rootData = d) {
   const isCurrentBlocked = (upData && upData.currentVersionBlocked === true)
     || (!(upData && upData.currentVersionBlocked === false) && isBlockedAgyVersion(runningAgyVer, runningAgentMode));
   if (isCurrentBlocked) {
-    const canonRunVer = extractCanonicalAgySemver(runningAgyVer);
-    const defaultWarnMsg = (runningAgentMode === 'custom' && parseAgySemverAtLeast(canonRunVer, 1, 5, 17) && !DEFAULT_BLOCKED_AGY_VERSIONS.has(canonRunVer))
-      ? ('当前运行 agy ' + runningAgyVer + ' 处于 Custom 模式 (触发 agy#1890 4x 扣额), 建议切换 AGY_ACP_AGENT_MODE=auto/default 或回退至 1.5.16')
-      : ('当前运行 agy ' + runningAgyVer + ' 属于已知受限版本 (agy#1890 4x 扣额 / agy#1872), 建议升级至 1.5.19+ (Default 1x) 或回退至 1.5.16');
+    const defaultWarnMsg = '当前运行 agy ' + runningAgyVer + ' 属于已知受限版本 (agy#1890 4x 扣额 / agy#1872), 建议升级至 1.5.19+ 或回退至 1.5.16';
     const warnText = String((upData && upData.blockedVersionWarning) || '').trim() || defaultWarnMsg;
     parts.push('<div class="alert-strip canary" data-blocked-agy="1"><div class="lhs"><span class="ic-badge">' + svg('triangle-alert') + '</span>' +
       '<b>agy 受限版本告警</b>' + (runningAgyVer ? '<span class="route-chip">agy ' + esc(runningAgyVer) + '</span>' : '') +
@@ -3628,7 +3842,7 @@ function renderHero(d) {
 function renderModels(d) {
   const w = d.windows[state.win] || {};
   const defId = (d.gateway && d.gateway.defaultModel) || 'gemini-4-carbon';
-  const reg = (d.gateway && d.gateway.models) || [];
+  const reg = ((d.gateway && d.gateway.models) || []).filter(m => m && !RETIRED_MODEL_IDS.has(String(m.id || '').trim().toLowerCase()));
   const rows = (w.models || []).slice();
   for (const m of reg) if (!rows.find(r => r.modelId === m.id)) rows.push({ modelId: m.id, modelLabel: m.label, family: m.family, steps: 0, costUsd: 0 });
   const winTotalTok = Math.max(rows.reduce((s, r) => s + (r.rawIn || 0) + (r.rawCr || 0) + (r.outTok || 0), 0), 1);
@@ -3641,7 +3855,7 @@ function renderModels(d) {
 
   const renderLaneRow = (r) => {
     const famKey = modelFamilyOf(r.family, r.modelId);
-    const f = FAM[famKey] || FAM.other;
+    const laneColor = modelColorOf(r.family, r.modelId);
     const dispLabel = modelLabelOf(r.modelLabel, r.modelId);
     const labelTip = r.modelId && r.modelId !== dispLabel ? dispLabel + ' (' + r.modelId + ')' : dispLabel;
     const tiers = r.tiers ? Object.entries(r.tiers).sort((a, b) => b[1] - a[1]).map(([k]) => esc(Object.hasOwn(TIER, k) ? TIER[k] : k)).join('/') : '';
@@ -3670,7 +3884,7 @@ function renderModels(d) {
 
     return `<div class="lane ${r.steps ? '' : 'zero'}" data-fam="${esc(famKey)}">
       <div class="m-col">
-        <div class="mname"><span class="mdot" style="background:${f.color}"></span><b title="${esc(labelTip)}">${esc(dispLabel)}</b>${tiers ? '<span class="tag">' + tiers + '</span>' : ''}${isDef ? '<span class="tag def">默认</span>' : ''}</div>
+        <div class="mname"><span class="mdot" style="background:${laneColor}"></span><b title="${esc(labelTip)}">${esc(dispLabel)}</b>${tiers ? '<span class="tag">' + tiers + '</span>' : ''}${isDef ? '<span class="tag def">默认</span>' : ''}</div>
         ${canaryRoute}
       </div>
       <div class="tok-col">
@@ -3678,7 +3892,7 @@ function renderModels(d) {
           <span class="big">${r.steps ? unit(mTok) : '--'}</span>
           <span class="pct">${r.steps ? (sharePct >= 0.1 ? sharePct.toFixed(1) + '%' : '<0.1%') : ''}</span>
         </div>
-        <div class="share"><i style="width:${(mTok / maxTok * 100).toFixed(2)}%;background:${f.color}"></i></div>
+        <div class="share"><i style="width:${(mTok / maxTok * 100).toFixed(2)}%;background:${laneColor}"></i></div>
       </div>
       <div class="r big">${r.steps ? fmt(r.steps) : '--'}</div>
       <div class="l-stat">${r.steps ? '<div class="big" style="color:' + hitColor(r.hitRate) + '">' + r.hitRate + '%</div>' + steadyTxt : '<span class="dim">--</span>'}</div>
@@ -3804,7 +4018,7 @@ function renderSessions(d) {
   }
   const html = '<div class="sessions">' + list.map(s => {
     const famKey = modelFamilyOf(s.family, s.model);
-    const f = FAM[famKey] || FAM.other;
+    const sessColor = modelColorOf(s.family, s.model);
     const dispModel = modelLabelOf(s.modelLabel, s.model);
     const st = s.status === 'PARKED' ? ['parked', '等待工具'] : s.status === 'BUSY' ? ['busy', '推理中'] : ['idle', '空闲'];
     const shortId = shortSessTag(s.sessionId, s.convKey);
@@ -3841,7 +4055,7 @@ function renderSessions(d) {
       </div>
       ${subHTML}
       <div class="sess-model">
-        <span class="mtag" data-fam="${esc(famKey)}"><span class="mdot" style="background:${f.color}"></span><span>${esc(dispModel)}</span>${s.thoughtLevel ? '<span class="tier">' + esc(Object.hasOwn(TIER, s.thoughtLevel) ? TIER[s.thoughtLevel] : s.thoughtLevel) + '</span>' : ''}${s.pendingThoughtLevel && s.pendingThoughtLevel !== s.thoughtLevel ? '<span class="tier pending" title="当前工具挂起轮仍按原档位执行，下一轮新对话生效">下轮切 ' + esc(Object.hasOwn(TIER, s.pendingThoughtLevel) ? TIER[s.pendingThoughtLevel] : s.pendingThoughtLevel) + '</span>' : ''}${fbBadge}</span>
+        <span class="mtag" data-fam="${esc(famKey)}"><span class="mdot" style="background:${sessColor}"></span><span>${esc(dispModel)}</span>${s.thoughtLevel ? '<span class="tier">' + esc(Object.hasOwn(TIER, s.thoughtLevel) ? TIER[s.thoughtLevel] : s.thoughtLevel) + '</span>' : ''}${s.pendingThoughtLevel && s.pendingThoughtLevel !== s.thoughtLevel ? '<span class="tier pending" title="当前工具挂起轮仍按原档位执行，下一轮新对话生效">下轮切 ' + esc(Object.hasOwn(TIER, s.pendingThoughtLevel) ? TIER[s.pendingThoughtLevel] : s.pendingThoughtLevel) + '</span>' : ''}${fbBadge}</span>
       </div>
       <div class="sess-stats">
         <span>${svg('history')}#${fmt(s.turnsCount || 0)} 轮 · 复用 ${fmt(s.sessionReuses || 0)}${s.compactionRollovers ? ' · 压缩 ' + s.compactionRollovers : ''}</span>
@@ -3851,7 +4065,7 @@ function renderSessions(d) {
       ${s.servedMismatch && s.servedModel ? '<div class="sess-note canary" title="上游实际路由端点标识 (.1.19)，保持热会话观察">' + svg('git-compare') + '<span>灰度端点 · ' + esc(s.servedModel) + '</span></div>' : ''}
       ${s.status === 'PARKED' && parkedTools.length ? '<div class="sess-note tools">' + svg('terminal') + '<span>等待客户端工具: ' + esc(parkedTools.join(', ')) + '</span></div>' : ''}
       <div class="sess-foot">
-        <div class="ctx"><i style="width:${Math.min(100, s.contextPct || 0)}%;background:${f.color}"></i></div>
+        <div class="ctx"><i style="width:${Math.min(100, s.contextPct || 0)}%;background:${sessColor}"></i></div>
         <div class="ctx-cap"><span>上下文 ${unit(s.contextTokens)} / ${unit(s.contextWindow || 1048576)} (${(s.contextPct || 0).toFixed(1)}%)${(s.contextTokens || 0) >= 300000 ? '<span class="ctx-tag" title="高上下文状态仅作观测，不自动切换模型">300K+</span>' : (s.contextTokens || 0) >= 200000 ? '<span class="ctx-tag" title="长上下文状态仅作观测，不自动切换模型">200K+</span>' : ''}</span><span>${hhmm(s.lastUsedAt)}</span></div>
       </div>
     </div>`;
@@ -3910,10 +4124,10 @@ const REAL_CACHE_ISSUES = new Set(['zero', 'prefix_only', 'shrink', 'gap_ttl', '
 
 function mtag(label, id, tier, family) {
   const famKey = modelFamilyOf(family, id);
-  const f = FAM[famKey] || FAM.other;
+  const tagColor = modelColorOf(family, id);
   const dispLabel = modelLabelOf(label, id);
   const tip = id && id !== dispLabel ? dispLabel + ' (' + id + ')' : dispLabel;
-  return '<span class="mtag" data-fam="' + esc(famKey) + '" title="' + esc(tip) + '"><span class="mdot" style="background:' + f.color + '"></span>' + esc(dispLabel) +
+  return '<span class="mtag" data-fam="' + esc(famKey) + '" title="' + esc(tip) + '"><span class="mdot" style="background:' + tagColor + '"></span>' + esc(dispLabel) +
     (tier ? '<span class="tier">' + esc(Object.hasOwn(TIER, tier) ? TIER[tier] : tier) + '</span>' : '') + '</span>';
 }
 function hitCell(pct, miss) {
@@ -4187,6 +4401,7 @@ function renderTop(d, rootData = d) {
   const n = gw.activeSessionsCount || 0;
   document.getElementById('live-dot').className = 'dot' + (n ? '' : ' off');
   document.getElementById('live-txt').textContent = n ? n + ' 驻留' : '待命';
+  renderAgentModeControls(rootData);
   const defTag = document.getElementById('def-model-tag');
   if (defTag) {
     const defModel = (gw.models || []).find(m => m.id === gw.defaultModel);
@@ -4418,6 +4633,15 @@ document.getElementById('inst-seg').addEventListener('click', (e) => {
   if (!b) return;
   setInstanceView(b.dataset.inst);
 });
+const topAgentModeEl = document.getElementById('top-agent-mode');
+if (topAgentModeEl) {
+  topAgentModeEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-set-agent-mode]');
+    if (!btn || btn.disabled) return;
+    if (typeof btn.blur === 'function') btn.blur();
+    setAgentMode(btn.dataset.setAgentMode);
+  });
+}
 document.getElementById('pool-ctrl-bar').addEventListener('change', (e) => {
   const stratSel = e.target.closest('[data-pool-strat]');
   if (stratSel) {
@@ -4572,7 +4796,12 @@ async function loadUpgrade() {
     if (!r.ok) return;
     up.data = await r.json();
     renderUpgrade();
+    renderAgentModeControls(state.data);
     if (state.data) renderBanners(projectInstanceView(state.data), state.data);
+    const bd = document.getElementById('acc-backdrop');
+    if (bd && !bd.hidden && typeof accState !== 'undefined' && accState.tab === 'accounts') {
+      renderModalPoolBar(false);
+    }
   } catch (e) {}
 }
 function upRow(k, v, sub) { return '<div class="k">' + k + '</div><div class="v">' + v + (sub ? '<em>' + sub + '</em>' : '') + '</div>'; }
@@ -4597,7 +4826,7 @@ function renderUpgrade() {
     document.getElementById('up-note').textContent = curBlocked ? '受限版本' : '状态异常';
     let errHTML = '';
     if (curVer) errHTML += '<div class="up-rows">' + upRow('agy', esc(curVer), curBlocked ? '受限版本' : '') + '</div>';
-    if (curBlocked) errHTML += '<div class="up-msg bad">' + esc(blockedWarn || ('当前 agy ' + curVer + ' 属于受限版本，建议升级至 1.5.19+ (Default 1x) 或回退至 1.5.16')) + '</div>';
+    if (curBlocked) errHTML += '<div class="up-msg bad">' + esc(blockedWarn || ('当前 agy ' + curVer + ' 属于受限版本，建议升级至 1.5.19+ 或回退至 1.5.16')) + '</div>';
     if (checkErr) errHTML += '<div class="up-state">' + esc(checkErr) + '</div>';
     if (up.msg) errHTML += '<div class="up-msg ' + up.msg.cls + '">' + esc(up.msg.text) + '</div>';
     document.getElementById('up-body').innerHTML = errHTML;
@@ -4614,16 +4843,17 @@ function renderUpgrade() {
   const deferrals = Number((c && c.verifyDeferrals) || 0) || 0;
   const isVerifyDeferred = !!(c && (effState === 'verify_deferred' || (effState === 'waiting_idle' && deferrals > 0)));
   document.getElementById('up-note').textContent = (st.updatedAt ? '检查于 ' + hhmm(st.updatedAt) : '') +
-    (u.pendingSwitch ? ' · 待空闲切换' : (isVerifyDeferred ? ' · 待额度恢复验收' : (curBlocked ? ' · 当前版本受限' : '')));
+    (u.pendingSwitch ? ' · 待空闲切换' : (u.agentModeSwitchPending ? ' · 模式待空闲生效' : (isVerifyDeferred ? ' · 待额度恢复验收' : (curBlocked ? ' · 当前版本受限' : ''))));
   const cur = st.current || {};
   const running = ((u.engine || {}).running || '').split('/').slice(-2, -1)[0] || '';
   const modeLabel = u.agentMode === 'default' ? 'Default 1x' : (u.agentMode === 'custom' ? 'Custom' : '');
-  const modeSub = modeLabel ? (modeLabel + (u.agentModeConfig ? ' (' + u.agentModeConfig + ')' : '')) : '';
+  const modePendingTxt = u.agentModeSwitchPending ? ' · 待空闲生效' : '';
+  const modeSub = modeLabel ? (modeLabel + (u.agentModeConfig ? ' (' + u.agentModeConfig + ')' : '') + modePendingTxt) : '';
   let html = '<div class="up-rows">' + upRow('agy', esc(cur.agy || curVer || '--'), esc(running))
     + (modeSub ? upRow('模式', esc(modeSub)) : '')
     + upRow('网关', esc((cur.gateway || '--').slice(0, 12))) + '</div>';
   if (curBlocked) {
-    html += '<div class="up-msg bad">' + esc(blockedWarn || ('当前 agy ' + (curVer || cur.agy || '') + ' 属于受限版本，建议升级至 1.5.19+ (Default 1x) 或回退至 1.5.16')) + '</div>';
+    html += '<div class="up-msg bad">' + esc(blockedWarn || ('当前 agy ' + (curVer || cur.agy || '') + ' 属于受限版本，建议升级至 1.5.19+ 或回退至 1.5.16')) + '</div>';
   }
   if (c && effState !== 'applied') {
     const kindTxt = c.kind && Object.hasOwn(UP_KIND, c.kind) ? UP_KIND[c.kind] : (c.kind || '');
@@ -4876,6 +5106,7 @@ async function loadAccounts() {
       if (tabAccBtn) tabAccBtn.textContent = '账号槽位 (' + accState.accounts.length + ')';
       const tabGrpBtn = document.getElementById('acc-tab-groups-btn');
       if (tabGrpBtn) tabGrpBtn.textContent = '渠道分组池 (' + accState.groups.length + ')';
+      renderAgentModeControls(state.data);
       if (!document.getElementById('acc-backdrop').hidden) {
         renderModalPoolBar(false);
         renderAccountsList();
@@ -5692,22 +5923,10 @@ function renderGroupsList() {
 }
 
 function getAvailableModelCatalog() {
-  return (typeof accState !== 'undefined' && Array.isArray(accState.availableModels) && accState.availableModels.length)
-    ? accState.availableModels
-    : [
-        { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', family: 'gemini', quotaGroup: 'gemini' },
-        { id: 'gemini-4-neon', label: 'Gemini 4 Neon', family: 'gemini', quotaGroup: 'gemini' },
-        { id: 'gemini-4-argon', label: 'Gemini 4 Argon', family: 'gemini', quotaGroup: 'gemini' },
-        { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', family: 'gemini', quotaGroup: 'gemini' },
-        { id: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash', family: 'gemini', quotaGroup: 'gemini' },
-        { id: 'gemini-pro-orchestrator', label: 'Gemini Pro Orchestrator', family: 'gemini', quotaGroup: 'gemini' },
-        { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Pro Orchestrator Neon', family: 'gemini', quotaGroup: 'gemini' },
-        { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Pro Orchestrator Argon', family: 'gemini', quotaGroup: 'gemini' },
-        { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', family: 'claude', quotaGroup: '3p' },
-        { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', family: 'claude', quotaGroup: '3p' },
-        { id: 'gpt-oss-120b-medium', label: 'GPT-OSS 120B', family: 'gpt', quotaGroup: '3p' },
-        { id: 'gemini-3.1-flash-image', label: 'Gemini 3.1 Flash Image', family: 'gemini', quotaGroup: 'gemini', kind: 'image' },
-      ];
+  const fromApi = (typeof accState !== 'undefined' && Array.isArray(accState.availableModels) && accState.availableModels.length)
+    ? accState.availableModels.filter(m => m && !RETIRED_MODEL_IDS.has(String(m.id || '').trim().toLowerCase()))
+    : [];
+  return fromApi.length ? fromApi : MODEL_CATALOG;
 }
 
 function renderModelCheckboxes(avail, selectedSet) {
@@ -6318,6 +6537,14 @@ document.getElementById('acc-modal').addEventListener('click', (e) => {
   });
   if (clickedMore && e.target.closest('.acc-more-item')) {
     clickedMore.open = false;
+  }
+  const modeBtn = e.target.closest('[data-set-agent-mode]');
+  if (modeBtn) {
+    if (!modeBtn.disabled) {
+      if (typeof modeBtn.blur === 'function') modeBtn.blur();
+      setAgentMode(modeBtn.dataset.setAgentMode);
+    }
+    return;
   }
   const tabBtn = e.target.closest('[data-acc-tab]');
   if (tabBtn) { switchAccModalTab(tabBtn.dataset.accTab); return; }

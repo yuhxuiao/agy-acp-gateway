@@ -1,6 +1,6 @@
 """Zero-generation probe of real agy ACP: session/set_config_option ack shapes and MCP tools/list_changed handling.
 
-Never sends session/prompt unless --prompt is given (then one tiny gemini-3.8-flash/low prompt per phase).
+Never sends session/prompt unless --prompt is given (then one tiny gemini-4-hydrogen/low prompt per phase).
 Uses an isolated --gemini-dir under runtime/upgrades/probes/ holding only the agent plugin and a symlink to the
 existing login; never reads or prints the token. Does not touch the 18890/18892 instances. Holds the shared upgrade lock.
 Usage: python3 scripts/probe_config_ack.py [--prompt]
@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import agy_upgrade as U  # noqa: E402
 
-MODELS = ["gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "claude-sonnet-5-5", "claude-opus-5-5"]
+MODELS = ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon", "claude-sonnet-5-5", "claude-opus-5-5"]
 TOOLS_V1 = [{"name": "Read", "description": "Read a file. v1", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}}]
 TOOLS_V2 = [{"name": "Write", "description": "Write a file. v2", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}, "text": {"type": "string"}}}}]
 
@@ -210,7 +210,7 @@ def _main():
         for m in MODELS + [MODELS[2], "no-such-model"]:
             r = acp.rpc("session/set_config_option", {"sessionId": sid, "configId": "model", "value": m}, 45)
             r["result"] = summarize_cfg(r["result"]); step(r)
-        acp.rpc("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "gemini-3.8-flash"}, 45)
+        acp.rpc("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "gemini-4-hydrogen"}, 45)
         for v in ("low", "high", "no-such-level"):
             r = acp.rpc("session/set_config_option", {"sessionId": sid, "configId": "thought_level", "value": v}, 45)
             r["result"] = summarize_cfg(r["result"]); step(r)

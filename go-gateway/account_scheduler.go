@@ -62,10 +62,16 @@ type AccountPoolConfig struct {
 	MonitorSoftCapPro    int    `json:"monitorSoftCapPro,omitempty"`
 	MonitorDrainCapPro   int    `json:"monitorDrainCapPro,omitempty"`
 	MonitorHardCapPro    int    `json:"monitorHardCapPro,omitempty"`
+	AcpAgentMode         string `json:"acpAgentMode,omitempty"`
 }
 
 func (c AccountPoolConfig) Normalized() AccountPoolConfig {
 	out := c
+	if normMode, ok := parseAgentModeChoice(out.AcpAgentMode); ok {
+		out.AcpAgentMode = normMode
+	} else {
+		out.AcpAgentMode = ""
+	}
 	out.Strategy = normalizeRouteStrategy(out.Strategy)
 	out.ActiveAccountID = strings.ToLower(strings.TrimSpace(out.ActiveAccountID))
 	if out.ActiveAccountID != "" && !validAccountIDRe.MatchString(out.ActiveAccountID) {
@@ -2089,7 +2095,16 @@ func (am *AccountManager) UpdateRoutingConfig(in AccountPoolConfig) (AccountPool
 	if !isValidMonitorPreset(in.MonitorPreset) {
 		return AccountPoolConfig{}, fmt.Errorf("不支持的外审预设 %q", in.MonitorPreset)
 	}
+	if strings.TrimSpace(in.AcpAgentMode) != "" {
+		if _, ok := parseAgentModeChoice(in.AcpAgentMode); !ok {
+			return AccountPoolConfig{}, fmt.Errorf("不支持的运行模式 %q", in.AcpAgentMode)
+		}
+	}
 	am.mu.Lock()
+	prevAgentMode := am.routing.AcpAgentMode
+	if strings.TrimSpace(in.AcpAgentMode) == "" {
+		in.AcpAgentMode = prevAgentMode
+	}
 	if strings.EqualFold(strings.TrimSpace(in.MonitorPreset), MonitorPresetCustom) {
 		if in.MonitorSoftCapUltra <= 0 && am.routing.MonitorSoftCapUltra > 0 {
 			in.MonitorSoftCapUltra = am.routing.MonitorSoftCapUltra
@@ -2124,6 +2139,7 @@ func (am *AccountManager) UpdateRoutingConfig(in AccountPoolConfig) (AccountPool
 			return AccountPoolConfig{}, fmt.Errorf("指定的主路由账号 %q 不存在", norm.ActiveAccountID)
 		}
 	}
+	agentModeChanged := norm.AcpAgentMode != prevAgentMode
 	am.routing = norm
 	err := am.saveToDiskLocked()
 	am.mu.Unlock()
@@ -2132,6 +2148,10 @@ func (am *AccountManager) UpdateRoutingConfig(in AccountPoolConfig) (AccountPool
 	}
 	SetRuntimeMonitorPolicy(norm)
 	am.propagateMonitorPolicyToChildren(norm)
+	if agentModeChanged {
+		eff, _, _ := ApplyRuntimeAgentMode(norm.AcpAgentMode)
+		am.pushAgentModeToAllChildren(eff)
+	}
 	InvalidatePeerDashboardCache()
 	return norm, nil
 }

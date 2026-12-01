@@ -18,8 +18,8 @@ Subcommands:
           snapshot prefix comparison; aborts above --budget USD (measured quota weights).
 
 Examples:
-  scripts/probe_cache.py basic --run a=gemini-4-argon,low,30000,3;3;60;c5 --live
-  scripts/probe_cache.py resume --model gemini-3.8-flash --ctx-tokens 40000 --live
+  scripts/probe_cache.py basic --run a=gemini-4-neon,low,30000,3;3;60;c5 --live
+  scripts/probe_cache.py resume --model gemini-4-hydrogen --ctx-tokens 40000 --live
   scripts/probe_cache.py sticky --model gemini-4-carbon --ctx-tokens 150000 --turns 8 --budget 2.5 --live
 """
 import argparse
@@ -45,10 +45,10 @@ import quota_calibrate as Q  # noqa: E402
 
 ROOT = U.ROOT
 # (input, cached read, output) USD per 1M, measured quota weights (history/release-20261111-quota.md)
-PRICE = {"gemini-4-argon": (2.0, 0.10, 10.0), "gemini-4-carbon": (2.0, 0.10, 10.0), "gemini-4-neon": (1.0, 0.05, 5.0), "gemini-4-hydrogen": (0.50, 0.025, 2.50),
-         "gemini-3.8-flash": (0.25, 0.025, 1.25), "claude-sonnet-5-5": (2.0, 0.10, 10.0), "claude-opus-5-5": (4.0, 0.20, 20.0)}
-OTHER = {"gemini-4-argon": "gemini-3.8-flash", "gemini-4-carbon": "gemini-3.8-flash", "gemini-4-neon": "gemini-3.8-flash", "gemini-4-hydrogen": "gemini-3.8-flash",
-         "gemini-3.8-flash": "gemini-4-argon", "claude-sonnet-5-5": "claude-opus-5-5", "claude-opus-5-5": "claude-sonnet-5-5"}
+PRICE = {"gemini-4-carbon": (2.0, 0.10, 10.0), "gemini-4-neon": (1.0, 0.05, 5.0), "gemini-4-hydrogen": (0.50, 0.025, 2.50),
+         "claude-sonnet-5-5": (2.0, 0.10, 10.0), "claude-opus-5-5": (4.0, 0.20, 20.0)}
+OTHER = {"gemini-4-carbon": "gemini-4-hydrogen", "gemini-4-neon": "gemini-4-hydrogen", "gemini-4-hydrogen": "gemini-4-neon",
+         "claude-sonnet-5-5": "claude-opus-5-5", "claude-opus-5-5": "claude-sonnet-5-5"}
 WORDS = "alpha beta gamma delta kernel socket buffer packet router quota cache token stream session parser vector matrix".split()
 INIT = {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
         "clientInfo": {"name": "agy-acp-gateway", "version": "probe"}}
@@ -496,7 +496,7 @@ def build_parser():
     b.add_argument("--no-tools", action="store_true", help="gateway mode: send without tools / Claude Code session header")
     b.add_argument("--stagger", type=float, default=2.0, help="seconds between session starts")
     r = sub.add_parser("resume", parents=[common], help="sticky vs after close+resume")
-    r.add_argument("--model", default="gemini-3.8-flash", choices=sorted(PRICE))
+    r.add_argument("--model", default="gemini-4-hydrogen", choices=sorted(PRICE))
     r.add_argument("--tier", default="low")
     r.add_argument("--ctx-tokens", type=int, default=40000)
     r.add_argument("--gap", type=float, default=8.0, help="seconds between prompts")

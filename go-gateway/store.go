@@ -2406,7 +2406,7 @@ func normalizeScannedUsageStep(s *ParsedModelStep) {
 	if s.RawIn > 0 || s.RawCr > 0 || s.OutTok > 0 {
 		model, tier := ModelFromEnumOrServed(s.ModelEnum, s.ServedModel)
 		if model == UnknownModel && s.ModelID != "" && s.ModelID != "unknown" {
-			if byID := GetModel(s.ModelID); byID != nil {
+			if byID := GetModelOrRetired(s.ModelID); byID != nil {
 				model = byID
 			}
 		}
@@ -2657,7 +2657,7 @@ GROUP BY lower(session_id), model_enum, model_id, served_model, is_dsh_bridge, s
 		if rIn > 0 || rCr > 0 || outT > 0 {
 			model, _ := ModelFromEnumOrServed(modelEnum, servedModel)
 			if model == UnknownModel && modelID != "" && modelID != "unknown" {
-				if byID := GetModel(modelID); byID != nil {
+				if byID := GetModelOrRetired(modelID); byID != nil {
 					model = byID
 				}
 			}

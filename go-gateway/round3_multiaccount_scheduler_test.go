@@ -672,8 +672,8 @@ func TestRound3_SinglePrimaryDegradeOpenAfterLicense3501And200Recovery(t *testin
 	GlobalAccountManager = am
 
 	// Record a #3501 license error + 529 overload on single-account primary
-	am.RecordAccountOutcome("primary", "gemini-3.8-flash", http.StatusForbidden, "permission_error", "", "You do not have a valid license to use Gemini Code Assist. (#3501)")
-	am.RecordAccountOutcome("primary", "gemini-3.8-flash", 529, "overloaded_error", "", "529 overloaded")
+	am.RecordAccountOutcome("primary", "gemini-4-hydrogen", http.StatusForbidden, "permission_error", "", "You do not have a valid license to use Gemini Code Assist. (#3501)")
+	am.RecordAccountOutcome("primary", "gemini-4-hydrogen", 529, "overloaded_error", "", "529 overloaded")
 
 	hvErr := am.BuildAccountHealthView(AccountProfile{ID: "primary", Primary: true, Enabled: true}, true, 0, time.Now())
 	if hvErr.State != "auth_error" {
@@ -681,17 +681,17 @@ func TestRound3_SinglePrimaryDegradeOpenAfterLicense3501And200Recovery(t *testin
 	}
 
 	// Single-primary fast path AND full ResolveTargetAccountEx must NOT self-lockout with 503/429
-	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"gemini-3.8-flash","messages":[{"role":"user","content":"hi"}]}`))
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"gemini-4-hydrogen","messages":[{"role":"user","content":"hi"}]}`))
 	if id, fast := am.isSimpleSinglePrimary(req); !fast || id != "primary" {
 		t.Fatalf("expected single-primary fast path to stay open after #3501, got id=%q fast=%v", id, fast)
 	}
-	pick := am.ResolveTargetAccountEx(req, "gemini-3.8-flash", ResolveOptions{SessionKey: "hdr:s1"})
+	pick := am.ResolveTargetAccountEx(req, "gemini-4-hydrogen", ResolveOptions{SessionKey: "hdr:s1"})
 	if pick.DenyErr != nil || pick.Account.ID != "primary" {
 		t.Fatalf("expected ResolveTargetAccountEx to degrade-open on single-primary, got %+v", pick)
 	}
 
 	// A subsequent 200 OK upstream completion must clear authErrorUntil immediately
-	am.RecordAccountOutcome("primary", "gemini-3.8-flash", http.StatusOK, "", "", "")
+	am.RecordAccountOutcome("primary", "gemini-4-hydrogen", http.StatusOK, "", "", "")
 	hvOK := am.BuildAccountHealthView(AccountProfile{ID: "primary", Primary: true, Enabled: true}, true, 0, time.Now())
 	if hvOK.State != "healthy" || hvOK.CooldownSec != 0 {
 		t.Fatalf("expected 200 OK to clear auth_error and cooldown immediately, got %+v", hvOK)

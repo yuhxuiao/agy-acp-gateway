@@ -33,7 +33,7 @@ func TestRound2_SinglePassRoutingHintsAndFirstArrayElem(t *testing.T) {
 	// 1. Exact lowercase "model" + prompt_cache_key
 	r1 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"gemini-3.8-flash","prompt_cache_key":"k1","messages":[{"role":"user","content":"hi"}]}`))
 	m1, sk1, _, mal1, big1, err1 := extractRequestRoutingHints(r1)
-	if err1 != nil || mal1 || big1 || m1 != "gemini-3.8-flash" || sk1 != "pck:k1" {
+	if err1 != nil || mal1 || big1 || m1 != "gemini-4-hydrogen" || sk1 != "pck:k1" {
 		t.Fatalf("unexpected hints #1: model=%q sk=%q mal=%v big=%v err=%v", m1, sk1, mal1, big1, err1)
 	}
 

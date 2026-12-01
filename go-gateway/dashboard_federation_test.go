@@ -630,7 +630,7 @@ func TestSingleContainerAccountManagerRoutingOAuthAndAPI(t *testing.T) {
 		{ID: "primary", Primary: true, Enabled: true, DefaultModels: []string{"gemini-4-hydrogen", "gemini-4-carbon"}},
 		{ID: "acct-b", Primary: false, Enabled: true, DefaultModels: []string{"gemini-4-neon"}},
 	}, 1)
-	if !v1Migrated[0].AllowsModel("claude-opus-5-5") || !v1Migrated[0].AllowsModel("gemini-3.8-flash") || v1Migrated[0].AllowsModel("gemini-4-neon") {
+	if !v1Migrated[0].AllowsModel("claude-opus-5-5") || !v1Migrated[0].AllowsModel("gemini-4-hydrogen") || v1Migrated[0].AllowsModel("gemini-4-neon") {
 		t.Fatalf("expected v1->v2 migration to keep non-neon models on primary and exclude neon, got %+v", v1Migrated[0].AllowedModels)
 	}
 

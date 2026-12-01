@@ -89,23 +89,11 @@ func init() {
 			Pricing:       ModelPricing{InPerM: 1.0, CachedPerM: 0.05, OutPerM: 5.0},
 		},
 		{
-			ID: "gemini-4-argon", Label: "Gemini 4 Argon", Family: "gemini", QuotaGroup: "gemini",
-			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
-			Enums:   map[int]string{1417: "high", 1418: "medium", 1419: "low"},
-			Pricing: ModelPricing{InPerM: 2.0, CachedPerM: 0.10, OutPerM: 10.0},
-		},
-		{
 			ID: "gemini-4-hydrogen", Label: "Gemini 4 Hydrogen", Family: "gemini", QuotaGroup: "gemini",
 			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
 			Enums:         map[int]string{1525: "high", 1526: "medium", 1527: "low", 1528: "xhigh", 1530: "high", 1531: "xhigh"},
 			SupportsXHigh: true,
 			Pricing:       ModelPricing{InPerM: 0.50, CachedPerM: 0.025, OutPerM: 2.50},
-		},
-		{
-			ID: "gemini-3.8-flash", Label: "Gemini 3.8 Flash", Family: "gemini", QuotaGroup: "gemini",
-			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
-			Enums:   map[int]string{1318: "high", 1319: "medium", 1320: "low", 1322: "high"},
-			Pricing: ModelPricing{InPerM: 0.25, CachedPerM: 0.025, OutPerM: 1.25},
 		},
 		{
 			ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Family: "claude", QuotaGroup: "3p",
@@ -122,12 +110,6 @@ func init() {
 			Pricing: ModelPricing{
 				InPerM: 2.0, UncachedWritePerM: 2.50, CachedPerM: 0.10, OutPerM: 10.0,
 			},
-		},
-		{
-			ID: "gpt-oss-120b-medium", Label: "GPT-OSS 120B", Family: "gpt", QuotaGroup: "3p",
-			ContextWindow: 131072, TranscriptChars: 300000, MaxImages: 100,
-			Enums: map[int]string{342: "medium"}, FixedTier: "medium",
-			Pricing: ModelPricing{InPerM: 0.15, CachedPerM: 0.015, OutPerM: 0.60},
 		},
 		{
 			ID: "gemini-pro-orchestrator", Label: "Gemini Pro Orchestrator", Family: "gemini", QuotaGroup: "gemini",
@@ -154,6 +136,24 @@ func init() {
 			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
 			Enums:   map[int]string{1669: "medium"},
 			Pricing: ModelPricing{InPerM: 0.25, CachedPerM: 0.025, OutPerM: 1.25},
+		},
+		{
+			ID: "gemini-3.8-flash", Label: "Gemini 3.8 Flash", Family: "gemini", QuotaGroup: "gemini",
+			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
+			Enums:   map[int]string{1318: "high", 1319: "medium", 1320: "low", 1322: "high"},
+			Pricing: ModelPricing{InPerM: 0.25, CachedPerM: 0.025, OutPerM: 1.25},
+		},
+		{
+			ID: "gemini-4-argon", Label: "Gemini 4 Argon", Family: "gemini", QuotaGroup: "gemini",
+			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
+			Enums:   map[int]string{1417: "high", 1418: "medium", 1419: "low"},
+			Pricing: ModelPricing{InPerM: 2.0, CachedPerM: 0.10, OutPerM: 10.0},
+		},
+		{
+			ID: "gpt-oss-120b-medium", Label: "GPT-OSS 120B", Family: "gpt", QuotaGroup: "3p",
+			ContextWindow: 131072, TranscriptChars: 300000, MaxImages: 100,
+			Enums: map[int]string{342: "medium"}, FixedTier: "medium",
+			Pricing: ModelPricing{InPerM: 0.15, CachedPerM: 0.015, OutPerM: 0.60},
 		},
 	}
 	UnknownModel = &ModelInfo{
@@ -249,6 +249,18 @@ func GetModel(id string) *ModelInfo {
 	return nil
 }
 
+// GetModelOrRetired returns the active or retired ModelInfo for id (case-insensitive, stripping "models/").
+func GetModelOrRetired(id string) *ModelInfo {
+	clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "models/")
+	if m, ok := modelByID[clean]; ok {
+		return m
+	}
+	if m, ok := retiredByID[clean]; ok {
+		return m
+	}
+	return nil
+}
+
 // ModelOrDefault returns GetModel(id) or the active default model.
 func ModelOrDefault(id string) *ModelInfo {
 	if m := GetModel(id); m != nil {
@@ -303,7 +315,7 @@ func ModelFromEnumOrServed(e int, servedModel string) (*ModelInfo, string) {
 		}
 	}
 	if clean == "gemini-3.8-flash-tiered" {
-		if m, ok := modelByID["gemini-3.8-flash"]; ok {
+		if m, ok := retiredByID["gemini-3.8-flash"]; ok {
 			return m, "high"
 		}
 	}
@@ -382,7 +394,7 @@ func ResolveRequestedModel(requested string, body map[string]any) ModelSelection
 		case strings.HasPrefix(s, "gemini-pro-orchestrator"):
 			m = modelByID["gemini-pro-orchestrator"]
 		case strings.HasPrefix(s, "gpt-oss-120b") || s == "gpt-oss":
-			m = modelByID["gpt-oss-120b-medium"]
+			m = modelByID["gemini-4-hydrogen"]
 		case strings.HasPrefix(s, "gemini-4-carbon") || s == "carbon":
 			m = modelByID["gemini-4-carbon"]
 		case strings.HasPrefix(s, "gemini-4-neon") || s == "neon":
@@ -390,9 +402,9 @@ func ResolveRequestedModel(requested string, body map[string]any) ModelSelection
 		case strings.HasPrefix(s, "gemini-4-hydrogen") || s == "hydrogen":
 			m = modelByID["gemini-4-hydrogen"]
 		case strings.HasPrefix(s, "gemini-4") || s == "argon":
-			m = modelByID["gemini-4-argon"]
+			m = modelByID["gemini-4-carbon"]
 		case strings.HasPrefix(s, "gemini-3.8-flash") || strings.HasPrefix(s, "gemini-2.5-flash") || strings.HasPrefix(s, "gemini-3.0-flash") || strings.HasPrefix(s, "gemini-3-flash") || s == "gemini-flash":
-			m = modelByID["gemini-3.8-flash"]
+			m = modelByID["gemini-4-hydrogen"]
 		case strings.HasPrefix(s, "claude-opus-5") || s == "agy-opus":
 			m = modelByID["claude-opus-5-5"]
 		case strings.HasPrefix(s, "claude-sonnet-5") || s == "agy-sonnet":
@@ -402,7 +414,7 @@ func ResolveRequestedModel(requested string, body map[string]any) ModelSelection
 		case routeClaude && strings.Contains(s, "sonnet"):
 			m = modelByID["claude-sonnet-5-5"]
 		case routeClaude && strings.Contains(s, "haiku"):
-			m = modelByID["gemini-3.8-flash"]
+			m = modelByID["gemini-4-hydrogen"]
 		}
 	}
 	explicit := m != nil
@@ -558,6 +570,9 @@ type PricedUsage struct {
 
 // PriceUsage computes dollar quota cost and cache savings for a turn.
 func PriceUsage(m *ModelInfo, inTok, crTok, outTok, thTok, cwTok int) PricedUsage {
+	if m == nil {
+		return PricedUsage{}
+	}
 	p := m.Pricing
 	totalCtx := inTok + crTok
 	effInPerM := p.InPerM

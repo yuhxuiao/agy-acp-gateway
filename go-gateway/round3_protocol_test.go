@@ -774,7 +774,7 @@ func TestRound3UpstreamFeaturesP01P02P03P11P12P13AndOpt01To04(t *testing.T) {
 	if sel := ResolveRequestedModel("gemini-4-hydrogen-ultra", nil); sel.Model.ID != "gemini-4-hydrogen" || sel.Tier != "xhigh" {
 		t.Fatalf("UP-P0-2 gemini-4-hydrogen-ultra got %+v", sel)
 	}
-	if sel := ResolveRequestedModel("gemini-3.8-flash-minimal", nil); sel.Model.ID != "gemini-3.8-flash" || sel.Tier != "low" || !sel.ExplicitTier {
+	if sel := ResolveRequestedModel("gemini-3.8-flash-minimal", nil); sel.Model.ID != "gemini-4-hydrogen" || sel.Tier != "low" || !sel.ExplicitTier {
 		t.Fatalf("UP-P0-2 gemini-3.8-flash-minimal got %+v", sel)
 	}
 	if sel := ResolveRequestedModel("gemini-4-hydrogen", map[string]any{

@@ -39,6 +39,8 @@ func syncModelRegistryConfig(s *gwcfg.Snapshot) {
 
 func GetModel(id string) *ModelInfo { return protocol.GetModel(id) }
 
+func GetModelOrRetired(id string) *ModelInfo { return protocol.GetModelOrRetired(id) }
+
 func ModelOrDefault(id string) *ModelInfo { return protocol.ModelOrDefault(id) }
 
 func ModelFromEnum(e int) (*ModelInfo, string) { return protocol.ModelFromEnum(e) }

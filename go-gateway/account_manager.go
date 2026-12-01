@@ -2607,6 +2607,9 @@ func (am *AccountManager) Init() {
 	am.mu.Unlock()
 
 	SetRuntimeMonitorPolicy(routingSnap)
+	if !isChildAccountWorker() {
+		SetRuntimeAgentModeOverride(routingSnap.AcpAgentMode)
+	}
 
 	if !testing.Testing() && stateDir != "" {
 		LoadMonitorStateFromDir(stateDir)
@@ -2693,6 +2696,9 @@ func (am *AccountManager) loadFromDiskLocked() bool {
 	}
 	am.routing = f.Routing.Normalized()
 	SetRuntimeMonitorPolicy(am.routing)
+	if !isChildAccountWorker() {
+		SetRuntimeAgentModeOverride(am.routing.AcpAgentMode)
+	}
 	am.groups = normalizeGroupsListForSchema(f.Groups, f.Version)
 	am.accounts = normalizeAccountsList(f.Accounts, f.Version)
 	enabledCnt := 0
@@ -2709,16 +2715,26 @@ func normalizeGroupsList(in []AccountGroup) []AccountGroup {
 	return normalizeGroupsListForSchema(in, 4)
 }
 
-func migrateImageGenAllowlist(models []string) []string {
-	hasFlash, hasImg := false, false
-	for _, m := range models {
-		if m == imageGenOuterModel {
-			hasFlash = true
-		} else if m == imageGenServedModel {
-			hasImg = true
+func hasImageGenMigrationTriggerModel(models []string) bool {
+	for _, raw := range models {
+		low := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), "models/")
+		if low == imageGenOuterModel || low == "gemini-4-hydrogen" || low == "gemini-3.8-flash" {
+			return true
 		}
 	}
-	if hasFlash && !hasImg {
+	return false
+}
+
+func migrateImageGenAllowlist(models []string, rawSource []string) []string {
+	hasOuter := hasImageGenMigrationTriggerModel(models) || hasImageGenMigrationTriggerModel(rawSource)
+	hasImg := false
+	for _, m := range models {
+		if m == imageGenServedModel {
+			hasImg = true
+			break
+		}
+	}
+	if hasOuter && !hasImg {
 		return append(models, imageGenServedModel)
 	}
 	return models
@@ -2748,9 +2764,10 @@ func normalizeGroupsListForSchema(in []AccountGroup, schemaVer int) []AccountGro
 			g.BoundKeys = []string{}
 		}
 		if len(g.AllowedModels) > 0 {
-			g.AllowedModels = normalizeCanonicalModelList(g.AllowedModels)
+			rawModels := g.AllowedModels
+			g.AllowedModels = normalizeCanonicalModelList(rawModels)
 			if schemaVer < 4 {
-				g.AllowedModels = migrateImageGenAllowlist(g.AllowedModels)
+				g.AllowedModels = migrateImageGenAllowlist(g.AllowedModels, rawModels)
 			}
 		}
 		out = append(out, g)
@@ -2865,6 +2882,7 @@ func normalizeAccountsList(in []AccountProfile, schemaVer int) []AccountProfile 
 	}
 	for i := range out {
 		a := &out[i]
+		var rawSource []string
 		if a.AllowedModels == nil {
 			if schemaVer < 2 && a.Primary {
 				primSet := make([]string, 0, len(AgyModels))
@@ -2880,15 +2898,17 @@ func normalizeAccountsList(in []AccountProfile, schemaVer int) []AccountProfile 
 				}
 				a.AllowedModels = primSet
 			} else if len(a.DefaultModels) > 0 {
+				rawSource = a.DefaultModels
 				a.AllowedModels = normalizeCanonicalModelList(a.DefaultModels)
 			} else {
 				a.AllowedModels = []string{}
 			}
 		} else {
+			rawSource = a.AllowedModels
 			a.AllowedModels = normalizeCanonicalModelList(a.AllowedModels)
 		}
 		if schemaVer < 4 {
-			a.AllowedModels = migrateImageGenAllowlist(a.AllowedModels)
+			a.AllowedModels = migrateImageGenAllowlist(a.AllowedModels, rawSource)
 		}
 		a.DefaultModels = append([]string{}, a.AllowedModels...)
 	}
@@ -3240,7 +3260,8 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 			strings.HasPrefix(kv, "AGY_RESIN_HOST="),
 			strings.HasPrefix(kv, "AGY_ACCOUNT_PLAN_TIER_HINT="),
 			strings.HasPrefix(kv, "AGY_ACCOUNT_PLAN_TIER_OVERRIDE="),
-			strings.HasPrefix(kv, "AGY_IGNORE_BURN_ANOMALY="):
+			strings.HasPrefix(kv, "AGY_IGNORE_BURN_ANOMALY="),
+			strings.HasPrefix(kv, "AGY_ACP_AGENT_MODE="):
 			continue
 		}
 		env = append(env, kv)
@@ -3250,6 +3271,7 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 	}
 	env = append(env,
 		"AGY_CHILD_ACCOUNT_WORKER=1",
+		"AGY_ACP_AGENT_MODE="+effectiveAgyAgentMode(),
 		"GOGC="+hostGOGC,
 		"GOMEMLIMIT="+childMemLimit,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
@@ -3709,6 +3731,14 @@ func (am *AccountManager) pollAccountWorkerReady(acc AccountProfile, proc *accou
 	if dashPort > 0 {
 		ign := acc.IgnoreBurnAnomaly
 		am.pushMonitorPolicyToChild(acc.ID, dashPort, routingSnap, &ign)
+		syncMode := routingSnap.AcpAgentMode
+		if syncMode == "" {
+			syncMode = AgentModeAuto
+		}
+		go func(id string, port int, mode string) {
+			am.pushAgentModeToChild(id, port, mode)
+			InvalidatePeerDashboardCache()
+		}(acc.ID, dashPort, syncMode)
 	}
 }
 
@@ -4156,6 +4186,121 @@ func (am *AccountManager) propagateMonitorPolicyToChildren(cfg AccountPoolConfig
 	for _, tgt := range targets {
 		am.pushMonitorPolicyToChild(tgt.accountID, tgt.dashPort, cfg, nil)
 	}
+}
+
+// pushAgentModeToChild synchronously pushes the active ACP agent mode override to a child worker
+// via POST http://127.0.0.1:<dashPort>/api/internal/agent-mode and returns whether the child
+// reported a pending mode switch.
+func (am *AccountManager) pushAgentModeToChild(accountID string, dashPort int, mode string) (childPending bool) {
+	if am == nil || dashPort <= 0 {
+		return false
+	}
+	apiKey := am.childLoopbackCredential()
+	payload, err := json.Marshal(map[string]string{"mode": mode})
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	urlStr := fmt.Sprintf("http://127.0.0.1:%d/api/internal/agent-mode", dashPort)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(payload))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("x-api-key", apiKey)
+	}
+	resp, err := peerHTTPClient.Do(req)
+	if err != nil {
+		LogEvent("AGENT_MODE_PROPAGATE_ERR", "Failed to propagate ACP agent mode to child worker", map[string]any{
+			"accountId": accountID,
+			"mode":      mode,
+			"error":     gwcfg.RedactSecretsInString(err.Error()),
+		})
+		return false
+	}
+	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		LogEvent("AGENT_MODE_PROPAGATE_ERR", "Child worker rejected ACP agent mode sync", map[string]any{
+			"accountId": accountID,
+			"mode":      mode,
+			"status":    resp.StatusCode,
+			"body":      gwcfg.RedactSecretsInString(strings.TrimSpace(string(bodyBytes))),
+		})
+		return false
+	}
+	var parsed struct {
+		PendingSwitch          bool `json:"pendingSwitch"`
+		AgentModeSwitchPending bool `json:"agentModeSwitchPending"`
+	}
+	if json.Unmarshal(bodyBytes, &parsed) == nil {
+		return parsed.PendingSwitch || parsed.AgentModeSwitchPending
+	}
+	return false
+}
+
+// pushAgentModeToAllChildren pushes an updated ACP agent mode override to all running child
+// workers in parallel and waits for completion before returning whether any child is pending drain.
+func (am *AccountManager) pushAgentModeToAllChildren(mode string) bool {
+	if am == nil || isChildAccountWorker() {
+		return false
+	}
+	targets := am.listChildWorkerTargets()
+	if len(targets) == 0 {
+		return false
+	}
+	var (
+		wg         sync.WaitGroup
+		anyPending atomic.Bool
+	)
+	for _, tgt := range targets {
+		wg.Add(1)
+		go func(accID string, port int) {
+			defer wg.Done()
+			if am.pushAgentModeToChild(accID, port, mode) {
+				anyPending.Store(true)
+			}
+		}(tgt.accountID, tgt.dashPort)
+	}
+	wg.Wait()
+	return anyPending.Load()
+}
+
+// UpdateAgentMode validates ("", "auto", "custom", "default"), persists acpAgentMode in accounts.json,
+// applies the live runtime override on the primary gateway, and synchronously pushes the change to
+// all running child workers before invalidating the federated peer dashboard cache.
+func (am *AccountManager) UpdateAgentMode(mode string) (effectiveMode string, stoppedEngine bool, pendingSwitch bool, err error) {
+	norm, ok := parseAgentModeChoice(mode)
+	if !ok {
+		return "", false, false, fmt.Errorf("unsupported agent mode %q (expected auto, custom, or default)", mode)
+	}
+	am.ensureInitialized()
+	am.mu.Lock()
+	shouldSave := am.filePath != "" || !testing.Testing() || gwcfg.Current().AccountsFile != ""
+	if len(am.accounts) == 0 && shouldSave {
+		am.accounts = defaultSeededAccounts()
+	}
+	am.routing = am.routing.Normalized()
+	am.routing.AcpAgentMode = norm
+	if shouldSave {
+		err = am.saveToDiskLocked()
+	}
+	am.mu.Unlock()
+	if err != nil {
+		return "", false, false, err
+	}
+	effectiveMode, stoppedEngine, pendingSwitch = ApplyRuntimeAgentMode(norm)
+	pushMode := norm
+	if pushMode == "" {
+		pushMode = AgentModeAuto
+	}
+	if am.pushAgentModeToAllChildren(pushMode) {
+		pendingSwitch = true
+	}
+	InvalidatePeerDashboardCache()
+	return effectiveMode, stoppedEngine, pendingSwitch, nil
 }
 
 // RoutePickResult holds the resolved account, routing metadata, and lifecycle callbacks.

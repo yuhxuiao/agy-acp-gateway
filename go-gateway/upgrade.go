@@ -414,20 +414,11 @@ func blockedAgyVersionReasonForMode(ver, effectiveMode string) string {
 	if reason, ok := defaultAlwaysBlockedAgyVersions[v]; ok {
 		return reason
 	}
-	mode := strings.ToLower(strings.TrimSpace(effectiveMode))
-	if mode == "" || mode == AgentModeAuto {
-		mode = resolveAgentModeForVersion(cfg.AgyAcpAgentMode, v)
-	} else {
-		mode = normalizeAgentModeConfig(mode)
-	}
-	if mode == AgentModeCustom && isAgyVersionAtLeast(v, 1, 5, 17) {
-		return "agy#1890 (--agent 4x Gemini quota burn in custom mode; set AGY_ACP_AGENT_MODE=auto or default, or use 1.5.16)"
-	}
 	return ""
 }
 
 func blockedAgyVersionReason(ver string) string {
-	return blockedAgyVersionReasonForMode(ver, resolveAgentModeForVersion(gwcfg.Current().AgyAcpAgentMode, ver))
+	return blockedAgyVersionReasonForMode(ver, effectiveAgyAgentMode())
 }
 
 func detectRunningAgyVersion(engInfo map[string]any, raw map[string]any) string {
@@ -496,29 +487,32 @@ func BuildUpgradePayload() map[string]any {
 	out["lastCheckError"] = extractUpgradeLastCheckError(raw, st, err)
 	runningVer := detectRunningAgyVersion(engInfo, raw)
 	cfg := gwcfg.Current()
-	activeAgentMode := GlobalEngine.ActiveAgentMode()
-	modeForRunning := resolveAgentModeForVersion(cfg.AgyAcpAgentMode, runningVer)
-	if GlobalEngine.IsAlive() {
-		modeForRunning = activeAgentMode
+	effMode, cfgMode, modeSource := effectiveAgentModeMeta()
+	activeAgentMode := effMode
+	modeSwitchPending := false
+	if GlobalEngine != nil {
+		activeAgentMode = GlobalEngine.ActiveAgentMode()
+		modeSwitchPending = GlobalEngine.ModeSwitchPending()
 	}
-	blockedReason := blockedAgyVersionReasonForMode(runningVer, modeForRunning)
-	effectiveOutMode := activeAgentMode
-	if !GlobalEngine.IsAlive() && runningVer != "" {
-		effectiveOutMode = modeForRunning
+	if !isChildAccountWorker() && anyFederatedAgentModeSwitchPending() {
+		modeSwitchPending = true
 	}
+	blockedReason := blockedAgyVersionReasonForMode(runningVer, activeAgentMode)
 	out["currentAgyVersion"] = runningVer
-	out["agentMode"] = effectiveOutMode
-	out["agentModeConfig"] = normalizeAgentModeConfig(cfg.AgyAcpAgentMode)
+	out["agentMode"] = activeAgentMode
+	out["agentModeConfig"] = cfgMode
+	out["agentModeSource"] = modeSource
+	out["agentModeSwitchPending"] = modeSwitchPending
 	out["shadowBuiltinSkills"] = cfg.AgyAcpShadowBuiltinSkills
 	out["defaultAgent1xSupported"] = true
 	out["blockedVersionsDisabled"] = isBlockedVersionsDisabled(cfg)
 	out["alwaysBlockedVersions"] = []string{"1.5.17", "1.5.18"}
 	out["currentVersionBlocked"] = blockedReason != ""
 	if blockedReason != "" {
-		if modeForRunning == AgentModeDefault {
+		if activeAgentMode == AgentModeDefault {
 			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s（Default Agent 1x 模式已规避 #1890 4x 扣额，但仍存在 %s）；如需强制放行可设 AGY_BLOCKED_VERSIONS=none，或升级至 1.5.19+ / 回退至 1.5.16", runningVer, blockedReason)
 		} else {
-			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s 属于已知受限版本 (%s)，建议切换 AGY_ACP_AGENT_MODE=auto/default 或回退至 1.5.16", runningVer, blockedReason)
+			out["blockedVersionWarning"] = fmt.Sprintf("当前运行 agy %s 属于已知受限版本 (%s)，建议升级至 1.5.19+ 或回退至 1.5.16", runningVer, blockedReason)
 		}
 	} else {
 		out["blockedVersionWarning"] = ""
@@ -835,6 +829,37 @@ func (gs *GatewayServer) prepareBinarySwitch() {
 	if len(idle) > 0 {
 		LogEvent("ACP_BINARY_SWITCH_PENDING", "New agy binary detected; idle workers hibernated, engine restarts when all turns finish", map[string]any{
 			"hibernated": len(idle),
+		})
+	}
+}
+
+// prepareAgentModeSwitch hibernates every idle warm worker (keeping resume state) when a live
+// engine was booted under a different ACP agent mode than effectiveAgyAgentMode(), mirroring
+// prepareBinarySwitch so mode switches do not wait 180s for IdleWorkerTtl.
+func (gs *GatewayServer) prepareAgentModeSwitch() {
+	StopMediaRelayEngineIfModeChanged()
+	se, ok := gs.engine().(*SharedAcpEngine)
+	if !ok || se == nil || !se.ModeSwitchPending() {
+		return
+	}
+	gs.mu.RLock()
+	var idle []*AcpProjectSession
+	for _, s := range gs.sessions {
+		s.mu.Lock()
+		live := s.SessionID != ""
+		s.mu.Unlock()
+		if live && s.IsAvailableForNewTurn() {
+			idle = append(idle, s)
+		}
+	}
+	gs.mu.RUnlock()
+	for _, s := range idle {
+		s.HibernateWorker("acp_agent_mode_switch", false)
+	}
+	if len(idle) > 0 {
+		LogEvent("AGENT_MODE_SWITCH_PENDING", "Hibernated idle workers for runtime ACP agent mode switch", map[string]any{
+			"hibernated": len(idle),
+			"targetMode": effectiveAgyAgentMode(),
 		})
 	}
 }

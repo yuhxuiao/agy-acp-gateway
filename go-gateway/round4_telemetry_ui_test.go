@@ -543,25 +543,36 @@ vm.runInNewContext(code + '\n;this.__up = up;', ctx);
   assert.strictEqual(getEl('up-dot').hidden, true, '#up-dot must remain hidden on 1.5.19 + default without candidate');
 
   // 3) Secondary worker on 1.5.18 MUST still show blocked badge even when primary is 1.5.19 unblocked!
+  //    In v2.4.4, agy >= 1.5.19 is unblocked in both custom and default modes; only 1.5.17/1.5.18 remain blocked.
   assert.strictEqual(ctx.isBlockedAgyVersion('1.5.18', 'default'), true, 'Secondary worker 1.5.18 must remain blocked when primary 1.5.19 is unblocked');
-  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.19', 'custom'), true, '1.5.19 in custom mode must be marked blocked');
-  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.20', 'custom'), true, '1.5.20 in custom mode must be marked blocked');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.17', 'custom'), true, '1.5.17 in custom mode must remain blocked');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.18', 'custom'), true, '1.5.18 in custom mode must remain blocked');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.19', 'custom'), false, '1.5.19 in custom mode must be allowed in v2.4.4');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.20', 'custom'), false, '1.5.20 in custom mode must be allowed in v2.4.4');
   assert.strictEqual(ctx.isBlockedAgyVersion('1.5.20', 'default'), false, '1.5.20 in default mode must not be blocked');
   const sec18Badge = ctx.buildAgyVersionBadgeHTML({ agyVersion: '1.5.18', agentMode: 'default', agentModeConfig: 'auto', engineAlive: true }, true, { allVersions: ['1.5.19', '1.5.18'] });
   assert(sec18Badge.includes('ver-pill warn') && sec18Badge.includes('受限版本'), 'Secondary 1.5.18 badge missing warn/受限版本: ' + sec18Badge);
 
-  // 4) Custom mode on 1.5.19 renders blocked banner; blockedVersionsDisabled=true suppresses all
+  // 4) Custom mode on 1.5.19 does NOT render blocked banner, while 1.5.18 renders blocked banner; blockedVersionsDisabled=true suppresses all
   const custom19Payload = JSON.parse(JSON.stringify(samplePayload));
   custom19Payload.gateway.agyVersion = '1.5.19';
   custom19Payload.gateway.agentMode = 'custom';
   custom19Payload.gateway.agentModeConfig = 'custom';
   ctx.__up.data = null;
   ctx.render(custom19Payload, false);
-  assert(getEl('sys-banners').innerHTML.includes('data-blocked-agy="1"'), '1.5.19 + custom must render data-blocked-agy="1" banner');
+  assert(!getEl('sys-banners').innerHTML.includes('data-blocked-agy="1"'), '1.5.19 + custom must NOT render data-blocked-agy="1" banner in v2.4.4');
+
+  const custom18Payload = JSON.parse(JSON.stringify(samplePayload));
+  custom18Payload.gateway.agyVersion = '1.5.18';
+  custom18Payload.gateway.agentMode = 'custom';
+  custom18Payload.gateway.agentModeConfig = 'custom';
+  ctx.__up.data = null;
+  ctx.render(custom18Payload, false);
+  assert(getEl('sys-banners').innerHTML.includes('data-blocked-agy="1"'), '1.5.18 + custom must render data-blocked-agy="1" banner');
 
   ctx.__up.data = { blockedVersionsDisabled: true, currentVersionBlocked: false, currentAgyVersion: '1.5.18', agentMode: 'default' };
   assert.strictEqual(ctx.isBlockedAgyVersion('1.5.18', 'default'), false, 'blockedVersionsDisabled=true must unblock 1.5.18');
-  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.20', 'custom'), false, 'blockedVersionsDisabled=true must unblock 1.5.20 custom');
+  assert.strictEqual(ctx.isBlockedAgyVersion('1.5.18', 'custom'), false, 'blockedVersionsDisabled=true must unblock 1.5.18 custom');
 })().catch(err => {
   console.error(err);
   process.exit(1);

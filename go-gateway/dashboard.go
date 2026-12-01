@@ -1349,7 +1349,7 @@ func (a *windowStepAccumulator) add(item annotatedStep) {
 		mm.SteadySteps++
 		if item.miss == "" {
 			mm.SteadyHits++
-		} else if m := GetModel(s.ModelID); m != nil && item.inTok > item.slack {
+		} else if m := GetModelOrRetired(s.ModelID); m != nil && item.inTok > item.slack {
 			mm.MissResendUsd += float64(item.inTok-item.slack) * (m.Pricing.InPerM - m.Pricing.CachedPerM) / 1e6
 		}
 	}
@@ -3122,9 +3122,12 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 	}
 	globalBurstW := effectiveGlobalBurstMaxLiveWorkers()
 
-	activeAgentMode := effectiveAgyAgentMode()
+	effAgentMode, agentModeCfg, agentModeSrc := effectiveAgentModeMeta()
+	activeAgentMode := effAgentMode
+	agentModeSwitchPending := false
 	if se, ok := gw.engine().(*SharedAcpEngine); ok && se != nil {
 		activeAgentMode = se.ActiveAgentMode()
+		agentModeSwitchPending = se.ModeSwitchPending()
 	}
 
 	return map[string]any{
@@ -3136,7 +3139,9 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 			"binary":                    PatchedAgyBin,
 			"agyVersion":                agyVersion,
 			"agentMode":                 activeAgentMode,
-			"agentModeConfig":           normalizeAgentModeConfig(snap.AgyAcpAgentMode),
+			"agentModeConfig":           agentModeCfg,
+			"agentModeSource":           agentModeSrc,
+			"agentModeSwitchPending":    agentModeSwitchPending,
 			"shadowBuiltinSkills":       snap.AgyAcpShadowBuiltinSkills,
 			"engineAlive":               engineAlive,
 			"binarySwitchPending":       binarySwitchPending,

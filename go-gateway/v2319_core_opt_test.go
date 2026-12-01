@@ -942,11 +942,11 @@ func TestV2319_VerifierRegressions_RollupBoundary_HotCompaction_StaleOpts_Pendin
 		eng.alive.Store(true)
 		s := NewAcpProjectSession("sid:stale-tier-check", t.TempDir(), "")
 		s.Engine = eng
-		s.ModelID = "gemini-3.8-flash"
+		s.ModelID = "gemini-4-hydrogen"
 		if err := s.openFreshSession(nil, "medium"); err != nil {
 			t.Fatalf("openFreshSession failed: %v", err)
 		}
-		if strings.Join(setCalls, ",") != "model=gemini-3.8-flash,thought_level=medium" {
+		if strings.Join(setCalls, ",") != "model=gemini-4-hydrogen,thought_level=medium" {
 			t.Fatalf("expected both model and thought_level RPCs when model ack omits thought_level, got %v", setCalls)
 		}
 	})

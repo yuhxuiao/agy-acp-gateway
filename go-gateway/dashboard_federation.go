@@ -99,6 +99,20 @@ func InvalidatePeerDashboardCache() {
 	peerDashCacheMu.Unlock()
 }
 
+func anyFederatedAgentModeSwitchPending() bool {
+	peerDashCacheMu.Lock()
+	defer peerDashCacheMu.Unlock()
+	for _, entry := range peerDashCache {
+		if entry.decoded == nil || entry.decoded.Gateway == nil {
+			continue
+		}
+		if mp, _ := entry.decoded.Gateway["agentModeSwitchPending"].(bool); mp {
+			return true
+		}
+	}
+	return false
+}
+
 func resetPeerDashboardCacheForTest() {
 	peerDashCacheMu.Lock()
 	peerDashCacheGen++
@@ -1047,6 +1061,8 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	tosReason := ""
 	anyEngineAlive := false
 	anySwitchPending := false
+	anyModeSwitchPending := false
+	peerActiveAgentMode := ""
 	if !primDisabled {
 		totalMaxWorkers = int(mapInt64(selfGw, "maxLiveWorkers"))
 		totalMaxPrompts = int(mapInt64(selfGw, "maxConcurrentPrompts"))
@@ -1054,6 +1070,7 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 		tosReason, _ = selfGw["tosTrippedReason"].(string)
 		anyEngineAlive, _ = selfGw["engineAlive"].(bool)
 		anySwitchPending, _ = selfGw["binarySwitchPending"].(bool)
+		anyModeSwitchPending, _ = selfGw["agentModeSwitchPending"].(bool)
 	}
 
 	for _, res := range results {
@@ -1216,6 +1233,14 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 		if sp, _ := pGw["binarySwitchPending"].(bool); sp {
 			anySwitchPending = true
 		}
+		if mp, _ := pGw["agentModeSwitchPending"].(bool); mp {
+			anyModeSwitchPending = true
+		}
+		if peerActiveAgentMode == "" {
+			if pm, _ := pGw["agentMode"].(string); pm != "" {
+				peerActiveAgentMode = pm
+			}
+		}
 		if tripped, _ := pGw["tosTripped"].(bool); tripped && !anyTosTripped {
 			anyTosTripped = true
 			if r, _ := pGw["tosTrippedReason"].(string); r != "" {
@@ -1269,6 +1294,10 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	aggGw["tosTrippedReason"] = tosReason
 	aggGw["engineAlive"] = anyEngineAlive
 	aggGw["binarySwitchPending"] = anySwitchPending
+	aggGw["agentModeSwitchPending"] = anyModeSwitchPending
+	if primDisabled && peerActiveAgentMode != "" {
+		aggGw["agentMode"] = peerActiveAgentMode
+	}
 
 	memStat := readCgroupMemoryStatus()
 	gIdle := effectiveGlobalIdleTarget()

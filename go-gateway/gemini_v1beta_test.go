@@ -195,7 +195,7 @@ func TestGeminiThinkingConfigAndModelAliases(t *testing.T) {
 			name:     "snake_case thinking_budget 24576 maps to high",
 			model:    "gemini-3.8-flash",
 			body:     map[string]any{"generation_config": map[string]any{"thinking_config": map[string]any{"thinking_budget": 24576}}},
-			wantID:   "gemini-3.8-flash",
+			wantID:   "gemini-4-hydrogen",
 			wantTier: "high",
 		},
 		{
@@ -206,10 +206,10 @@ func TestGeminiThinkingConfigAndModelAliases(t *testing.T) {
 			wantTier: "xhigh",
 		},
 		{
-			name:     "gemini-2.5-flash utility alias routes to gemini-3.8-flash",
+			name:     "gemini-2.5-flash utility alias routes to gemini-4-hydrogen",
 			model:    "models/gemini-2.5-flash-lite",
 			body:     nil,
-			wantID:   "gemini-3.8-flash",
+			wantID:   "gemini-4-hydrogen",
 			wantTier: "medium",
 		},
 	}

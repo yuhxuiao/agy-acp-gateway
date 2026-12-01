@@ -358,16 +358,14 @@ def blocked_agy_reason(ver, blocked=None, agent_mode_config=None):
     if norm_ver in ALWAYS_BLOCKED_AGY_VERSIONS:
         return ALWAYS_BLOCKED_AGY_VERSIONS[norm_ver]
     sv = semver(norm_ver)
-    if len(sv) >= 3 and sv >= (1, 5, 17):
+    if len(sv) >= 3 and sv >= (1, 5, 19):
         raw_mode = fetch_gateway_agent_mode() if agent_mode_config is None else agent_mode_config
         mode = str(raw_mode or "").strip().lower()
-        if mode in ("auto", "default"):
+        if mode in ("auto", "default", "1x", "native", "custom", "ws-bridge", "plugin"):
             return None
-        if mode == "custom":
-            return "agy#1890 (--agent 4x Gemini quota burn under AGY_ACP_AGENT_MODE=custom; switch to auto/default or <=1.5.16)"
         if mode == "legacy_custom":
-            return "agy#1890 (gateway container lacks Default Agent 1x support; upgrade gateway image before agy >= 1.5.17)"
-        return f"agy#1890 (cannot verify gateway agentModeConfig={mode or 'unknown'} from /api/upgrade; fail-closed for agy >= 1.5.17)"
+            return "gateway container lacks v2.4 agent mode support; upgrade gateway image before agy >= 1.5.19"
+        return f"cannot verify gateway agentModeConfig={mode or 'unknown'} from /api/upgrade; fail-closed for agy >= 1.5.19"
     return None
 
 
@@ -647,8 +645,8 @@ def _read_http_error(exc):
 
 
 def flash_probe(base, key, tag):
-    """One Flash/low generation; returns (ok, http_status, err_code, detail) and never raises on HTTP/network errors."""
-    body = {"model": "gemini-3.8-flash-low", "max_tokens": 16, "system": "Reply briefly. Do not use any tools.",
+    """One Hydrogen/low generation; returns (ok, http_status, err_code, detail) and never raises on HTTP/network errors."""
+    body = {"model": "gemini-4-hydrogen-low", "max_tokens": 16, "system": "Reply briefly. Do not use any tools.",
             "messages": [{"role": "user", "content": "Reply with exactly: OK"}]}
     t0 = time.monotonic()
     try:
@@ -974,7 +972,7 @@ def _load_proxy_preset_map():
     return out
 
 
-FLASH_MODEL_FAMILY = "gemini-3.8-flash"
+FLASH_MODEL_FAMILY = "gemini-4-hydrogen"
 QUOTA_ERROR_CODES = {
     "rate_limit_error",
     "pool_cooldown",
@@ -1809,8 +1807,8 @@ def test_container(agy_binary, stage, auth=None, data_dir=None):
                     raise RuntimeError("test container returned invalid /api/upgrade JSON") from exc
                 if (
                     not isinstance(cap_doc, dict)
-                    or cap_doc.get("agentModeConfig") not in ("auto", "default")
-                    or cap_doc.get("agentMode") == "custom"
+                    or cap_doc.get("agentModeConfig") not in ("auto", "default", "custom")
+                    or (validated_mode == "default" and cap_doc.get("agentMode") == "custom")
                 ):
                     raise RuntimeError("test container image lacks Default Agent 1x capability for agy >= 1.5.17")
             yield base, key
@@ -1822,7 +1820,7 @@ def test_container(agy_binary, stage, auth=None, data_dir=None):
 
 
 def _live_g4_on(stage, agy_binary, auth, attempt_idx=None):
-    """Flash/low only: plain reply, tool round trip (2 generations), no status text leaks.
+    """Hydrogen/low only: plain reply, tool round trip (2 generations), no status text leaks.
     Returns structured (ok, http_status, err_code, detail)."""
     idx = attempt_idx if attempt_idx is not None else _G4_ATTEMPT_IDX.get()
     data_dir = (Path(stage) / f"testdata-{idx}") if idx is not None else None
@@ -1839,7 +1837,7 @@ def _live_g4_on(stage, agy_binary, auth, attempt_idx=None):
                   "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}]
         sid = f"upgrader-tool-{time.time_ns()}"
         msgs = [{"role": "user", "content": "Use the Bash tool to run exactly: echo UPGRADE_OK . Then reply with the output only."}]
-        body = {"model": "gemini-3.8-flash-low", "max_tokens": 512, "system": "Primary working directory: /tmp", "tools": tools}
+        body = {"model": "gemini-4-hydrogen-low", "max_tokens": 512, "system": "Primary working directory: /tmp", "tools": tools}
         try:
             s1, d1 = http_json(base + "/v1/messages", {**body, "messages": msgs}, key, session=sid)
         except urllib.error.HTTPError as exc:

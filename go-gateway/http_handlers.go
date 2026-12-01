@@ -731,7 +731,130 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		return
 	}
 
+	if r.Method == http.MethodPost && path == "/api/internal/agent-mode" {
+		if !isLoopbackRemoteAddr(r.RemoteAddr) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"loopback only"}`))
+			return
+		}
+		if !isChildAccountWorker() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"child worker only"}`))
+			return
+		}
+		if !hasNoProxyOrBrowserProbeHeaders(r.Header) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"browser or proxied headers forbidden on internal route"}`))
+			return
+		}
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if !strings.HasPrefix(ct, "application/json") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"Content-Type must be application/json"}`))
+			return
+		}
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		if _, ok := parseAgentModeChoice(body.Mode); !ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": fmt.Sprintf("unsupported agent mode %q", body.Mode)})
+			return
+		}
+		eff, stopped, pending := ApplyRuntimeAgentMode(body.Mode)
+		if pending {
+			gs.prepareAgentModeSwitch()
+			if GlobalEngine != nil {
+				if st, p := GlobalEngine.StopIfAgentModeChanged(); st {
+					stopped, pending = true, p
+				} else {
+					pending = p
+				}
+			}
+		}
+		_, cfgMode, src := effectiveAgentModeMeta()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                     true,
+			"agentMode":              eff,
+			"agentModeConfig":        cfgMode,
+			"agentModeSource":        src,
+			"stoppedEngine":          stopped,
+			"pendingSwitch":          pending,
+			"agentModeSwitchPending": pending,
+		})
+		return
+	}
+
 	if gs.HandleInternalV2326Routes(w, r) {
+		return
+	}
+
+	if r.Method == http.MethodPost && path == "/api/accounts/agent-mode" {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if !requireDashboardMutationGuard(w, r) {
+			return
+		}
+		var body struct {
+			Mode string `json:"mode"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		if _, ok := parseAgentModeChoice(body.Mode); !ok {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": fmt.Sprintf("unsupported agent mode %q (expected auto, custom, or default)", body.Mode)})
+			return
+		}
+		var (
+			eff     string
+			stopped bool
+			pending bool
+			err     error
+		)
+		if GlobalAccountManager != nil && !isChildAccountWorker() {
+			eff, stopped, pending, err = GlobalAccountManager.UpdateAgentMode(body.Mode)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		} else {
+			eff, stopped, pending = ApplyRuntimeAgentMode(body.Mode)
+		}
+		if pending && GlobalEngine != nil && GlobalEngine.ModeSwitchPending() {
+			gs.prepareAgentModeSwitch()
+			if st, p := GlobalEngine.StopIfAgentModeChanged(); st {
+				stopped = true
+				if !p {
+					pending = false
+				}
+			}
+		}
+		_, cfgMode, src := effectiveAgentModeMeta()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                     true,
+			"agentMode":              eff,
+			"agentModeConfig":        cfgMode,
+			"agentModeSource":        src,
+			"stoppedEngine":          stopped,
+			"pendingSwitch":          pending,
+			"agentModeSwitchPending": pending,
+		})
 		return
 	}
 

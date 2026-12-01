@@ -361,8 +361,8 @@ func TestClientKeys_LifecycleIsolationScopesAllowlistsAndChildForwarding(t *test
 	if recModels.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /v1/models with client key, got %d", recModels.Code)
 	}
-	if !strings.Contains(recModels.Body.String(), `"gemini-3.8-flash"`) || strings.Contains(recModels.Body.String(), `"gemini-4-carbon"`) {
-		t.Fatalf("expected /v1/models filtered strictly to gemini-3.8-flash, got %s", recModels.Body.String())
+	if !strings.Contains(recModels.Body.String(), `"gemini-4-hydrogen"`) || strings.Contains(recModels.Body.String(), `"gemini-4-carbon"`) {
+		t.Fatalf("expected /v1/models filtered strictly to gemini-4-hydrogen (aliased from gemini-3.8-flash), got %s", recModels.Body.String())
 	}
 
 	// Disallowed model on POST /v1/messages -> 403 model_not_allowed
@@ -1072,7 +1072,7 @@ func TestClientKeys_ZeroCopyStreamingSingleReadAndPathModelGates(t *testing.T) {
 	reqPre := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", io.NopCloser(preSpy))
 	reqPre = withPreReadBody(reqPre, msgPayload)
 	hints := extractRequestRoutingHintsV2(reqPre)
-	if preSpy.reads.Load() != 0 || hints.canonicalModel != "gemini-3.8-flash" {
+	if preSpy.reads.Load() != 0 || hints.canonicalModel != "gemini-4-hydrogen" {
 		t.Fatalf("expected extractRequestRoutingHintsV2 to reuse preReadBody with 0 reads, got reads=%d model=%q", preSpy.reads.Load(), hints.canonicalModel)
 	}
 

@@ -27,7 +27,8 @@ class ModeGuardTests(unittest.TestCase):
     def test_unsafe_targets_are_refused_without_network(self):
         with patch("urllib.request.urlopen") as request:
             for argv, port in [((), 18896), ((), 18890), (("--live",), 18892),
-                               (("--live", "--model", "gemini-4-argon"), 18892),
+                               (("--live", "--model", "gemini-3.8-flash-low"), 18892),
+                               (("--live", "--model", "gemini-4-carbon"), 18892),
                                (("--live", "--model", E.LIVE_MODEL), 18890)]:
                 with self.subTest(argv=argv, port=port):
                     with self.assertRaises(ValueError):
@@ -35,6 +36,7 @@ class ModeGuardTests(unittest.TestCase):
             request.assert_not_called()
 
     def test_live_single_flash_on_isolated_port_is_allowed(self):
+        self.assertEqual(E.LIVE_MODEL, "gemini-4-hydrogen-low")
         self.assertEqual(E.resolve_mode(parse("--live", "--model", E.LIVE_MODEL), 18892), ("live", None))
 
     def test_fake_receipt_must_match_running_gateway(self):
@@ -53,7 +55,7 @@ class ModeGuardTests(unittest.TestCase):
     def test_fake_identity_and_model_tier(self):
         self.assertEqual(E.fake_identity("x FAKE_OK model=gemini-4-carbon tier=medium turn=2"), ("gemini-4-carbon", "medium", 2))
         self.assertIsNone(E.fake_identity("OK"))
-        self.assertEqual(E.model_tier("gemini-3.8-flash-low"), ("gemini-3.8-flash", "low"))
+        self.assertEqual(E.model_tier("gemini-4-hydrogen-low"), ("gemini-4-hydrogen", "low"))
         self.assertEqual(E.model_tier("gemini-4-hydrogen-xhigh"), ("gemini-4-hydrogen", "xhigh"))
         self.assertEqual(E.model_tier("gemini-4-carbon"), ("gemini-4-carbon", "medium"))
         self.assertEqual(E.gemini_text({"candidates": [{"content": {"parts": [{"thought": True, "text": "skip"}, {"text": "PONG"}]}}]}), "PONG")

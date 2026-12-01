@@ -88,7 +88,9 @@ class UpgradeGateTests(unittest.TestCase):
                 self.manifest = saved
 
     def test_bad_model_or_failed_result_cannot_be_rehashed_into_pass(self):
-        for result in ({"ok": True, "model": "gemini-4-argon", "generation_requests": 1},
+        self.assertEqual(probe.MODEL, "gemini-4-hydrogen-low")
+        for result in ({"ok": True, "model": "gemini-3.8-flash-low", "generation_requests": 1},
+                       {"ok": True, "model": "gemini-4-carbon", "generation_requests": 1},
                        {"ok": False, "model": probe.MODEL, "generation_requests": 1},
                        {"ok": True, "model": probe.MODEL, "generation_requests": 2}):
             p = self.stage/"live_flash.json"
@@ -176,7 +178,7 @@ class UpgradeGateTests(unittest.TestCase):
                 ok = self.headers.get("x-api-key") == "synthetic-key"
                 self.send_response(200 if ok else 401)
                 self.end_headers()
-                self.wfile.write(json.dumps({"data": [{"id": "gemini-3.8-flash-low"}]}).encode())
+                self.wfile.write(json.dumps({"data": [{"id": "gemini-4-hydrogen-low"}]}).encode())
 
             def log_message(self, *_):
                 pass
@@ -1508,8 +1510,8 @@ class UpgradeGateTests(unittest.TestCase):
             self.assertEqual(upgrade.normalize_agent_mode_config("custom"), "custom")
             self.assertEqual(upgrade.normalize_agent_mode_config("ws-bridge"), "custom")
 
-            # Under auto / default: 1.5.19 & 1.5.20 are allowed, while 1.5.17 & 1.5.18 remain blocked
-            for mode in ("auto", "default"):
+            # Under auto / default / custom: 1.5.19 & 1.5.20 are allowed, while 1.5.17 & 1.5.18 remain blocked
+            for mode in ("auto", "default", "custom"):
                 os.environ["AGY_ACP_AGENT_MODE"] = mode
                 self.assertIsNone(upgrade.blocked_agy_reason("1.5.16"))
                 self.assertIsNotNone(upgrade.blocked_agy_reason("1.5.17"))
@@ -1517,16 +1519,13 @@ class UpgradeGateTests(unittest.TestCase):
                 self.assertIsNone(upgrade.blocked_agy_reason("1.5.19"))
                 self.assertIsNone(upgrade.blocked_agy_reason("1.5.20"))
                 upgrade.ensure_version_not_blocked("1.5.19")
-
-            # Under custom: >=1.5.17 (including 1.5.19 & 1.5.20) is blocked with agy#1890
-            os.environ["AGY_ACP_AGENT_MODE"] = "custom"
-            self.assertIsNone(upgrade.blocked_agy_reason("1.5.16"))
-            for ver in ("1.5.17", "1.5.18", "1.5.19", "1.5.20"):
-                reason = upgrade.blocked_agy_reason(ver)
-                self.assertIsNotNone(reason)
-                self.assertIn("agy#1890", reason)
-                with self.assertRaisesRegex(ValueError, "blocked"):
-                    upgrade.ensure_version_not_blocked(ver)
+                upgrade.ensure_version_not_blocked("1.5.20")
+                for ver in ("1.5.17", "1.5.18"):
+                    reason = upgrade.blocked_agy_reason(ver)
+                    self.assertIsNotNone(reason)
+                    self.assertIn("agy#1890", reason)
+                    with self.assertRaisesRegex(ValueError, "blocked"):
+                        upgrade.ensure_version_not_blocked(ver)
 
         # 2. Both AGY_ALLOW_BLOCKED_VERSION=1 and AGY_ALLOW_BLOCKED_VERSIONS=1 override ensure_version_not_blocked
         for env_var in ("AGY_ALLOW_BLOCKED_VERSION", "AGY_ALLOW_BLOCKED_VERSIONS"):
@@ -1548,7 +1547,7 @@ class UpgradeGateTests(unittest.TestCase):
             "html_url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/agy.tar.gz",
         }
         state_dir = self.root / "watch-state"
-        for mode, expect_blocked in (("auto", False), ("default", False), ("custom", True)):
+        for mode in ("auto", "default", "custom"):
             out_buf = io.StringIO()
             with patch.dict(os.environ, {**clean, "AGY_ACP_AGENT_MODE": mode}, clear=True), \
                     patch.object(watch, "STATE", state_dir), \
@@ -1558,10 +1557,10 @@ class UpgradeGateTests(unittest.TestCase):
                 self.assertEqual(watch.main(), 0)
             stdout_doc = json.loads(out_buf.getvalue())
             self.assertEqual(stdout_doc["agent_mode"], mode)
-            self.assertEqual(stdout_doc["blocked"], expect_blocked)
+            self.assertFalse(stdout_doc["blocked"])
             saved_doc = json.loads((state_dir / "upstream-latest.json").read_text(encoding="utf-8"))
             self.assertEqual(saved_doc["official"]["agent_mode"], mode)
-            self.assertEqual(saved_doc["official"]["blocked"], expect_blocked)
+            self.assertFalse(saved_doc["official"]["blocked"])
 
         with patch.dict(os.environ, {**clean, "AGY_ACP_AGENT_MODE": "default"}, clear=True), \
                 patch.object(watch, "REFERENCES", []):

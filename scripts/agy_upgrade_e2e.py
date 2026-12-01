@@ -3,7 +3,7 @@
 
 Fake mode runs every behavioral scenario (plain text, tool round trip, in-session model switch, OpenAI
 chat/Responses protocols, thinking tiers) against the receipt-owned fake instance; all must pass.
-Live mode sends exactly one gemini-3.8-flash-low request.
+Live mode sends exactly one gemini-4-hydrogen-low request.
 """
 import argparse
 import json
@@ -17,7 +17,7 @@ import urllib.request
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import e2e_common as E  # noqa: E402
 
-MODEL = "gemini-3.8-flash-low"
+MODEL = "gemini-4-hydrogen-low"
 FAKE_SCENARIOS = ("text", "tool_roundtrip", "model_switch", "protocols", "thinking_tiers")
 
 

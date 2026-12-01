@@ -782,9 +782,16 @@ func TestFixedTierModelsChatTurnNo32602(t *testing.T) {
 	t.Cleanup(gs.Close)
 	h := gs.GatewayOnlyHandler()
 
-	for _, model := range []string{"gpt-oss-120b-medium", "gemini-pro-orchestrator"} {
+	for _, tc := range []struct {
+		reqModel  string
+		wantModel string
+	}{
+		{"gpt-oss-120b-medium", "gemini-4-hydrogen"},
+		{"gemini-pro-orchestrator", "gemini-pro-orchestrator"},
+		{"gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-neon"},
+	} {
 		body, _ := json.Marshal(map[string]any{
-			"model":            model,
+			"model":            tc.reqModel,
 			"reasoning_effort": "low",
 			"messages":         []any{map[string]any{"role": "user", "content": "ping fixed tier"}},
 		})
@@ -793,10 +800,10 @@ func TestFixedTierModelsChatTurnNo32602(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("model=%s with reasoning_effort=low expected 200 (no -32602), got %d: %s", model, rec.Code, rec.Body.String())
+			t.Fatalf("model=%s with reasoning_effort=low expected 200 (no -32602), got %d: %s", tc.reqModel, rec.Code, rec.Body.String())
 		}
-		if !strings.Contains(rec.Body.String(), "FAKE_OK model="+model) {
-			t.Fatalf("model=%s unexpected response body: %s", model, rec.Body.String())
+		if !strings.Contains(rec.Body.String(), "FAKE_OK model="+tc.wantModel) {
+			t.Fatalf("model=%s unexpected response body: %s", tc.reqModel, rec.Body.String())
 		}
 	}
 }

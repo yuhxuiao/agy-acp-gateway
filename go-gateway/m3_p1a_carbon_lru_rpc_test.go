@@ -543,15 +543,19 @@ func TestCarbon4xCostWeightedLRUEviction(t *testing.T) {
 	}{
 		{"gemini-4-carbon", 4.0},
 		{"gemini-4-neon", 2.0},
-		{"gemini-4-argon", 4.0},
 		{"gemini-4-hydrogen", 1.0},
-		{"gemini-3.8-flash", 0.5},
 		{"claude-opus-5-5", 8.0},
 		{"claude-sonnet-5-5", 4.0},
 	} {
 		if got := ModelOrDefault(tc.id).LruProtectionWeight(); got != tc.want {
 			t.Fatalf("ModelOrDefault(%q).LruProtectionWeight() = %v, want %v", tc.id, got, tc.want)
 		}
+	}
+	if got := GetModelOrRetired("gemini-3.8-flash").LruProtectionWeight(); got != 0.5 {
+		t.Fatalf("GetModelOrRetired(\"gemini-3.8-flash\").LruProtectionWeight() = %v, want 0.5", got)
+	}
+	if got := GetModelOrRetired("gemini-4-argon").LruProtectionWeight(); got != 4.0 {
+		t.Fatalf("GetModelOrRetired(\"gemini-4-argon\").LruProtectionWeight() = %v, want 4.0", got)
 	}
 	if got := RetiredModels[0].LruProtectionWeight(); got != 0.5 {
 		t.Fatalf("RetiredModels[0].LruProtectionWeight() = %v, want 0.5", got)
@@ -1134,11 +1138,12 @@ func TestCarbonLRUFailModelOrTierSwitchEvictsFlashNotCarbon(t *testing.T) {
 			t.Fatalf("expected HTTP >=400 on rejected same-model tier switch, got %v %v %s", fR2, fE2, fRaw2)
 		}
 		flashSess.mu.Lock()
-		if flashSess.SessionID != flashOrigSid || flashSess.ModelID != "gemini-3.8-flash" || flashSess.ThoughtLevel != "high" {
-			t.Fatalf("expected Flash state restored to gemini-3.8-flash/high on sid=%s, got sid=%s model=%q tier=%q",
-				flashOrigSid, flashSess.SessionID, flashSess.ModelID, flashSess.ThoughtLevel)
-		}
+		gotFSid, gotFModel, gotFTier := flashSess.SessionID, flashSess.ModelID, flashSess.ThoughtLevel
 		flashSess.mu.Unlock()
+		if gotFSid != flashOrigSid || gotFModel != "gemini-4-hydrogen" || gotFTier != "high" {
+			t.Fatalf("expected Hydrogen state restored to gemini-4-hydrogen/high on sid=%s, got sid=%s model=%q tier=%q",
+				flashOrigSid, gotFSid, gotFModel, gotFTier)
+		}
 
 		// 4. Trigger 3rd worker (gemini-4-argon) -> Flash 50K must be evicted, Carbon 50K survives
 		aR1, aRaw1, aE1 := doGatewayJSON(context.Background(), baseURL+"/v1/messages", "x-claude-code-session-id", "p1b-argon", map[string]any{
@@ -1182,10 +1187,10 @@ func TestCarbonLRUFailModelOrTierSwitchEvictsFlashNotCarbon(t *testing.T) {
 		}
 	})
 
-	t.Run("Probe 1c cross-model reject clears Flash ModelID and GetModel empty weight evicts Flash over Carbon 50K", func(t *testing.T) {
+	t.Run("Probe 1c cross-model reject clears Hydrogen ModelID and GetModel empty weight evicts Hydrogen over Carbon 50K", func(t *testing.T) {
 		setupM2IsolatedEnv(t)
 		t.Setenv("AGY_MAX_LIVE_WORKERS", "2")
-		t.Setenv("FAKE_ACP_REJECT_MODEL", "gemini-4-hydrogen")
+		t.Setenv("FAKE_ACP_REJECT_MODEL", "gemini-4-neon")
 		initConfig()
 		baseURL, gs := startCarbonTestGateway(t)
 
@@ -1206,31 +1211,32 @@ func TestCarbonLRUFailModelOrTierSwitchEvictsFlashNotCarbon(t *testing.T) {
 
 		time.Sleep(25 * time.Millisecond)
 
-		// 2. Seed newer Flash 50K (gemini-3.8-flash-high)
-		fU1 := map[string]any{"role": "user", "content": "[FAKE_INPUT_TOKENS:2000][FAKE_CACHE_READ:50000] seed flash 50k"}
+		// 2. Seed newer Hydrogen 50K (gemini-4-hydrogen-high)
+		fU1 := map[string]any{"role": "user", "content": "[FAKE_INPUT_TOKENS:2000][FAKE_CACHE_READ:50000] seed hydrogen 50k"}
 		fR1, fRaw1, fE1 := doGatewayJSON(context.Background(), baseURL+"/v1/messages", "x-claude-code-session-id", "p1c-flash", map[string]any{
-			"model": "gemini-3.8-flash-high", "max_tokens": 128, "messages": []map[string]any{fU1},
+			"model": "gemini-4-hydrogen-high", "max_tokens": 128, "messages": []map[string]any{fU1},
 		})
 		if fE1 != nil || fR1.StatusCode != 200 {
-			t.Fatalf("Flash Turn 1 failed: %v %v %s", fR1, fE1, fRaw1)
+			t.Fatalf("Hydrogen Turn 1 failed: %v %v %s", fR1, fE1, fRaw1)
 		}
 		var fD1 map[string]any
 		_ = json.Unmarshal([]byte(fRaw1), &fD1)
 		flashSess := findSessionByConvPrefix(gs, "sid:p1c-flash")
 
-		// 3. Cross-model switch to rejected gemini-4-hydrogen-high (leaves ModelID == "" per TestReviewLiveModelSwitchMustBeConfirmed)
+		// 3. Cross-model switch to rejected gemini-4-neon-high (leaves ModelID == "" per TestReviewLiveModelSwitchMustBeConfirmed)
 		fR2, fRaw2, fE2 := doGatewayJSON(context.Background(), baseURL+"/v1/messages", "x-claude-code-session-id", "p1c-flash", map[string]any{
-			"model": "gemini-4-hydrogen-high", "max_tokens": 128,
-			"messages": []map[string]any{fU1, {"role": "assistant", "content": fD1["content"]}, {"role": "user", "content": "reject hydrogen"}},
+			"model": "gemini-4-neon-high", "max_tokens": 128,
+			"messages": []map[string]any{fU1, {"role": "assistant", "content": fD1["content"]}, {"role": "user", "content": "reject neon"}},
 		})
 		if fE2 != nil || fR2.StatusCode < 400 {
 			t.Fatalf("expected HTTP >=400 on rejected cross-model switch, got %v %v %s", fR2, fE2, fRaw2)
 		}
 		flashSess.mu.Lock()
-		if flashSess.ModelID != "" {
-			t.Fatalf("expected Flash ModelID cleared on failed cross-model switch, got %q", flashSess.ModelID)
-		}
+		gotFModel := flashSess.ModelID
 		flashSess.mu.Unlock()
+		if gotFModel != "" {
+			t.Fatalf("expected Hydrogen ModelID cleared on failed cross-model switch, got %q", gotFModel)
+		}
 
 		// 4. Trigger 3rd worker (gemini-4-argon) -> Flash (0.5x via GetModel("")) must be evicted, Carbon survives
 		aR1, aRaw1, aE1 := doGatewayJSON(context.Background(), baseURL+"/v1/messages", "x-claude-code-session-id", "p1c-argon", map[string]any{

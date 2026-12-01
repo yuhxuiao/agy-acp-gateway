@@ -480,8 +480,8 @@ func TestRound5Bug04ParkedResumeModelSwitchForcesCleanRollover(t *testing.T) {
 	oldSid := sessSwitch.SessionID
 	oldModel := sessSwitch.ModelID
 	sessSwitch.mu.Unlock()
-	if oldSid == "" || oldModel != "gemini-3.8-flash" {
-		t.Fatalf("expected parked session on gemini-3.8-flash, got sid=%q model=%q", oldSid, oldModel)
+	if oldSid == "" || oldModel != "gemini-4-hydrogen" {
+		t.Fatalf("expected parked session on gemini-4-hydrogen (aliased from gemini-3.8-flash), got sid=%q model=%q", oldSid, oldModel)
 	}
 
 	msgs2 := append(append([]map[string]any{}, msgs1...),

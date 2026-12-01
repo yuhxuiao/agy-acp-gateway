@@ -786,8 +786,19 @@ func ensureStrictModeDir(dir string, perm os.FileMode) error {
 //   - symlinks ONLY for antigravity-oauth-token, installation_id, cache/antigravity-keyring-unavailable
 //   - local cache/onboarding.json (NEVER shares conversations/ or plugin_data/)
 //   - empty-home (0500), empty-cwd (0500), tmp (0700), w (0300)
+func effectiveMediaRelayHomeMode() string {
+	if effectiveAgyAgentMode() == AgentModeDefault {
+		return AgentModeDefault
+	}
+	if GlobalMediaRelay != nil && GlobalMediaRelay.eng != nil && GlobalMediaRelay.eng.IsAlive() && GlobalMediaRelay.eng.ActiveAgentMode() == AgentModeDefault {
+		// Never strip media-home/config/hooks.json while an active default-mode ws-media engine is still running.
+		return AgentModeDefault
+	}
+	return AgentModeCustom
+}
+
 func ensureMediaRelayHome(pureHome string) (string, error) {
-	return ensureMediaRelayHomeForMode(pureHome, effectiveAgyAgentMode())
+	return ensureMediaRelayHomeForMode(pureHome, effectiveMediaRelayHomeMode())
 }
 
 func ensureMediaRelayHomeForMode(pureHome, agentMode string) (string, error) {
@@ -977,6 +988,13 @@ func (m *mediaRelayManager) binaryChangedLocked() bool {
 	return false
 }
 
+func (m *mediaRelayManager) modeChangedLocked() bool {
+	if m == nil || m.eng == nil {
+		return false
+	}
+	return m.eng.ModeSwitchPending()
+}
+
 func (m *mediaRelayManager) acquire() (*SharedAcpEngine, func(), error) {
 	if err := circuitError(); err != nil {
 		return nil, nil, err
@@ -994,11 +1012,19 @@ func (m *mediaRelayManager) acquire() (*SharedAcpEngine, func(), error) {
 			m.idleTimer.Stop()
 			m.idleTimer = nil
 		}
-		if m.inFlight == 0 && m.binaryChangedLocked() {
+		binChanged := m.binaryChangedLocked()
+		modeChanged := !binChanged && m.modeChangedLocked()
+		if m.inFlight == 0 && (binChanged || modeChanged) {
 			m.transitioning = true
 			eng := m.eng
 			m.mu.Unlock()
-			LogEvent("ACP_MEDIARELAY_BINARY_SWITCH", "Restarting ws-media engine for updated agy binary", nil)
+			if binChanged {
+				LogEvent("ACP_MEDIARELAY_BINARY_SWITCH", "Restarting ws-media engine for updated agy binary", nil)
+			} else {
+				LogEvent("ACP_MEDIARELAY_MODE_SWITCH", "Restarting ws-media engine for updated agent mode", map[string]any{
+					"agentMode": effectiveAgyAgentMode(),
+				})
+			}
 			eng.StopEngine()
 			m.mu.Lock()
 			m.transitioning = false
@@ -1025,7 +1051,9 @@ func (m *mediaRelayManager) release() {
 		m.inFlight--
 	}
 	if m.inFlight == 0 {
-		if !m.transitioning && m.binaryChangedLocked() {
+		binChanged := !m.transitioning && m.binaryChangedLocked()
+		modeChanged := !m.transitioning && !binChanged && m.modeChangedLocked()
+		if binChanged || modeChanged {
 			if m.idleTimer != nil {
 				m.idleTimer.Stop()
 				m.idleTimer = nil
@@ -1034,7 +1062,16 @@ func (m *mediaRelayManager) release() {
 			eng := m.eng
 			m.mu.Unlock()
 			eng.StopEngine()
-			LogEvent("ACP_MEDIARELAY_BINARY_SWITCH", "Stopped drained ws-media engine for new agy binary", nil)
+			if binChanged {
+				LogEvent("ACP_MEDIARELAY_BINARY_SWITCH", "Stopped drained ws-media engine for new agy binary", nil)
+			} else {
+				if strings.TrimSpace(PureApiHome) != "" {
+					_, _ = ensureMediaRelayHomeForMode(PureApiHome, effectiveAgyAgentMode())
+				}
+				LogEvent("ACP_MEDIARELAY_MODE_SWITCH", "Stopped drained ws-media engine for updated agent mode", map[string]any{
+					"agentMode": effectiveAgyAgentMode(),
+				})
+			}
 			m.mu.Lock()
 			m.transitioning = false
 			m.cond.Broadcast()
@@ -1052,6 +1089,9 @@ func (m *mediaRelayManager) release() {
 				eng := m.eng
 				m.mu.Unlock()
 				eng.StopEngine()
+				if modeChanged && strings.TrimSpace(PureApiHome) != "" {
+					_, _ = ensureMediaRelayHomeForMode(PureApiHome, effectiveAgyAgentMode())
+				}
 				m.mu.Lock()
 				m.transitioning = false
 				m.cond.Broadcast()
@@ -1113,6 +1153,32 @@ func (m *mediaRelayManager) StopIfBinaryChanged() {
 	m.mu.Unlock()
 }
 
+func (m *mediaRelayManager) StopIfModeChanged() {
+	m.mu.Lock()
+	if m.transitioning || m.inFlight > 0 || !m.modeChangedLocked() {
+		m.mu.Unlock()
+		return
+	}
+	if m.idleTimer != nil {
+		m.idleTimer.Stop()
+		m.idleTimer = nil
+	}
+	m.transitioning = true
+	eng := m.eng
+	m.mu.Unlock()
+	eng.StopEngine()
+	if strings.TrimSpace(PureApiHome) != "" {
+		_, _ = ensureMediaRelayHomeForMode(PureApiHome, effectiveAgyAgentMode())
+	}
+	LogEvent("ACP_MEDIARELAY_MODE_SWITCH", "Stopped idle ws-media engine for updated agent mode", map[string]any{
+		"agentMode": effectiveAgyAgentMode(),
+	})
+	m.mu.Lock()
+	m.transitioning = false
+	m.cond.Broadcast()
+	m.mu.Unlock()
+}
+
 func (m *mediaRelayManager) Stop() {
 	m.mu.Lock()
 	for m.transitioning {
@@ -1143,6 +1209,13 @@ func StopMediaRelayEngine() {
 func StopMediaRelayEngineIfBinaryChanged() {
 	if GlobalMediaRelay != nil {
 		GlobalMediaRelay.StopIfBinaryChanged()
+	}
+}
+
+// StopMediaRelayEngineIfModeChanged stops an idle ws-media engine when the effective agent mode changed.
+func StopMediaRelayEngineIfModeChanged() {
+	if GlobalMediaRelay != nil {
+		GlobalMediaRelay.StopIfModeChanged()
 	}
 }
 

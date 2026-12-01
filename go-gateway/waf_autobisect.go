@@ -285,7 +285,7 @@ func runWafAutoBisectProbe(parentCtx context.Context, sysText, userText string) 
 	probeSess.isWafBisectProbe = true
 	probeSess.skipSystemReprune = true
 	probeSess.setDesiredSelection(ModelSelection{
-		Model:        ModelOrDefault("gemini-3.8-flash"),
+		Model:        ModelOrDefault("gemini-4-hydrogen"),
 		Tier:         "low",
 		ExplicitTier: true,
 	})

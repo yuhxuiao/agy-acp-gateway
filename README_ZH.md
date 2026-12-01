@@ -24,7 +24,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+" />
   <img src="https://img.shields.io/badge/API-Anthropic_%7C_OpenAI_%7C_Gemini-0856F5?style=flat-square" alt="APIs" />
-  <img src="https://img.shields.io/badge/Models-11_Chat_%2B_Image-7C3AED?style=flat-square" alt="12 Models" />
+  <img src="https://img.shields.io/badge/Models-8_Chat_%2B_Image-7C3AED?style=flat-square" alt="9 Models" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -33,7 +33,7 @@
 网关在 `:18890` 提供 AI 接口，在 `:18891` 提供网页后台，底层直接调用官方 `agy` 客户端收发请求：
 
 - **多协议接口 (`:18890`)**：兼容 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、OpenAI `/v1/images/*`、Google Gemini `/v1beta`。
-- **12 个模型**：包含 11 个对话模型（Gemini 4 系列、`gemini-3.8-flash`、Claude Opus/Sonnet 5.5、`gpt-oss-120b-medium`、`gemini-pro-orchestrator` 系列）与 `gemini-3.1-flash-image` 生图模型。
+- **9 个活跃模型**：包含 8 个对话模型（Gemini 4 Carbon / Neon / Hydrogen、Claude Opus/Sonnet 5.5、`gemini-pro-orchestrator` 系列）与 `gemini-3.1-flash-image` 生图模型（已退役的 `gemini-3.8-flash`、`gemini-4-argon`、`gpt-oss-120b-medium` 已平滑别名兼容）。
 - **多账号池 (`:18891`)**：集中管理多个 Google 账号，可按账号单独设置 HTTP/SOCKS5 代理、可用模型、专属 Key 与备用号顶替。
 - **单文件低内存**：单个可执行文件已内置网页后台，无外部依赖；空闲进程自动休眠，6 GB 内存可同时跑约 20 个 `Claude Code` / `Codex` 会话。
 
@@ -53,7 +53,7 @@
 ### 环境要求
 
 - 系统：Linux（`linux_amd64` / `linux_arm64`）、macOS（`darwin_amd64` / `darwin_arm64`）或 Windows WSL2。
-- 已安装官方 `agy`（默认路径 `~/.local/bin/agy`），**`1.5.16`**（Custom Agent 1x）与 **`>=1.5.19`**（`AGY_ACP_AGENT_MODE=auto` 自动启用 Default Agent 1x）均按 **1.0x** 额度计费；`1.5.17` 与 `1.5.18` 默认自动拦截。
+- 已安装官方 `agy`（默认路径 `~/.local/bin/agy`），**`1.5.16`** 与 **`>=1.5.19`** 均按 **1.0x** 额度计费；鉴于官方已回退自定义 Agent 4x 计费，`AGY_ACP_AGENT_MODE=auto` 默认启用自定义纯净上下文模式（`--agent ws-bridge`），并可在 `:18891` 面板一键热切至官方默认模式（`PreToolUse` 安全钩子）；`1.5.17` 与 `1.5.18` 仍默认自动拦截。
 - 打 `900K` 上下文补丁需 Python `3.10+`；网关程序可直接从 [Releases](https://github.com/yuhxuiao/agy-acp-gateway/releases) 下载预编译包，或安装 Go `1.26+` 从源码编译。
 
 ### 1. 准备二进制文件
@@ -120,7 +120,7 @@ curl -sS http://127.0.0.1:18890/v1/chat/completions \
   -H "Authorization: Bearer sk-your-master-key" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gemini-3.8-flash",
+    "model": "gemini-4-hydrogen",
     "reasoning_effort": "low",
     "messages": [{"role": "user", "content": "回复 READY"}]
   }'
@@ -146,7 +146,7 @@ curl -sS http://127.0.0.1:18890/v1/chat/completions \
 export ANTHROPIC_BASE_URL="http://127.0.0.1:18890"
 export ANTHROPIC_API_KEY="sk-your-master-key"
 export ANTHROPIC_MODEL="gemini-4-carbon-medium"
-export ANTHROPIC_SMALL_FAST_MODEL="gemini-3.8-flash-low"
+export ANTHROPIC_SMALL_FAST_MODEL="gemini-4-hydrogen-low"
 claude
 ```
 
@@ -206,17 +206,15 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 | :--- | :--- | :--- | :--- | :--- |
 | **`gemini-4-carbon`** *(默认)* | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `carbon` |
 | **`gemini-4-neon`** | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high`, `xhigh` | `neon` |
-| **`gemini-4-argon`** | Gemini / Argon 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `argon` |
-| **`gemini-4-hydrogen`** | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high`, `xhigh` | `hydrogen` |
-| **`gemini-3.8-flash`** | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `gemini-flash`, `gemini-2.5-flash*` |
+| **`gemini-4-hydrogen`** | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high`, `xhigh` | `hydrogen`, `gemini-flash`, `gemini-2.5-flash*` |
 | **`claude-opus-5-5`** | Claude / GPT 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `agy-opus` |
 | **`claude-sonnet-5-5`** | Claude / GPT 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `agy-sonnet` |
-| **`gpt-oss-120b-medium`** | Claude / GPT 池 | `128K` | 固定 `medium` | `gpt-oss`, `gpt-oss-120b` |
 | **`gemini-pro-orchestrator`** | Gemini 池 | `1M`（建议 `<=900K`） | 固定 `high` | `gemini-pro-orchestrator*` |
 | **`gemini-pro-orchestrator-neon`** | Gemini 池 | `1M`（建议 `<=900K`） | 固定 `high` | `gemini-pro-orchestrator-neon*` |
 | **`gemini-pro-orchestrator-argon`** | Gemini 池 | `1M`（建议 `<=900K`） | 固定 `high` | `gemini-pro-orchestrator-g1-pro` |
 | **`gemini-3.1-flash-image`** | Gemini 池 | 生图 / 参考图编辑 | 无 | `gemini-3.1-flash-image-preview` |
 
+- **已退役模型平滑兼容**：官方下线的 `gemini-3.8-flash`、`gemini-4-argon` 与 `gpt-oss-120b-medium` 已从 `/v1/models` 和 `/v1beta/models` 列表中隐藏，但网关仍平滑别名映射到活跃模型，旧客户端配置可无缝继续使用。
 - **思考档位**：默认 `medium`。可在请求体传 `reasoning_effort`（OpenAI）、`thinking.budget_tokens` / `output_config.effort`（Anthropic）、`thinkingLevel`（Gemini），也可直接在模型名后加 `-low`、`-medium`、`-high`、`-xhigh`。
 - **模型查询与结构化输出**：`GET /v1/models` 和 `GET /v1beta/models` 按当前 Key 的白名单返回模型及 `max_input_tokens`。各对话接口均支持 JSON Schema 结构化输出（`response_format`、`output_config.format`、`responseJsonSchema`）。
 - **兼容官方 Claude 模型名**：若客户端写死了 `claude-sonnet-*` 或 `claude-opus-*`，在 `.env` 设 `AGY_ROUTE_CLAUDE_NAMES=1` 即可自动映射。
@@ -305,7 +303,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 
 ### 账号分配与指定方式
 
-面板顶栏可实时切换分配策略：`轮询调度`（默认）、`优先填满`、`平滑加权`、`最轻负载`、`手动指定`。备用账号可将角色设为 `备用溢出 (Standby)`，平时待命，主力号满载或限流时自动顶上。
+面板顶栏可实时切换分配策略：`轮询调度`（默认）、`优先填满`、`平滑加权`、`最轻负载`、`手动指定`，并支持一键热切换**运行模式**：`自定义纯净`（`--agent ws-bridge`，默认）或 `官方默认`（`PreToolUse` 安全钩子）。备用账号可将角色设为 `备用溢出 (Standby)`，平时待命，主力号满载或限流时自动顶上。
 
 | 调用需求 | 客户端写法 | 说明 |
 | :--- | :--- | :--- |
@@ -375,9 +373,9 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | `AGY_MEDIA_RELAY_MAX_BYTES` / `MAX_FILES` | `20971520` / `3` | 音视频/扫描 PDF 单文件字节上限（默认 20 MiB）与单次文件数上限 |
 | `AGY_CONV_KEEP_DAYS` / `AGY_ACP_LOG_MAX_MB` | `4` *(Compose)* / `64` | 会话文件保留天数与单账号日志体积上限（MiB） |
 | `AGY_CONV_MAX_MB` | `1536` | 单账号会话磁盘容量上限（MiB），超限自动清理最旧的非活跃会话与孤儿残留文件 |
-| `AGY_ACP_AGENT_MODE` | `auto` | ACP Agent 模式：`auto`（`<=1.5.16` 走 `custom` 1x，`>=1.5.19` 自动切 `default` 1x + `PreToolUse` Hook）、`custom` 或 `default` |
-| `AGY_ACP_SHADOW_BUILTIN_SKILLS` | `0` | 设为 `1` 时在 Default Agent 模式下遮蔽内置 `<skills>` 段落（缩减约 `4.1 KB` 系统提示词） |
-| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18` | 按模式感知的受限 `agy` 版本（默认拦截 `1.5.17` 与 `1.5.18`；强制 `custom` 模式时拦截 `>=1.5.17`，并保留 `1.5.16` 回滚锚点） |
+| `AGY_ACP_AGENT_MODE` | `auto` | ACP Agent 模式：`auto`（鉴于官方已回退 4x 计费，默认走 `custom` 自定义纯净上下文 `--agent ws-bridge`）、`custom` 或 `default`（官方默认 Agent + `PreToolUse` 安全钩子）；支持在 `:18891` 面板一键热切换 |
+| `AGY_ACP_SHADOW_BUILTIN_SKILLS` | `0` | 设为 `1` 时在官方 `default` Agent 模式下遮蔽内置 `<skills>` 段落（缩减约 `4.1 KB` 系统提示词） |
+| `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18` | 受限 `agy` 版本（默认全模式拦截 `1.5.17` 与 `1.5.18`；`1.5.16` 与 `>=1.5.19` 均按 1.0x 运行，并保留 `1.5.16` 回滚锚点） |
 
 #### 升级官方 `agy` 与运行测试
 
@@ -445,6 +443,7 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.4.4` (2026-12-01)**：鉴于官方已回退自定义 Agent 4x 计费，将 `AGY_ACP_AGENT_MODE=auto` 默认切回自定义纯净上下文模式（`--agent ws-bridge`），并在 `:18891` 面板新增运行模式一键热切换（`自定义纯净` vs `官方默认` + `PreToolUse` 安全钩子）；放行 `custom` 模式下的 `agy >=1.5.19`（继续拦截 `1.5.17` 与 `1.5.18`）；同步精简活跃模型目录为 8 个对话模型 + `gemini-3.1-flash-image`，平滑别名兼容已退役的 `gemini-3.8-flash`、`gemini-4-argon` 与 `gpt-oss-120b-medium`，并将健康探针与升级器校验统一迁移至 `gemini-4-hydrogen`。
 - **`v2.4.3` (2026-11-30)**：解耦 `:18891` 管理面密码（`AGY_DASHBOARD_PASSWORD` / `sha256:<64位十六进制>`）与 `:18890` 数据面鉴权，新增面板签发 SHA-256 客户端 API Key（`/api/client-keys*`、`agy-ck-...`）与本机升级器免 `docker exec` 校验凭据 `probe.token`；补齐原生 macOS（`darwin_arm64` / `darwin_amd64`）PTY 网页授权与独立钥匙串隔离、`/usage` 地区资格判定、同会话挂起工具结果图片续传，以及行首锚定的 `verification_required` 软错误识别（PR #12）。
 - **`v2.4.2` (2026-11-29)**：新增 `AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC=480` 长思考静默阶段，优化 Default Agent 1x 系统提示词一致性，支持 `agy 1.5.20` `-32002` 快速换号重试，并接入 `systemd-run` 独立 cgroup 的 `hot_deploy.sh` 热更新切换。
 - **`v2.4.1` (2026-11-29)**：按运行模式放行 `>=1.5.19` Default Agent 1x（默认仅拦截 `1.5.17` 与 `1.5.18` 并保留 `1.5.16` 回滚锚点），新增单账号 `AGY_CONV_MAX_MB=1536` 磁盘容量治理与孤儿产物清理、Gemini Schema `enum` 清洗、耐用 `fsync` 原子落盘，以及 `prev-gw-<sha12>` 回滚镜像锁定与 `hot_deploy.sh` 脱离式热更新脚本。

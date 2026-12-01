@@ -102,11 +102,6 @@ def blocked_agy_reason(ver, blocked=None, agent_mode_config=None):
         return table[norm]
     if norm in ALWAYS_BLOCKED_AGY_VERSIONS:
         return ALWAYS_BLOCKED_AGY_VERSIONS[norm]
-    sv = _semver_tuple(norm)
-    if sv and sv >= (1, 5, 17):
-        mode = normalize_agent_mode_config(agent_mode_config)
-        if mode == "custom":
-            return "agy#1890 (--agent 4x Gemini quota burn under AGY_ACP_AGENT_MODE=custom; switch to auto/default or <=1.5.16)"
     return None
 
 
@@ -361,8 +356,8 @@ def probe_metadata(port):
             data = json.load(r)
             if r.status != 200 or not isinstance(data, dict):
                 raise RuntimeError("metadata probe failed")
-            if path == "/v1/models" and not any(x.get("id", "").startswith("gemini-3.8-flash") for x in data.get("data", [])):
-                raise RuntimeError("Flash model missing")
+            if path == "/v1/models" and not any(x.get("id", "").startswith("gemini-4-hydrogen") for x in data.get("data", [])):
+                raise RuntimeError("Hydrogen model missing")
 
 
 def gateway_instance(stage, mode, binary, port):
@@ -415,7 +410,7 @@ def validate_manifest(stage, *, require_live=True, root=None, allow_blocked=Fals
         result = json.loads(path.read_text())
         if result.get("ok") is not True:
             raise ValueError("acceptance did not pass")
-        if key == "live_flash" and (result.get("model") != "gemini-3.8-flash-low" or result.get("generation_requests") != 1):
+        if key == "live_flash" and (result.get("model") != "gemini-4-hydrogen-low" or result.get("generation_requests") != 1):
             raise ValueError("live acceptance exceeds authorized model/count")
         if key == "fake_e2e":
             scenarios = result.get("scenarios") or {}

@@ -691,7 +691,7 @@ func TestV2323_PreDecodeGatesAndDecisionU8(t *testing.T) {
 		}
 
 		// 3. Decision U8: Claude & GPT sending audio/video MUST return HTTP 400 (never silent fallback!).
-		for _, nonGem := range []string{"claude-opus-5-5", "claude-sonnet-5-5", "gpt-oss-120b-medium"} {
+		for _, nonGem := range []string{"claude-opus-5-5", "claude-sonnet-5-5"} {
 			recU8 := postGatewayJSON(h, "/v1/chat/completions", map[string]any{
 				"model": nonGem,
 				"messages": []any{map[string]any{
@@ -806,7 +806,7 @@ func TestV2323_IsolatedMediaHomeAndStrictSettings(t *testing.T) {
 		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 	bodyStr := rec.Body.String()
-	for _, want := range []string{"MEDIA_OK", "model=gemini-3.8-flash", "home=empty-home", "tmpdir=tmp", "wd=empty-cwd", "perm=selected:opt_allow_once"} {
+	for _, want := range []string{"MEDIA_OK", "model=gemini-4-hydrogen", "home=empty-home", "tmpdir=tmp", "wd=empty-cwd", "perm=selected:opt_allow_once"} {
 		if !strings.Contains(bodyStr, want) {
 			t.Fatalf("expected %q in response body: %s", want, bodyStr)
 		}

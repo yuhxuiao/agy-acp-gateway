@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	imageGenOuterModel     = "gemini-3.8-flash"
+	imageGenOuterModel     = "gemini-4-hydrogen"
 	imageGenOuterTier      = "low"
 	imageGenServedModel    = "gemini-3.1-flash-image"
 	maxImageGenCount       = 4
@@ -1204,7 +1204,7 @@ func (m *imageGenManager) generateOne(ctx context.Context, prompt, imageName, as
 		cleanupSessionBrainDir(sid)
 	}()
 
-	// Pin cheap outer chat model gemini-3.8-flash (low) so built-in generate_image runs with 0 monitor calls.
+	// Pin cheap outer chat model gemini-4-hydrogen (low) so built-in generate_image runs with 0 monitor calls.
 	curOpts := parseConfigOptionValues(rawNew)
 	if curOpts == nil || curOpts["model"] != imageGenOuterModel {
 		ackRaw, errM := setAndVerifySessionConfigOptionWithRaw(eng, sid, "model", imageGenOuterModel, configOptionTimeout)

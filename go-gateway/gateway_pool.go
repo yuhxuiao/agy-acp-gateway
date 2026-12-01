@@ -432,6 +432,26 @@ func (gs *GatewayServer) countTotalLiveWorkers() int {
 	return gs.countLiveWorkers()
 }
 
+func (gs *GatewayServer) hasBusyOrSpawningSessions() bool {
+	if gs == nil {
+		return false
+	}
+	if gs.activeProbeWorkers.Load() > 0 {
+		return true
+	}
+	gs.mu.RLock()
+	defer gs.mu.RUnlock()
+	for _, s := range gs.sessions {
+		s.mu.Lock()
+		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight
+		s.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
 // routingSessionKeyToExplicitIdent converts a router sticky sessionKey ("hdr:<id>", "pck:<id>",
 // "meta:<id>", optionally with ":ag:<agent>") into the canonical "sid:<id>[:ag:<agent>]" prefix
 // used by explicitConversationIdentity(s.ConvKey).
@@ -1356,6 +1376,7 @@ func (gs *GatewayServer) enforceWorkerCapWithLimit(exclude *AcpProjectSession, a
 
 func (gs *GatewayServer) reapIdleWorkers() {
 	gs.prepareBinarySwitch()
+	gs.prepareAgentModeSwitch()
 	now := time.Now()
 	eng := gs.engine()
 	anyBusy := eng.IsBooting()
@@ -1473,15 +1494,19 @@ func (gs *GatewayServer) reapIdleWorkers() {
 
 	if !anyBusy && promptsInFlightCount() == 0 && eng.IsAlive() {
 		gs.workerAdmitMu.Lock()
-		zeroLive := promptsInFlightCount() == 0 && eng.IsAlive() && gs.countTotalLiveWorkers() == 0
+		zeroLive := promptsInFlightCount() == 0 && eng.IsAlive() && gs.countTotalLiveWorkers() == 0 && !gs.hasBusyOrSpawningSessions()
 		shouldStop := false
 		var switching bool
+		var modeSwitching bool
 		if !zeroLive {
 			gs.engineIdleSinceNs.Store(0)
 		} else {
 			switching = acpBinarySwitchPendingOn(eng)
+			if se, ok := eng.(*SharedAcpEngine); ok && se != nil {
+				modeSwitching = se.ModeSwitchPending() && !se.hasPendingRPCs() && !se.hasSessionListeners()
+			}
 			grace := effectiveEngineIdleGrace()
-			if switching || grace <= 0 {
+			if switching || modeSwitching || grace <= 0 {
 				shouldStop = true
 			} else {
 				nowNs := now.UnixNano()
@@ -1499,10 +1524,17 @@ func (gs *GatewayServer) reapIdleWorkers() {
 		}
 		gs.workerAdmitMu.Unlock()
 		if shouldStop {
+			if modeSwitching {
+				EnsurePureApiHomeForMode(effectiveAgyAgentMode())
+				LogEvent("AGENT_MODE_SWITCHED", "Stopped drained engine for runtime ACP agent mode switch; next request starts new mode", map[string]any{
+					"agentMode": effectiveAgyAgentMode(),
+				})
+				publishEngineInfo()
+			}
 			if switching {
 				LogEvent("ACP_BINARY_SWITCHED", "Stopped the engine for a new agy binary; the next request starts it", eng.BinaryInfo())
 				publishEngineInfo()
-			} else {
+			} else if !modeSwitching {
 				LogEvent("ACP_ENGINE_IDLE_STOP", "Stopped shared agy-acp-900k engine (0 active sessions, 0 MB Go child RAM)", nil)
 			}
 		}

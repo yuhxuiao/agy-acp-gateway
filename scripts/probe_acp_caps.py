@@ -25,13 +25,13 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--binary", type=Path, default=ROOT / "bin/agy-acp-900k")
     ap.add_argument("--cwd", default=os.environ.get("AGY_DEFAULT_CWD", "/tmp"))
-    ap.add_argument("--live", action="store_true", help="send two tiny gemini-3.8-flash/low prompts (uses real quota)")
+    ap.add_argument("--live", action="store_true", help="send two tiny gemini-4-hydrogen/low prompts (uses real quota)")
     args = ap.parse_args(argv)
 
     if not args.live:
         print(json.dumps({
             "mode": "dry-run",
-            "model": "gemini-3.8-flash",
+            "model": "gemini-4-hydrogen",
             "tier": "low",
             "generation_requests_if_live": 2,
             "note": "pass --live to execute prompts in an isolated probe directory",
@@ -101,7 +101,7 @@ def main(argv=None):
             sid = ((r or {}).get("result") or {}).get("sessionId")
             print("SESSION", sid)
             if sid:
-                rpc(3, "session/set_config_option", {"sessionId": sid, "configId": "model", "value": "gemini-3.8-flash"}, 30)
+                rpc(3, "session/set_config_option", {"sessionId": sid, "configId": "model", "value": "gemini-4-hydrogen"}, 30)
                 rpc(4, "session/set_config_option", {"sessionId": sid, "configId": "thought_level", "value": "low"}, 30)
 
                 ev.setdefault(5, threading.Event())

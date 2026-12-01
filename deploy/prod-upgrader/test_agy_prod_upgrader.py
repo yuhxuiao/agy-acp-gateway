@@ -713,6 +713,7 @@ class UpgraderTest(unittest.TestCase):
 
         self.assertEqual(r_staged.returncode, 0, msg=f"stdout={r_staged.stdout}\nstderr={r_staged.stderr}")
         self.assertEqual((rel_dir / "result").read_text().strip(), "DEPLOYED_AND_VERIFIED")
+        self.assertEqual(json.loads((rel_dir / "production-smoke.json").read_text())["model"], "gemini-4-hydrogen-low")
         self.assertEqual((opt_root / "bin" / "agy-acp-gateway").read_text(), "new-gw-binary")
         self.assertEqual(seen_smoke_paths, ["/v1/messages"])
         logged_urls = curl_log.read_text().splitlines()
@@ -795,11 +796,11 @@ class UpgraderTest(unittest.TestCase):
         self.m.TOKEN.write_text("tok-primary")
         (self.m.DATA / "accounts.json").write_text(json.dumps({"accounts": [
             {"id": "tr20x", "primary": True, "enabled": True, "schedState": "active", "proxyPreset": "direct",
-             "allowedModels": ["gemini-4-neon", "gemini-3.8-flash"]},
+             "allowedModels": ["gemini-4-neon", "gemini-4-hydrogen"]},
             {"id": "uspro", "enabled": True, "schedState": "active", "proxyPreset": "agy-uspro-jp",
-             "allowedModels": ["gemini-4-neon", "gemini-3.8-flash"]},
+             "allowedModels": ["gemini-4-neon", "gemini-4-hydrogen"]},
             {"id": "acc3", "enabled": True, "schedState": "active", "proxyPreset": "agy-acc3-sg",
-             "allowedModels": ["gemini-3.8-flash"]},
+             "allowedModels": ["gemini-4-hydrogen"]},
             {"id": "acc4", "enabled": True, "schedState": "active", "proxyPreset": "agy-acc4-kr",
              "allowedModels": ["claude-sonnet-5-5"]},
         ]}))
@@ -1095,12 +1096,15 @@ class UpgraderTest(unittest.TestCase):
         self.assertFalse((stage / "testdata-0").exists())
 
     def test_fail_closed_candidates_and_go_proxy_allowlist_parity(self):
-        # 1. account_allows_flash parity: None -> True, [] -> False, "*" -> True, exact flash -> True
+        # 1. account_allows_flash parity: None -> True, [] -> False, "*" -> True, exact hydrogen -> True
+        self.assertEqual(self.m.FLASH_MODEL_FAMILY, "gemini-4-hydrogen")
         self.assertTrue(self.m.account_allows_flash({"id": "a"}))
         self.assertTrue(self.m.account_allows_flash({"id": "a", "allowedModels": None}))
         self.assertFalse(self.m.account_allows_flash({"id": "a", "allowedModels": []}))
         self.assertTrue(self.m.account_allows_flash({"id": "a", "allowedModels": ["*"]}))
-        self.assertTrue(self.m.account_allows_flash({"id": "a", "allowedModels": ["GEMINI-3.8-FLASH"]}))
+        self.assertTrue(self.m.account_allows_flash({"id": "a", "allowedModels": ["GEMINI-4-HYDROGEN"]}))
+        self.assertTrue(self.m.account_allows_flash({"id": "a", "allowedModels": ["gemini-4-hydrogen-low"]}))
+        self.assertFalse(self.m.account_allows_flash({"id": "a", "allowedModels": ["GEMINI-3.8-FLASH"]}))
         self.assertFalse(self.m.account_allows_flash({"id": "a", "allowedModels": ["claude-sonnet-5-5"]}))
 
         # 2. Enabled=False primary is dropped even when pool_view is empty; no unsafe primary fallback!
@@ -1455,11 +1459,15 @@ class UpgraderTest(unittest.TestCase):
                 closed.append(True)
                 super().close()
 
+        seen_probe_models = []
+
         def raise_429(req, timeout=180):
+            seen_probe_models.append(json.loads(req.data.decode("utf-8"))["model"])
             raise self.m.urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, TrackedBody(long_envelope))
 
         with mock.patch.object(self.m.urllib.request, "urlopen", side_effect=raise_429):
             ok, status, err_code, detail = self.m.flash_probe("http://127.0.0.1:18890", "k", "t")
+        self.assertEqual(seen_probe_models, ["gemini-4-hydrogen-low"])
         self.assertFalse(ok)
         self.assertEqual(status, 429)
         self.assertEqual(err_code, "pool-monitor-tripped")
@@ -1469,6 +1477,7 @@ class UpgraderTest(unittest.TestCase):
 
         # _live_g4_on returns structured 4-tuple on tool step 1 HTTPError and closes error response
         closed2 = []
+        seen_g4_models = []
 
         class TrackedBody2(io.BytesIO):
             def close(self):
@@ -1480,12 +1489,14 @@ class UpgraderTest(unittest.TestCase):
             yield "http://127.0.0.1:18892", "k"
 
         def raise_tool_429(url, body, key, **kw):
+            seen_g4_models.append(body.get("model"))
             raise self.m.urllib.error.HTTPError(url, 429, "Too Many Requests", {}, TrackedBody2(long_envelope))
 
         with mock.patch.object(self.m, "test_container", side_effect=fake_ctr), \
                 mock.patch.object(self.m, "flash_probe", return_value=(True, 200, "", "200 end_turn 'OK' 0.5s")), \
                 mock.patch.object(self.m, "http_json", side_effect=raise_tool_429):
             ok2, st2, ec2, det2 = self.m._live_g4_on(self.root, self.root / "bin", (self.m.TOKEN, ""))
+        self.assertEqual(seen_g4_models, ["gemini-4-hydrogen-low"])
         self.assertFalse(ok2)
         self.assertEqual(st2, 429)
         self.assertEqual(ec2, "pool-monitor-tripped")
@@ -1686,8 +1697,8 @@ class UpgraderTest(unittest.TestCase):
             "#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n"
             "url = [a for a in args if a.startswith('http://')][-1]\n"
             "if '%{http_code}' in args: sys.stdout.write('401')\n"
-            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-3.8-flash\"}]}')\n"
-            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-3.8-flash\"}]}')\n"
+            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-4-hydrogen\"}]}')\n"
+            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-4-hydrogen\"}]}')\n"
             "elif url.endswith('/api/dashboard'): sys.stdout.write('{\"geminiPool\":{}}')\n"
             "elif url.endswith('/api/upgrade'): sys.stdout.write('{\"enabled\":true}')\n"
         )
@@ -1747,6 +1758,7 @@ class UpgraderTest(unittest.TestCase):
             self.assertEqual(seen_api_keys, ["file-secret-key-123"])
             smoke_doc = json.loads((rel_429 / "production-smoke.json").read_text())
             self.assertTrue(smoke_doc["quota_deferred"])
+            self.assertEqual(smoke_doc["model"], "gemini-4-hydrogen-low")
             self.assertEqual(smoke_doc["http_status"], 429)
 
             # apply_gateway() treats DEPLOYED_QUOTA_DEFERRED as applied
@@ -2748,7 +2760,7 @@ class UpgraderTest(unittest.TestCase):
                 mock.patch.dict(os.environ, {"AGY_ALLOW_BLOCKED_VERSION": "1"}, clear=False):
             self.assertTrue(self.m.allow_blocked_env())
 
-        # 3. blocked_agy_reason mode matrix
+        # 3. blocked_agy_reason mode matrix: 1.5.17 & 1.5.18 remain blocked; 1.5.19 & 1.5.20 are allowed in custom, auto, and default modes
         with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"):
             for mode in ("auto", "default", "custom", "legacy_custom", "unknown"):
                 self.assertIsNone(self.m.blocked_agy_reason("1.5.16", agent_mode_config=mode))
@@ -2757,14 +2769,13 @@ class UpgraderTest(unittest.TestCase):
                     self.assertIsNotNone(r_blk)
                     self.assertIn("agy#1890", r_blk)
                     self.assertIn("agy#1872", r_blk)
-            for ok_mode in ("auto", "default"):
+            for ok_mode in ("auto", "default", "custom", "1x", "ws-bridge"):
                 self.assertIsNone(self.m.blocked_agy_reason("1.5.19", agent_mode_config=ok_mode))
                 self.assertIsNone(self.m.blocked_agy_reason("1.5.20", agent_mode_config=ok_mode))
-            for bad_mode in ("custom", "legacy_custom", "unknown"):
+            for bad_mode in ("legacy_custom", "unknown"):
                 for ver in ("1.5.19", "1.5.20"):
                     r_bad = self.m.blocked_agy_reason(ver, agent_mode_config=bad_mode)
                     self.assertIsNotNone(r_bad, f"{ver} must be blocked under {bad_mode}")
-                    self.assertIn("agy#1890", r_bad)
 
         # Explicit AGY_BLOCKED_VERSIONS wins first (none unblocks all; explicit list blocks listed)
         with mock.patch.dict(os.environ, {"AGY_BLOCKED_VERSIONS": "none"}, clear=False):
@@ -2814,17 +2825,18 @@ class UpgraderTest(unittest.TestCase):
             self.assertEqual(self.m.cmd_apply(types.SimpleNamespace(allow_blocked=False)), 1)
         self.assertEqual(self.m.load_state()["candidate"]["state"], "failed")
 
-        # Install 1.5.19 under live "auto" mode -> list_installed_agy_versions reports blocked=False (and falls back to persisted on "unknown")
+        # Install 1.5.19 under live "custom", "auto", and "default" modes -> list_installed_agy_versions reports blocked=False (and falls back to persisted on "unknown")
         d19 = self.m.AGY_DIR / "1.5.19-bbbb2222"
         d19.mkdir(parents=True, exist_ok=True)
         (d19 / "agy-acp-900k").write_text("agy-1519")
-        with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"), \
-                mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="auto"):
-            vers_live = {x["version"]: x for x in self.m.list_installed_agy_versions()}
-            self.assertFalse(vers_live["1.5.19"]["blocked"])
-            # cmd_switch to 1.5.19 succeeds WITHOUT --allow-blocked when live mode is "auto"
-            self.assertEqual(self.m.cmd_switch(types.SimpleNamespace(target="1.5.19", allow_blocked=False)), 0)
-            self.assertEqual(self.m.current_agy_dir(), d19)
+        for live_ok_mode in ("custom", "default", "auto"):
+            with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"), \
+                    mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value=live_ok_mode):
+                vers_live = {x["version"]: x for x in self.m.list_installed_agy_versions()}
+                self.assertFalse(vers_live["1.5.19"]["blocked"])
+                # cmd_switch to 1.5.19 succeeds WITHOUT --allow-blocked in custom, auto, and default modes
+                self.assertEqual(self.m.cmd_switch(types.SimpleNamespace(target="1.5.19", allow_blocked=False)), 0)
+                self.assertEqual(self.m.current_agy_dir(), d19)
 
         with self._env_without("AGY_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSIONS", "AGY_ALLOW_BLOCKED_VERSION"), \
                 mock.patch.object(self.m, "fetch_gateway_agent_mode", return_value="unknown"):
@@ -2895,6 +2907,15 @@ class UpgraderTest(unittest.TestCase):
         self.assertIn("127.0.0.1:18891/api/upgrade", exec_cmds[0][-1])
         self.assertIn("--hook-deny-native", exec_cmds[0][-1])
         self.assertTrue(all("/api/upgrade" not in u for u in seen_urls))
+
+        # 2b. v2.4.4 auto mode resolving agentMode="custom" (--agent ws-bridge) is accepted cleanly
+        cap_payload = {"enabled": True, "agentMode": "custom", "agentModeConfig": "auto"}
+        seen_cmds.clear()
+        with mock.patch.dict(os.environ, {"AGY_ACP_AGENT_MODE": "auto"}, clear=False), \
+                mock.patch.object(self.m, "run", side_effect=spy_run), \
+                mock.patch.object(self.m.urllib.request, "urlopen", side_effect=spy_urlopen):
+            with self.m.test_container(cand_bin, stage, (self.m.TOKEN, "")):
+                pass
 
         # 3. Pre-v2.4.0 container image (missing agentModeConfig) fails closed and still removes TEST_CONTAINER
         cap_payload = {"enabled": True}
@@ -3009,8 +3030,8 @@ class UpgraderTest(unittest.TestCase):
             "#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n"
             "url = [a for a in args if a.startswith('http://')][-1]\n"
             "if '%{http_code}' in args: sys.stdout.write('401')\n"
-            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-3.8-flash\"}]}')\n"
-            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-3.8-flash\"}]}')\n"
+            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-4-hydrogen\"}]}')\n"
+            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-4-hydrogen\"}]}')\n"
             "elif url.endswith('/api/dashboard'): sys.stdout.write('{\"geminiPool\":{}}')\n"
             "elif url.endswith('/api/upgrade'): sys.stdout.write('{\"enabled\":true}')\n"
         )
@@ -3230,8 +3251,8 @@ class UpgraderTest(unittest.TestCase):
             "#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n"
             "url = [a for a in args if a.startswith('http://')][-1]\n"
             "if '%{http_code}' in args: sys.stdout.write('401')\n"
-            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-3.8-flash\"}]}')\n"
-            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-3.8-flash\"}]}')\n"
+            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-4-hydrogen\"}]}')\n"
+            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-4-hydrogen\"}]}')\n"
             "elif url.endswith('/api/dashboard'): sys.stdout.write('{\"geminiPool\":{}}')\n"
             "elif url.endswith('/api/upgrade'): sys.stdout.write('{\"enabled\":true}')\n",
             encoding="utf-8",
@@ -3628,9 +3649,9 @@ class UpgraderTest(unittest.TestCase):
             "        sys.exit(22)\n"
             "    if want_code: sys.stdout.write('200'); sys.exit(0)\n"
             "    if url.endswith('/v1/models'):\n"
-            "        sys.stdout.write('{\"data\":[{\"id\":\"gemini-3.8-flash\"}]}')\n"
+            "        sys.stdout.write('{\"data\":[{\"id\":\"gemini-4-hydrogen\"}]}')\n"
             "    else:\n"
-            "        sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-3.8-flash\"}]}')\n"
+            "        sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-4-hydrogen\"}]}')\n"
             "    sys.exit(0)\n"
             "if url.endswith('/api/dashboard') or url.endswith('/api/upgrade'):\n"
             "    dash_auth = cfg.get('dash_auth_enabled', True)\n"

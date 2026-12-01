@@ -319,7 +319,7 @@ def parse_err_code(body_text):
 key = resolve_gateway_key()
 gw_port = int(sys.argv[2])
 body = {
-    "model": "gemini-3.8-flash-low",
+    "model": "gemini-4-hydrogen-low",
     "max_tokens": 12,
     "system": "Reply briefly. Do not use any tools.",
     "messages": [{"role": "user", "content": "Reply with exactly: OK"}],
@@ -343,7 +343,7 @@ except urllib.error.HTTPError as exc:
     out = {
         "ok": is_quota,
         "quota_deferred": is_quota,
-        "model": "gemini-3.8-flash-low",
+        "model": "gemini-4-hydrogen-low",
         "generation_requests": 1,
         "http_status": exc.code,
         "error_code": err_code,
@@ -360,7 +360,7 @@ ok = status == 200 and data.get("stop_reason") == "end_turn" and bool(re.fullmat
 out = {
     "ok": ok,
     "quota_deferred": False,
-    "model": "gemini-3.8-flash-low",
+    "model": "gemini-4-hydrogen-low",
     "generation_requests": 1,
     "http_status": status,
     "stop_reason": data.get("stop_reason"),

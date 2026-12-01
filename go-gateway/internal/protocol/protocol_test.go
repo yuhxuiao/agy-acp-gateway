@@ -15,9 +15,13 @@ func TestModelRegistryAndPricing(t *testing.T) {
 	if sel.Model == nil || sel.Tier != "medium" {
 		t.Fatalf("unexpected selection: %+v", sel)
 	}
-	priced := PriceUsage(GetModel("gemini-3.8-flash"), 1000, 10000, 500, 100, 0)
+	priced := PriceUsage(GetModel("gemini-4-hydrogen"), 1000, 10000, 500, 100, 0)
 	if priced.CostUsd <= 0 || priced.SavedUsd <= 0 {
 		t.Fatalf("expected positive pricing and savings: %+v", priced)
+	}
+	retiredPriced := PriceUsage(GetModelOrRetired("gemini-3.8-flash"), 1000, 10000, 500, 100, 0)
+	if retiredPriced.CostUsd <= 0 || retiredPriced.SavedUsd <= 0 {
+		t.Fatalf("expected positive historical pricing for retired gemini-3.8-flash: %+v", retiredPriced)
 	}
 }
 
