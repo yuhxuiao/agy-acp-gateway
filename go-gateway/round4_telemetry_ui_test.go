@@ -633,6 +633,231 @@ vm.runInNewContext(code + '\n;this.__up = up;', ctx);
   vmState.quotaCollapsed = false;
   ctx.render(allDisabled, false);
   assert.strictEqual(ctx.getVisibleInstances(allDisabled).length, 1, 'when all accounts are disabled, fallback must keep primary visible');
+
+  // 6) Carbon Audit UI fixes (P1 #1, P1 #2, P2 #3, P2 #4):
+  // (a) Carbon P1 #1: full single-child projection without disabled primary agyVersion/windows/turns/anomalies leakage
+  const projOneChild = JSON.parse(JSON.stringify(samplePayload));
+  projOneChild.gateway.agyVersion = '1.5.18'; // disabled primary blocked version must NOT leak
+  projOneChild.gateway.tosTripped = true;
+  projOneChild.gateway.tosTrippedReason = 'disabled primary tos';
+  projOneChild.quota = { status: 'not_enabled', error: '账号已停用', updatedAt: '2026-12-01T08:00:00Z', groups: [] };
+  const childWin = JSON.parse(JSON.stringify(samplePayload.windows));
+  childWin.rolling5h.stepsCount = 99;
+  const childOnlyInst = mkInst('acc4', 'ChildOnly', false, false, 0.88);
+  childOnlyInst.gateway.agyVersion = '1.5.20';
+  childOnlyInst.windows = childWin;
+  childOnlyInst.canaryRoutes = [{ instanceId: 'acc4', modelId: 'gemini-4-carbon', modelLabel: 'Gemini 4 Carbon', servedModel: 'child-canary-v1', steps: 3, live: true }];
+  childOnlyInst.cacheWarnings = [{ instanceId: 'acc4', modelId: 'gemini-4-carbon', modelLabel: 'Gemini 4 Carbon', streak: 4, uncachedTokens: 32000, contextTokens: 120000 }];
+  projOneChild.instances = [
+    mkInst('tr20x', 'PrimaryDisabled', true, true, null),
+    childOnlyInst,
+  ];
+  projOneChild.liveSessions = [
+    { instanceId: 'tr20x', sessionId: 'sid-prim-leak', convKey: 'sid:prim', model: 'gemini-4-carbon', status: 'IDLE' },
+    { instanceId: 'acc4', sessionId: 'sid-child-ok', convKey: 'sid:child', model: 'gemini-4-carbon', status: 'IDLE' },
+  ];
+  projOneChild.gatewayTurns = [
+    { instanceId: 'tr20x', convKey: 'sid:prim', turnIndex: 1, sessionId: 'sid-prim-leak', model: 'gemini-4-carbon', mode: 'cold_start', stopReason: 'end_turn', costUsd: 1.0 },
+    { instanceId: 'acc4', convKey: 'sid:child', turnIndex: 2, sessionId: 'sid-child-ok', model: 'gemini-4-carbon', mode: 'sticky_delta', stopReason: 'end_turn', costUsd: 0.2 },
+  ];
+  projOneChild.recentDbSteps = [
+    { instanceId: 'tr20x', ts: '2026-12-01T09:00:00Z', sessionId: 'sid-prim-leak', stepIdx: 1, modelId: 'gemini-4-carbon', alignedHitRate: '0%', costUsd: 1.0 },
+    { instanceId: 'acc4', ts: '2026-12-01T09:01:00Z', sessionId: 'sid-child-ok', stepIdx: 2, modelId: 'gemini-4-carbon', alignedHitRate: '99%', costUsd: 0.05 },
+  ];
+  projOneChild.canaryRoutes = [
+    { instanceId: 'tr20x', modelId: 'gemini-4-carbon', servedModel: 'prim-canary-leak', steps: 1, live: true },
+    { instanceId: 'acc4', modelId: 'gemini-4-carbon', servedModel: 'child-canary-v1', steps: 3, live: true },
+  ];
+  projOneChild.cacheWarnings = [
+    { instanceId: 'tr20x', modelId: 'gemini-4-carbon', streak: 9, uncachedTokens: 99999 },
+    { instanceId: 'acc4', modelId: 'gemini-4-carbon', streak: 4, uncachedTokens: 32000 },
+  ];
+  projOneChild.quotaBurnAnomalies = [
+    { accountId: 'tr20x', accountLabel: 'PrimaryDisabled', window: '5h', kind: 'multiplier_anomaly', severity: 'critical', poolUsedUsd: 80, expectedUsd: 20, ratio: 4.0 },
+    { accountId: 'acc4', accountLabel: 'ChildOnly', window: 'weekly', kind: 'weekly_cap_shrink', severity: 'warn', poolUsedUsd: 120, expectedUsd: 75, ratio: 1.6, impliedCapUsd: 511, windowRatio: 2.8 },
+  ];
+  projOneChild.poolRouting = {
+    routing: { strategy: 'round-robin' },
+    groups: [],
+    poolStats: {
+      totalAccounts: 2, enabledAccounts: 1, healthyAccounts: 1,
+      monitorTrips: { tr20x: { trippedUntil: '2099-01-01T00:00:00Z' } },
+      monitorBudgets: { tr20x: { calls5h: 99, hardCap: 60, zone: 'red' } },
+    },
+  };
+  ctx.__up.data = null;
+  vmState.inst = 'ALL';
+  const viewOne = ctx.projectInstanceView(projOneChild);
+  assert.strictEqual(viewOne.gateway.agyVersion, '1.5.20', 'single-child projection must use child agyVersion, not disabled primary 1.5.18');
+  assert.strictEqual(viewOne.gateway.tosTripped, false, 'single-child projection must not inherit disabled primary tosTripped');
+  assert.strictEqual(viewOne.windows.rolling5h.stepsCount, 99, 'single-child projection must project child windows');
+  assert.strictEqual(viewOne.liveSessions.length, 1);
+  assert.strictEqual(viewOne.liveSessions[0].sessionId, 'sid-child-ok', 'single-child projection must filter liveSessions to child');
+  assert.strictEqual(viewOne.gatewayTurns.length, 1);
+  assert.strictEqual(viewOne.gatewayTurns[0].sessionId, 'sid-child-ok', 'single-child projection must filter gatewayTurns to child');
+  assert.strictEqual(viewOne.recentDbSteps.length, 1);
+  assert.strictEqual(viewOne.recentDbSteps[0].sessionId, 'sid-child-ok', 'single-child projection must filter recentDbSteps to child');
+  assert.strictEqual(viewOne.canaryRoutes.length, 1);
+  assert.strictEqual(viewOne.canaryRoutes[0].servedModel, 'child-canary-v1', 'single-child projection must project child canaryRoutes');
+  assert.strictEqual(viewOne.cacheWarnings.length, 1);
+  assert.strictEqual(viewOne.quotaBurnAnomalies.length, 1);
+  assert.strictEqual(viewOne.quotaBurnAnomalies[0].accountId, 'acc4', 'single-child projection must filter quotaBurnAnomalies to child');
+
+  // Carbon P1 #1 (multi-child ALL view filtering): disabled primary items never leak into visible ALL view
+  const projMultiChild = JSON.parse(JSON.stringify(projOneChild));
+  projMultiChild.instances = [
+    mkInst('tr20x', 'PrimaryDisabled', true, true, null),
+    childOnlyInst,
+    mkInst('acc5', 'ChildB', false, false, 0.77),
+  ];
+  projMultiChild.poolRouting.poolStats.totalAccounts = 3;
+  projMultiChild.poolRouting.poolStats.enabledAccounts = 2;
+  projMultiChild.poolRouting.poolStats.healthyAccounts = 2;
+  vmState.inst = 'ALL';
+  const viewMulti = ctx.projectInstanceView(projMultiChild);
+  assert(viewMulti.liveSessions.every(s => s.instanceId !== 'tr20x'), 'ALL view must exclude disabled primary liveSessions');
+  assert(viewMulti.gatewayTurns.every(t => t.instanceId !== 'tr20x'), 'ALL view must exclude disabled primary gatewayTurns');
+  assert(viewMulti.recentDbSteps.every(r => r.instanceId !== 'tr20x'), 'ALL view must exclude disabled primary recentDbSteps');
+  assert(viewMulti.canaryRoutes.every(r => r.instanceId !== 'tr20x'), 'ALL view must exclude disabled primary canaryRoutes');
+  assert(viewMulti.cacheWarnings.every(w => w.instanceId !== 'tr20x'), 'ALL view must exclude disabled primary cacheWarnings');
+  assert(viewMulti.quotaBurnAnomalies.every(a => a.accountId !== 'tr20x'), 'ALL view must exclude disabled primary quotaBurnAnomalies');
+
+  // (b) Carbon P2 #3: buildPoolCtrlBarHTML via render() must skip disabled primary monitorTrips/monitorBudgets
+  vmState.inst = 'ALL';
+  ctx.render(projOneChild, false);
+  const ctrlHTML = getEl('pool-ctrl-bar').innerHTML;
+  assert(!ctrlHTML.includes('检查 429') && !ctrlHTML.includes('检查已满'), 'pool-ctrl-bar must skip disabled primary historical monitorTrips/monitorBudgets: ' + ctrlHTML);
+
+  // (c) Carbon P1 #2: clicking [data-jump-inst] on single active child enters #quota-single and reveals return tab bar
+  assert.strictEqual(getEl('quota-single').hidden, true, 'before jump, multi-account pool with 1 active child stays in quota-multi');
+  assert.strictEqual(getEl('inst-seg').hidden, true, 'before jump, inst-seg stays hidden when state.inst === ALL and vis.length === 1');
+  const jumpBtn = new Elem('', 'BUTTON');
+  jumpBtn.dataset.jumpInst = 'acc4';
+  jumpBtn.closest = (sel) => sel === '[data-jump-inst]' ? jumpBtn : null;
+  getEl('quota-multi').dispatch('click', { target: jumpBtn });
+  assert.strictEqual(vmState.inst, 'acc4', 'clicking [data-jump-inst] must keep state.inst === acc4');
+  assert.strictEqual(getEl('quota-single').hidden, false, 'clicking [data-jump-inst] must enter #quota-single detail view');
+  assert.strictEqual(getEl('quota-multi').hidden, true, 'entering #quota-single must hide #quota-multi');
+  assert.strictEqual(getEl('inst-bar').hidden, false, 'drilled single active child must show #inst-bar for return navigation');
+  assert.strictEqual(getEl('inst-seg').hidden, false, 'drilled single active child must show #inst-seg for return navigation');
+  assert(getEl('inst-seg').innerHTML.includes('全部 (1)'), 'return tab bar must show 全部 (1): ' + getEl('inst-seg').innerHTML);
+  ctx.setInstanceView('ALL');
+  assert.strictEqual(vmState.inst, 'ALL', 'returning to ALL restores state.inst');
+  assert.strictEqual(getEl('inst-seg').hidden, true, 'returning to ALL hides redundant 1-item inst-seg again');
+  assert.strictEqual(getEl('quota-multi').hidden, false, 'returning to ALL restores #quota-multi');
+
+  // (d) Carbon P2 #4: #quota-note status text for loading / not_enabled (disabled vs unauth) / error
+  const noteCase = JSON.parse(JSON.stringify(samplePayload));
+  delete noteCase.instances;
+  delete noteCase.poolRouting;
+  noteCase.quota = { status: 'loading', groups: [] };
+  ctx.render(noteCase, false);
+  assert.strictEqual(getEl('quota-note').textContent, '同步中', 'loading status must render 同步中');
+
+  noteCase.quota = { status: 'not_enabled', error: '', groups: [] };
+  ctx.render(noteCase, false);
+  assert.strictEqual(getEl('quota-note').textContent, '待授权', 'not_enabled without disabled error must render 待授权');
+
+  noteCase.quota = { status: 'not_enabled', error: '账号已停用', groups: [] };
+  ctx.render(noteCase, false);
+  assert.strictEqual(getEl('quota-note').textContent, '已停用', 'not_enabled with 账号已停用 must render 已停用');
+
+  noteCase.quota = { status: 'error', error: 'timeout', groups: [] };
+  ctx.render(noteCase, false);
+  assert.strictEqual(getEl('quota-note').textContent, '读取异常', 'error status must render 读取异常');
+
+  // 7) Quota Implied-Cap & Weekly-Cap Shrinkage Diagnostic UI:
+  // (a) weekly_cap_shrink pill + banner + implied-cap tooltip in multi-account card & single-account footer
+  const shrinkPayload = JSON.parse(JSON.stringify(samplePayload));
+  shrinkPayload.gateway.agentMode = 'custom';
+  shrinkPayload.quota.deduction = {
+    cap5hUsd: 200, capWeeklyUsd: 800,
+    poolUsed5hUsd: 40, poolUsedWeeklyUsd: 160,
+    localTotal5hUsd: 36.4, localSteps5h: 10,
+    localTotalWeeklyUsd: 102.2, localStepsWeekly: 28,
+    impliedCap5hUsd: 182, impliedCapWeeklyUsd: 511,
+    ratio5hToWeekly: 2.8, deltaRatio5hToWeekly: 2.6,
+    burnAnomalyWeekly: {
+      kind: 'weekly_cap_shrink', severity: 'warn',
+      poolUsedUsd: 160, expectedUsd: 102.2, ratio: 1.57,
+      impliedCapUsd: 511, nominalCapUsd: 800, windowRatio: 2.8, deltaWindowRatio: 2.6,
+      detail: '5h 池正常，按本机实耗反推 7d 周限约 $511',
+    },
+  };
+  shrinkPayload.quotaBurnAnomalies = [{
+    accountId: 'acc4', accountLabel: 'UltraChild', window: 'weekly',
+    kind: 'weekly_cap_shrink', severity: 'warn',
+    poolUsedUsd: 160, expectedUsd: 102.2, ratio: 1.57,
+    impliedCapUsd: 511, windowRatio: 2.8, deltaWindowRatio: 2.6,
+    detail: '5h 池正常，按本机实耗反推 7d 周限约 $511',
+  }];
+  vmState.inst = 'ALL';
+  ctx.render(shrinkPayload, false);
+  const gemBadgeShrink = getEl('b-gem').innerHTML;
+  assert(gemBadgeShrink.includes('周限 ~$511 (2.6x)'), 'single-account b-gem must render weekly_cap_shrink badge: ' + gemBadgeShrink);
+  assert(gemBadgeShrink.includes('标称周限 $800 vs 反推 ~$511'), 'weekly_cap_shrink tooltip must include nominal vs implied cap: ' + gemBadgeShrink);
+  const fGemHTML = getEl('f-gem').innerHTML;
+  assert(fGemHTML.includes('反推池容 ~$182') && fGemHTML.includes('反推池容 ~$511') && fGemHTML.includes('5h/7d 2.8x') && fGemHTML.includes('实时 2.6x'),
+    'single-account #f-gem must display implied cap & ratio: ' + fGemHTML);
+  const shrinkBanner = getEl('sys-banners').innerHTML;
+  assert(shrinkBanner.includes('周限池疑似缩水'), 'all weekly_cap_shrink must render 周限池疑似缩水 banner heading: ' + shrinkBanner);
+  assert(shrinkBanner.includes('属上游配额变化而非网关倍率故障'), 'weekly_cap_shrink banner must include root-cause hint: ' + shrinkBanner);
+  assert(shrinkBanner.includes('反推周限 ~$511') && shrinkBanner.includes('5h/7d 2.6x'), 'weekly_cap_shrink banner chip must display impliedCapUsd & ratio: ' + shrinkBanner);
+
+  // Multi-instance card footTitle implied-cap tooltip + cap_or_price_shift badge & banner
+  const shiftPayload = JSON.parse(JSON.stringify(samplePayload));
+  const instA = mkInst('acc4', 'AccShiftA', false, false, 0.72);
+  instA.quota.deduction = {
+    cap5hUsd: 200, capWeeklyUsd: 800,
+    poolUsed5hUsd: 56, poolUsedWeeklyUsd: 160,
+    localTotal5hUsd: 28, localTotalWeeklyUsd: 80,
+    impliedCap5hUsd: 182, impliedCapWeeklyUsd: 511,
+    deltaRatio5hToWeekly: 2.6,
+    burnAnomaly5h: {
+      kind: 'cap_or_price_shift', severity: 'warn',
+      poolUsedUsd: 56, expectedUsd: 28, ratio: 2.0,
+      impliedCapUsd: 100, detail: '5h 与 7d 同步偏高 2.0x',
+    },
+  };
+  const instB = mkInst('acc5', 'AccMultB', false, false, 0.65);
+  instB.gateway.agentMode = 'custom';
+  instB.quota.deduction = {
+    cap5hUsd: 200, capWeeklyUsd: 800,
+    poolUsed5hUsd: 70, poolUsedWeeklyUsd: 140,
+    localTotal5hUsd: 17.5, localTotalWeeklyUsd: 35,
+    burnAnomaly5h: {
+      kind: 'multiplier_anomaly', severity: 'critical',
+      poolUsedUsd: 70, expectedUsd: 17.5, ratio: 4.0, agyVersion: '1.5.18',
+    },
+  };
+  shiftPayload.instances = [instA, instB];
+  shiftPayload.poolRouting = { routing: { strategy: 'round-robin' }, groups: [], poolStats: { totalAccounts: 2, enabledAccounts: 2, healthyAccounts: 2 } };
+  shiftPayload.quotaBurnAnomalies = [{
+    accountId: 'acc4', accountLabel: 'AccShiftA', window: '5h',
+    kind: 'cap_or_price_shift', severity: 'warn',
+    poolUsedUsd: 56, expectedUsd: 28, ratio: 2.0, impliedCapUsd: 100,
+    detail: '5h 与 7d 同步偏高 2.0x',
+  }];
+  vmState.inst = 'ALL';
+  ctx.render(shiftPayload, false);
+  const multiHTML = getEl('quota-multi').innerHTML;
+  assert(multiHTML.includes('扣额偏移 2.0x'), 'multi-instance card must render cap_or_price_shift pill: ' + multiHTML);
+  assert(multiHTML.includes('反推池容: 5h ~$182 · 7d ~$511 · 5h/7d 2.8x (实时 2.6x)'),
+    'multi-instance card footTitle must render implied-cap summary tooltip: ' + multiHTML);
+  assert(multiHTML.includes('切换为官方默认模式'), 'multiplier_anomaly in custom mode must mention switching to 官方默认 mode in tooltip: ' + multiHTML);
+  const shiftBanner = getEl('sys-banners').innerHTML;
+  assert(shiftBanner.includes('5h 与 7d 扣额同步偏高') && shiftBanner.includes('quota_calibrate.py'),
+    'all cap_or_price_shift must render 5h 与 7d 扣额同步偏高 banner: ' + shiftBanner);
+
+  // Mixed anomaly kinds -> fallback heading 扣费倍率或额度异常
+  shiftPayload.quotaBurnAnomalies.push({
+    accountId: 'acc5', accountLabel: 'AccMultB', window: '5h',
+    kind: 'multiplier_anomaly', severity: 'critical',
+    poolUsedUsd: 70, expectedUsd: 17.5, ratio: 4.0, agyVersion: '1.5.18',
+  });
+  ctx.render(shiftPayload, false);
+  assert(getEl('sys-banners').innerHTML.includes('扣费倍率或额度异常'),
+    'mixed/multiplier burn anomalies must render 扣费倍率或额度异常 heading: ' + getEl('sys-banners').innerHTML);
 })().catch(err => {
   console.error(err);
   process.exit(1);

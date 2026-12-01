@@ -1688,21 +1688,44 @@ function setInstanceView(instId) {
   try { localStorage.setItem('acp.inst', state.inst); } catch (e) {}
   if (state.data) render(state.data, false);
 }
+function projectSingleInstanceView(d, target) {
+  return {
+    now: d.now,
+    instanceId: target.id,
+    health: target.health || null,
+    poolRouting: d.poolRouting || null,
+    gateway: {
+      ...(d.gateway || {}),
+      ...(target.gateway || {}),
+      agyVersion: (target.gateway && target.gateway.agyVersion) || '',
+      tosTripped: !!(target.gateway && target.gateway.tosTripped),
+      tosTrippedReason: (target.gateway && target.gateway.tosTrippedReason) || '',
+    },
+    quota: target.quota || d.quota,
+    windows: target.windows || d.windows,
+    canaryRoutes: target.canaryRoutes || [],
+    cacheWarnings: target.cacheWarnings || [],
+    quotaBurnAnomalies: Array.isArray(d.quotaBurnAnomalies)
+      ? d.quotaBurnAnomalies.filter(a => a && (a.accountId || a.instanceId) === target.id)
+      : (Array.isArray(target.quotaBurnAnomalies) ? target.quotaBurnAnomalies : []),
+    liveSessions: (d.liveSessions || []).filter(s => s && s.instanceId === target.id),
+    gatewayTurns: (d.gatewayTurns || []).filter(t => t && t.instanceId === target.id),
+    recentDbSteps: (d.recentDbSteps || []).filter(r => r && r.instanceId === target.id),
+    instances: d.instances,
+  };
+}
 function projectInstanceView(d) {
   const vis = getVisibleInstances(d);
   if (vis.length <= 1) {
-    if (state.inst !== 'ALL') {
+    if (state.inst !== 'ALL' && !vis.some(x => x && x.id === state.inst)) {
       state.inst = 'ALL';
       try { localStorage.setItem('acp.inst', 'ALL'); } catch (e) {}
     }
+    if (vis.length === 1 && state.inst === vis[0].id) {
+      return projectSingleInstanceView(d, vis[0]);
+    }
     if (vis.length === 1 && Array.isArray(d && d.instances) && d.instances.length > 1 && isInstanceDisabled(d.instances[0])) {
-      const only = vis[0];
-      return {
-        ...d,
-        instanceId: only.id,
-        health: only.health || d.health || null,
-        quota: only.quota || d.quota,
-      };
+      return projectSingleInstanceView(d, vis[0]);
     }
     return d;
   }
@@ -1711,25 +1734,22 @@ function projectInstanceView(d) {
     if (!found) {
       state.inst = 'ALL';
       try { localStorage.setItem('acp.inst', 'ALL'); } catch (e) {}
-      return d;
+    } else {
+      return projectSingleInstanceView(d, found);
     }
+  }
+  if (Array.isArray(d && d.instances) && vis.length < d.instances.length && state.inst === 'ALL') {
+    const visIds = new Set(vis.map(x => x && x.id).filter(Boolean));
     return {
-      now: d.now,
-      instanceId: found.id,
-      health: found.health || null,
-      poolRouting: d.poolRouting || null,
-      gateway: found.gateway || d.gateway,
-      quota: found.quota || d.quota,
-      windows: found.windows || d.windows,
-      canaryRoutes: found.canaryRoutes || [],
-      cacheWarnings: found.cacheWarnings || [],
+      ...d,
+      liveSessions: (d.liveSessions || []).filter(s => s && visIds.has(s.instanceId)),
+      gatewayTurns: (d.gatewayTurns || []).filter(t => t && visIds.has(t.instanceId)),
+      recentDbSteps: (d.recentDbSteps || []).filter(r => r && visIds.has(r.instanceId)),
+      canaryRoutes: (d.canaryRoutes || []).filter(r => r && visIds.has(r.instanceId)),
+      cacheWarnings: (d.cacheWarnings || []).filter(w => w && visIds.has(w.instanceId)),
       quotaBurnAnomalies: Array.isArray(d.quotaBurnAnomalies)
-        ? d.quotaBurnAnomalies.filter(a => a && a.accountId === found.id)
-        : (Array.isArray(found.quotaBurnAnomalies) ? found.quotaBurnAnomalies : []),
-      liveSessions: (d.liveSessions || []).filter(s => s.instanceId === found.id),
-      gatewayTurns: (d.gatewayTurns || []).filter(t => t.instanceId === found.id),
-      recentDbSteps: (d.recentDbSteps || []).filter(r => r.instanceId === found.id),
-      instances: d.instances,
+        ? d.quotaBurnAnomalies.filter(a => a && visIds.has(a.accountId || a.instanceId))
+        : [],
     };
   }
   return d;
@@ -2364,7 +2384,35 @@ function fmtBurnWindowLabel(win) {
   return String(win || '').trim();
 }
 
-function buildBurnAnomalyPillsHTML(ded, fallbackAgyVer = '') {
+function fmtImpliedCap(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v <= 0) return '';
+  return capUsd(v >= 50 ? Math.round(v) : Math.round(v * 10) / 10);
+}
+
+function buildImpliedCapSummary(ded) {
+  if (!ded || typeof ded !== 'object') return null;
+  const c5 = Number(ded.impliedCap5hUsd);
+  const cw = Number(ded.impliedCapWeeklyUsd);
+  const has5 = Number.isFinite(c5) && c5 > 0;
+  const hasW = Number.isFinite(cw) && cw > 0;
+  if (!has5 && !hasW) return null;
+  const parts = [];
+  if (has5) parts.push('5h ~' + fmtImpliedCap(c5));
+  if (hasW) parts.push('7d ~' + fmtImpliedCap(cw));
+  const rawRatio = Number(ded.ratio5hToWeekly);
+  const ratioVal = (Number.isFinite(rawRatio) && rawRatio > 0)
+    ? rawRatio
+    : (has5 && hasW ? cw / c5 : 0);
+  if (ratioVal > 0) parts.push('5h/7d ' + ratioVal.toFixed(1) + 'x');
+  const rawDelta = Number(ded.deltaRatio5hToWeekly);
+  const deltaVal = (Number.isFinite(rawDelta) && rawDelta > 0) ? rawDelta : 0;
+  let text = parts.join(' · ');
+  if (deltaVal > 0) text += ' (实时 ' + deltaVal.toFixed(1) + 'x)';
+  return { text, c5: has5 ? c5 : null, cw: hasW ? cw : null, ratioVal, deltaVal };
+}
+
+function buildBurnAnomalyPillsHTML(ded, fallbackAgyVer = '', fallbackAgentMode = '') {
   if (!ded || typeof ded !== 'object') return '';
   const items = [];
   if (ded.burnAnomaly5h && typeof ded.burnAnomaly5h === 'object') {
@@ -2375,21 +2423,55 @@ function buildBurnAnomalyPillsHTML(ded, fallbackAgyVer = '') {
   }
   if (!items.length) return '';
   const multi = items.length > 1;
+  const resolvedMode = String(fallbackAgentMode || '').trim().toLowerCase()
+    || (typeof resolveDashboardAgentModeState === 'function' ? resolveDashboardAgentModeState(state.data).runningMode : '');
   return items.map(({ win, anom }) => {
     const kind = String(anom.kind || '').trim().toLowerCase();
     const sev = String(anom.severity || '').trim().toLowerCase();
     const isCrit = sev === 'critical';
     const ratioTxt = fmtBurnRatio(anom.ratio);
     const ver = String(anom.agyVersion || fallbackAgyVer || '').trim();
-    const baseLbl = kind === 'unattributed_burn'
-      ? '账单偏差'
-      : ('倍率异常' + (ratioTxt ? ' ' + ratioTxt : ''));
-    const pillLbl = multi ? (baseLbl + ' (' + win + ')') : baseLbl;
-    const tipParts = [
-      win + ' 实扣 ' + usd(anom.poolUsedUsd || 0) + ' vs 预期 ' + usd(anom.expectedUsd || 0) + (ratioTxt ? ' (' + ratioTxt + ')' : ''),
-    ];
-    if (ver) tipParts.push('agy ' + ver);
-    if (anom.detail) tipParts.push(String(anom.detail));
+    let baseLbl = '';
+    const tipParts = [];
+
+    if (kind === 'weekly_cap_shrink') {
+      const impCap = fmtImpliedCap(anom.impliedCapUsd);
+      const nomCapVal = Number(anom.nominalCapUsd || (win === '7d' ? ded.capWeeklyUsd : ded.cap5hUsd));
+      const nomCap = Number.isFinite(nomCapVal) && nomCapVal > 0 ? capUsd(nomCapVal) : '';
+      const dRatio = Number(anom.deltaWindowRatio);
+      const wRatio = Number(anom.windowRatio);
+      const dispRatio = (Number.isFinite(dRatio) && dRatio > 0) ? dRatio : ((Number.isFinite(wRatio) && wRatio > 0) ? wRatio : 0);
+      baseLbl = (impCap ? '周限 ~' + impCap : '周限缩水') + (dispRatio > 0 ? ' (' + dispRatio.toFixed(1) + 'x)' : '');
+      if (nomCap && impCap) tipParts.push('标称周限 ' + nomCap + ' vs 反推 ~' + impCap);
+      else if (impCap) tipParts.push('反推周限 ~' + impCap);
+      if (Number.isFinite(wRatio) && wRatio > 0) tipParts.push('5h/7d 比 ' + wRatio.toFixed(1) + 'x');
+      if (Number.isFinite(dRatio) && dRatio > 0) tipParts.push('实时增量比 ' + dRatio.toFixed(1) + 'x');
+      if (anom.detail) tipParts.push(String(anom.detail));
+      else tipParts.push('5h 池正常，属上游 7d 周限缩水而非网关倍率故障');
+    } else if (kind === 'cap_or_price_shift') {
+      baseLbl = '扣额偏移' + (ratioTxt ? ' ' + ratioTxt : '');
+      tipParts.push(win + ' 实扣 ' + usd(anom.poolUsedUsd || 0) + ' vs 预期 ' + usd(anom.expectedUsd || 0) + (ratioTxt ? ' (' + ratioTxt + ')' : ''));
+      const impCap = fmtImpliedCap(anom.impliedCapUsd);
+      if (impCap) tipParts.push('反推容量 ~' + impCap);
+      if (ver) tipParts.push('agy ' + ver);
+      if (anom.detail) tipParts.push(String(anom.detail));
+      else tipParts.push('5h 与 7d 双池同步偏离标称单价或容量，建议持续观察或使用 quota_calibrate.py 复测');
+    } else if (kind === 'unattributed_burn') {
+      baseLbl = '账单偏差';
+      tipParts.push(win + ' 实扣 ' + usd(anom.poolUsedUsd || 0) + ' vs 预期 ' + usd(anom.expectedUsd || 0) + (ratioTxt ? ' (' + ratioTxt + ')' : ''));
+      if (ver) tipParts.push('agy ' + ver);
+      if (anom.detail) tipParts.push(String(anom.detail));
+    } else {
+      baseLbl = '倍率异常' + (ratioTxt ? ' ' + ratioTxt : '');
+      tipParts.push(win + ' 实扣 ' + usd(anom.poolUsedUsd || 0) + ' vs 预期 ' + usd(anom.expectedUsd || 0) + (ratioTxt ? ' (' + ratioTxt + ')' : ''));
+      if (ver) tipParts.push('agy ' + ver);
+      if (anom.detail) tipParts.push(String(anom.detail));
+      if (resolvedMode === 'custom') {
+        tipParts.push('当前为自定义纯净模式，可在顶部切换为官方默认模式排查');
+      }
+    }
+
+    const pillLbl = (multi && kind !== 'weekly_cap_shrink') ? (baseLbl + ' (' + win + ')') : baseLbl;
     return '<span class="pool-badge ' + (isCrit ? 'bad' : 'warn') + ' num" title="' + esc(tipParts.join(' · ')) + '">' +
       svg('triangle-alert') + esc(pillLbl) + '</span>';
   }).join('');
@@ -2707,7 +2789,7 @@ function poolAlertHTML(st, err) {
   return '';
 }
 
-function poolMetricCells({ used5h, cap5h, local5h, steps5h, idle5h, mon5hUsd, mon5hCalls, mon5hEsc, usedWk, capWk, localWk, stepsWk, monWkUsd, monWkCalls, monWkEsc, known }) {
+function poolMetricCells({ used5h, cap5h, local5h, steps5h, idle5h, mon5hUsd, mon5hCalls, mon5hEsc, usedWk, capWk, localWk, stepsWk, monWkUsd, monWkCalls, monWkEsc, impliedCap5h, impliedCapWk, ratio5hToWk, deltaRatio5hToWk, known }) {
   const dash = '<span class="dim">--</span>';
   const sub5h = !known ? '暂无读数'
     : idle5h && !local5h ? '新窗口待激活'
@@ -2721,7 +2803,26 @@ function poolMetricCells({ used5h, cap5h, local5h, steps5h, idle5h, mon5hUsd, mo
   const monSub5h = monLine(mon5hUsd, mon5hCalls, mon5hEsc);
   const monSubWk = monLine(monWkUsd, monWkCalls, monWkEsc);
 
-  const gapTip = (off, loc, mUsd, mCalls, mEsc) => {
+  const imp5hVal = Number(impliedCap5h);
+  const impWkVal = Number(impliedCapWk);
+  const hasImp5h = known && Number.isFinite(imp5hVal) && imp5hVal > 0;
+  const hasImpWk = known && Number.isFinite(impWkVal) && impWkVal > 0;
+  const rawImpRatio = Number(ratio5hToWk);
+  const impRatioVal = (Number.isFinite(rawImpRatio) && rawImpRatio > 0)
+    ? rawImpRatio
+    : (hasImp5h && hasImpWk ? impWkVal / imp5hVal : 0);
+  const rawImpDelta = Number(deltaRatio5hToWk);
+  const impDeltaVal = (Number.isFinite(rawImpDelta) && rawImpDelta > 0) ? rawImpDelta : 0;
+  const impSub5h = hasImp5h
+    ? '<div class="sub mon">反推池容 ~' + esc(fmtImpliedCap(imp5hVal)) + '</div>'
+    : '';
+  const impSubWk = hasImpWk
+    ? '<div class="sub mon">反推池容 ~' + esc(fmtImpliedCap(impWkVal)) +
+      (impRatioVal > 0 ? ' · 5h/7d ' + impRatioVal.toFixed(1) + 'x' : '') +
+      (impDeltaVal > 0 ? ' (实时 ' + impDeltaVal.toFixed(1) + 'x)' : '') + '</div>'
+    : '';
+
+  const gapTipText = (off, loc, mUsd, mCalls, mEsc) => {
     if (!known || off == null || loc == null) return '';
     if (mCalls > 0) {
       const estSum = (loc || 0) + (mUsd || 0);
@@ -2731,25 +2832,39 @@ function poolMetricCells({ used5h, cap5h, local5h, steps5h, idle5h, mon5hUsd, mo
         ? ', 与官方已用 ' + usd(off) + ' 基本一致'
         : (resid > 0 ? '; 比官方已用 ' + usd(off) + ' 少 ' + usd(resid) + ' (可能是多台设备共用或中途取消请求)'
           : '; 略高于官方已用 ' + usd(off) + ' ' + usd(-resid) + ' (工具检查按日志估算)');
-      return ' title="网关统计主模型 ' + usd(loc) + ' + 工具安全检查约 ' + usd(mUsd || 0) + ' (' + fmt(mCalls) + ' 次' + escTxt + ') ≈ ' + usd(estSum) + tail + '"';
+      return '网关统计主模型 ' + usd(loc) + ' + 工具安全检查约 ' + usd(mUsd || 0) + ' (' + fmt(mCalls) + ' 次' + escTxt + ') ≈ ' + usd(estSum) + tail;
     }
     const diff = off - loc;
     if (diff < 0.5) return '';
-    return ' title="官方扣费比网关统计多 ' + usd(diff) + ': 可能是多台设备共用此号、工具安全检查或中途取消请求"';
+    return '官方扣费比网关统计多 ' + usd(diff) + ': 可能是多台设备共用此号、工具安全检查或中途取消请求';
   };
-  const tip5h = gapTip(used5h, local5h, mon5hUsd, mon5hCalls, mon5hEsc);
-  const tipWk = gapTip(usedWk, localWk, monWkUsd, monWkCalls, monWkEsc);
+  const makeCellTip = (baseText, extraText) => {
+    const parts = [];
+    if (baseText) parts.push(baseText);
+    if (extraText) parts.push(extraText);
+    return parts.length ? ' title="' + esc(parts.join(' | ')) + '"' : '';
+  };
+  const imp5hTip = hasImp5h
+    ? '反推 5h 池容 ~' + fmtImpliedCap(imp5hVal) + (cap5h > 0 ? ' (标称 ' + capUsd(cap5h) + ')' : '')
+    : '';
+  const impWkTip = hasImpWk
+    ? '反推 7d 池容 ~' + fmtImpliedCap(impWkVal) + (capWk > 0 ? ' (标称 ' + capUsd(capWk) + ')' : '') +
+      (impRatioVal > 0 ? ' · 5h/7d ' + impRatioVal.toFixed(1) + 'x' : '') +
+      (impDeltaVal > 0 ? ' (实时 ' + impDeltaVal.toFixed(1) + 'x)' : '')
+    : '';
+  const tip5h = makeCellTip(gapTipText(used5h, local5h, mon5hUsd, mon5hCalls, mon5hEsc), imp5hTip);
+  const tipWk = makeCellTip(gapTipText(usedWk, localWk, monWkUsd, monWkCalls, monWkEsc), impWkTip);
 
   return `
     <div class="pf-cell"${tip5h}>
       <div class="k">5 小时消耗</div>
       <div class="v">${used5h == null ? dash : usd(used5h) + (cap5h > 0 ? '<span class="cap">/ ' + capUsd(cap5h) + '</span>' : '')}</div>
-      <div class="sub">${sub5h}</div>${monSub5h}
+      <div class="sub">${sub5h}</div>${monSub5h}${impSub5h}
     </div>
     <div class="pf-cell"${tipWk}>
       <div class="k">7 天消耗</div>
       <div class="v">${usedWk == null ? dash : usd(usedWk) + (capWk > 0 ? '<span class="cap">/ ' + capUsd(capWk) + '</span>' : '')}</div>
-      <div class="sub">${subWk}</div>${monSubWk}
+      <div class="sub">${subWk}</div>${monSubWk}${impSubWk}
     </div>`;
 }
 
@@ -3262,7 +3377,7 @@ function renderMultiInstanceQuotaCards(rootData, fromPoll = false) {
       const ae = document.activeElement;
       const editingSelect = fromPoll && ae && ae.tagName === 'SELECT' && ctrlBar.contains(ae);
       if (!editingSelect) {
-        setHTML('pool-ctrl-bar', buildPoolCtrlBarHTML(pr.routing, pr.poolStats, visInstances, 'dash'));
+        setHTML('pool-ctrl-bar', buildPoolCtrlBarHTML(pr.routing, pr.poolStats, rootData.instances || [], 'dash'));
       }
     } else {
       ctrlBar.hidden = true;
@@ -3466,8 +3581,12 @@ function renderMultiInstanceQuotaCards(rootData, fromPoll = false) {
     if ((ded.monitorCalls5h || 0) > 0 || (ded.monitorCallsWeekly || 0) > 0) {
       footTipParts.push('工具安全检查估算: 5h ' + fmt(ded.monitorCalls5h || 0) + ' 次 ~' + usd(ded.monitorEst5hUsd || 0) + ' · 7d ' + fmt(ded.monitorCallsWeekly || 0) + ' 次 ~' + usd(ded.monitorEstWeeklyUsd || 0));
     }
+    const impliedSummary = buildImpliedCapSummary(ded);
+    if (impliedSummary) {
+      footTipParts.push('反推池容: ' + impliedSummary.text);
+    }
     const footTitle = footTipParts.length ? ' title="' + esc(footTipParts.join(' | ')) + '"' : '';
-    const burnAnomalyPills = isShared ? '' : buildBurnAnomalyPillsHTML(ded, gwInfo.agyVersion);
+    const burnAnomalyPills = isShared ? '' : buildBurnAnomalyPillsHTML(ded, gwInfo.agyVersion, gwInfo.agentMode);
     return '<div class="inst-qcard">' +
       '<div class="inst-qhead"><div class="inst-qtitle"><span class="inst-dot ' + dotCls + '"></span>' + titleNameEl + headerSub + standbyBadge + sharedBadge + agyVerBadge + healthBadges + burnAnomalyPills + qErrBadge + noModelBadge + '</div>' +
       '<div class="inst-qacts">' + actBtns + '</div></div>' +
@@ -3508,7 +3627,8 @@ function renderPools(d, rootData = d, fromPoll = false) {
   const activeSingleAcc = (accState.accounts || []).find(a => a && a.id === activeSingleId) || null;
   const activeSingleShared = isSharedAccount(activeSingleInst || d, activeSingleAcc);
   const gemAgyVer = (d.gateway && d.gateway.agyVersion) || '';
-  setHTML('b-gem', poolBadgeHTML(gp.state, gp.updatedAt, q.argonPool, q.planLabel) + (activeSingleShared ? '' : buildBurnAnomalyPillsHTML(ded, gemAgyVer)));
+  const gemAgentMode = (d.gateway && d.gateway.agentMode) || '';
+  setHTML('b-gem', poolBadgeHTML(gp.state, gp.updatedAt, q.argonPool, q.planLabel) + (activeSingleShared ? '' : buildBurnAnomalyPillsHTML(ded, gemAgyVer, gemAgentMode)));
   setPoolGauge('gem', '5h', b5 ? b5.remainingFraction : null, gp.state, b5 && b5.resetTime, gw5.idle, gWkExhausted);
   setPoolGauge('gem', 'wk', bw ? bw.remainingFraction : null, gp.state, bw && bw.resetTime, gwk.idle, gWkExhausted);
   setHTML('f-gem', poolMetricCells({
@@ -3527,6 +3647,10 @@ function renderPools(d, rootData = d, fromPoll = false) {
     monWkUsd: ded.monitorEstWeeklyUsd || 0,
     monWkCalls: ded.monitorCallsWeekly || 0,
     monWkEsc: ded.monitorEscalatedWeekly || 0,
+    impliedCap5h: ded.impliedCap5hUsd,
+    impliedCapWk: ded.impliedCapWeeklyUsd,
+    ratio5hToWk: ded.ratio5hToWeekly,
+    deltaRatio5hToWk: ded.deltaRatio5hToWeekly,
     effTok99: ded.remEffectiveTokensAt99PctCache != null ? ded.remEffectiveTokensAt99PctCache : ded.rem5hTokensAt99PctCache,
     effTok0: ded.remEffectiveTokensAt0PctCache != null ? ded.remEffectiveTokensAt0PctCache : ded.rem5hTokensAt0PctCache,
     effRemUsd: ded.effectiveRemUsd != null ? ded.effectiveRemUsd : ded.poolRem5hUsd,
@@ -3568,7 +3692,15 @@ function renderPools(d, rootData = d, fromPoll = false) {
   }, q.updatedAt || '');
   const note = isMultiInstances(rootData) && state.inst === 'ALL'
     ? visPoolInsts.length + ' 账号 · ' + hhmm(latestVisUpdatedAt)
-    : (q.status === 'ok' ? hhmm(q.updatedAt) : q.status === 'stale' ? '缓存 ' + hhmm(q.updatedAt) : '读取异常');
+    : (q.status === 'ok'
+      ? hhmm(q.updatedAt)
+      : q.status === 'stale'
+        ? '缓存 ' + hhmm(q.updatedAt)
+        : q.status === 'loading'
+          ? '同步中'
+          : q.status === 'not_enabled'
+            ? (q.error === '账号已停用' ? '已停用' : '待授权')
+            : '读取异常');
   document.getElementById('quota-note').textContent = note;
   renderMultiInstanceQuotaCards(rootData, fromPoll);
   applyQuotaCollapseUI();
@@ -3646,31 +3778,57 @@ function renderBanners(d, rootData = d) {
   const burnAnomalies = Array.isArray(d.quotaBurnAnomalies) ? d.quotaBurnAnomalies.filter(Boolean) : [];
   if (burnAnomalies.length > 0) {
     const hasCritical = burnAnomalies.some(a => String(a.severity || '').trim().toLowerCase() === 'critical');
-    const allUnattr = burnAnomalies.every(a => String(a.kind || '').trim().toLowerCase() === 'unattributed_burn');
+    const normKind = (a) => String((a && a.kind) || '').trim().toLowerCase();
+    const allWeeklyShrink = burnAnomalies.every(a => normKind(a) === 'weekly_cap_shrink');
+    const allCapPriceShift = burnAnomalies.every(a => normKind(a) === 'cap_or_price_shift');
+    const allUnattr = burnAnomalies.every(a => normKind(a) === 'unattributed_burn');
     const stripCls = hasCritical ? 'burn' : 'canary';
-    const heading = allUnattr ? '官方扣费高于网关统计' : '扣费倍率偏高';
-    const hint = hasCritical
-      ? '实际扣费远高于网关统计, 若多台设备共用此号可在账号编辑里开启「共享账号」忽略; 若未共享请核对 agy 版本'
-      : allUnattr
-        ? '实际扣费高于网关统计, 若多台设备共用此号可在账号编辑里开启「共享账号」忽略'
-        : '实际扣费高于网关统计, 若多台设备共用此号可在账号编辑里开启「共享账号」忽略, 否则请核对 agy 版本';
+    let heading = '扣费倍率或额度异常';
+    let hint = hasCritical
+      ? '实际扣费远高于网关统计, 若多台设备共用此号可在账号编辑里开启「共享账号」忽略; 若未共享请核对 agy 版本或切换官方默认模式'
+      : '实际扣费高于网关统计, 若多台设备共用此号可在账号编辑里开启「共享账号」忽略, 否则请核对 agy 版本或额度变化';
+    if (allWeeklyShrink) {
+      heading = '周限池疑似缩水';
+      hint = '5h 池正常，但按实际花费反推的 7d 周限明显低于标称上限，属上游配额变化而非网关倍率故障';
+    } else if (allCapPriceShift) {
+      heading = '5h 与 7d 扣额同步偏高';
+      hint = '双池同步偏离标称单价或容量，建议持续观察或使用 quota_calibrate.py 复测';
+    } else if (allUnattr) {
+      heading = '官方扣费高于网关统计';
+      hint = '实际扣费高于网关统计, 若多台设备共用此号可在账号编辑里开启「共享账号」忽略';
+    }
     const chips = burnAnomalies.map(a => {
-      const kind = String(a.kind || '').trim().toLowerCase();
+      const kind = normKind(a);
       const accName = String(a.accountLabel || a.accountId || '').trim();
       const winLbl = fmtBurnWindowLabel(a.window);
       const ratioTxt = fmtBurnRatio(a.ratio);
       const ver = String(a.agyVersion || '').trim();
+      const impCap = fmtImpliedCap(a.impliedCapUsd);
+      const dRatio = Number(a.deltaWindowRatio);
+      const wRatio = Number(a.windowRatio);
+      const dispWinRatio = (Number.isFinite(dRatio) && dRatio > 0) ? dRatio : ((Number.isFinite(wRatio) && wRatio > 0) ? wRatio : 0);
       const segs = [];
       if (accName) segs.push(accName + (winLbl ? ' (' + winLbl + ')' : ''));
       else if (winLbl) segs.push(winLbl);
-      if (kind === 'unattributed_burn') {
+      if (kind === 'weekly_cap_shrink') {
+        segs.push(impCap ? '反推周限 ~' + impCap : '周限缩水');
+        if (dispWinRatio > 0) segs.push('5h/7d ' + dispWinRatio.toFixed(1) + 'x');
+        if (a.poolUsedUsd || a.expectedUsd) {
+          segs.push('实扣 ' + usd(a.poolUsedUsd || 0) + ' vs 预期 ' + usd(a.expectedUsd || 0));
+        }
+      } else if (kind === 'cap_or_price_shift') {
+        segs.push('扣额偏移' + (ratioTxt ? ' ' + ratioTxt : ''));
+        if (impCap) segs.push('反推 ~' + impCap);
+        segs.push('实扣 ' + usd(a.poolUsedUsd || 0) + ' vs 预期 ' + usd(a.expectedUsd || 0));
+      } else if (kind === 'unattributed_burn') {
         segs.push('账单偏差');
         if (ratioTxt) segs.push(ratioTxt);
-      } else if (ratioTxt) {
-        segs.push(ratioTxt);
+        segs.push('实扣 ' + usd(a.poolUsedUsd || 0) + ' vs 预期 ' + usd(a.expectedUsd || 0));
+      } else {
+        if (ratioTxt) segs.push(ratioTxt);
+        segs.push('实扣 ' + usd(a.poolUsedUsd || 0) + ' vs 预期 ' + usd(a.expectedUsd || 0));
       }
-      segs.push('实扣 ' + usd(a.poolUsedUsd || 0) + ' vs 预期 ' + usd(a.expectedUsd || 0));
-      if (ver) segs.push('agy ' + ver);
+      if (ver && kind !== 'weekly_cap_shrink') segs.push('agy ' + ver);
       const tip = a.detail ? String(a.detail) : segs.join(' · ');
       return '<span class="route-chip" title="' + esc(tip) + '">' + esc(segs.join(' · ')) + '</span>';
     }).join('');
@@ -4463,7 +4621,8 @@ function renderTop(d, rootData = d) {
   const instBar = document.getElementById('inst-bar');
   const instSeg = document.getElementById('inst-seg');
   if (instSeg) {
-    if (!isMultiInstances(rootData)) {
+    const showInstBar = isMultiInstances(rootData) || (state.inst !== 'ALL' && topVisInsts.length === 1);
+    if (!showInstBar) {
       if (instBar) instBar.hidden = true;
       instSeg.hidden = true;
     } else {

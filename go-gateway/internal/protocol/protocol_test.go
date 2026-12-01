@@ -84,3 +84,31 @@ func TestMcpToolNameFitsAgy64CharLimit(t *testing.T) {
 		seenDsh[dshName] = hostName
 	}
 }
+
+func TestV245_RetiredModelResolutionAndHistoricalLookup(t *testing.T) {
+	// 1. Exact retired ID ending with a tier suffix must NOT trigger tierSuffixRe stripping (ExplicitTier=false).
+	sel := ResolveRequestedModel("gpt-oss-120b-medium", map[string]any{})
+	if sel.ExplicitTier {
+		t.Fatalf("ResolveRequestedModel(gpt-oss-120b-medium) must keep ExplicitTier=false, got %+v", sel)
+	}
+	if sel.Model == nil || sel.Model.ID == "" {
+		t.Fatalf("expected non-nil replacement model for gpt-oss-120b-medium, got %+v", sel)
+	}
+
+	// 2. ModelOrRetiredOrDefault preserves retired metadata & historical pricing for telemetry.
+	for _, retiredID := range []string{"gemini-3.8-flash", "gpt-oss-120b-medium", "gemini-4-argon"} {
+		m := ModelOrRetiredOrDefault(retiredID)
+		if m == nil || m.ID != retiredID {
+			t.Fatalf("ModelOrRetiredOrDefault(%q) = %+v, want exact retired model", retiredID, m)
+		}
+		if priced := PriceUsage(m, 1000, 10000, 500, 100, 0); priced.CostUsd <= 0 {
+			t.Fatalf("ModelOrRetiredOrDefault(%q) missing historical pricing: %+v", retiredID, priced)
+		}
+	}
+
+	// 3. Unknown IDs still fall back to active default model.
+	fallback := ModelOrRetiredOrDefault("totally-unknown-model-xyz")
+	if fallback == nil || fallback.ID != ModelOrDefault("").ID {
+		t.Fatalf("ModelOrRetiredOrDefault(unknown) = %+v, want default %q", fallback, ModelOrDefault("").ID)
+	}
+}

@@ -43,6 +43,8 @@ func GetModelOrRetired(id string) *ModelInfo { return protocol.GetModelOrRetired
 
 func ModelOrDefault(id string) *ModelInfo { return protocol.ModelOrDefault(id) }
 
+func ModelOrRetiredOrDefault(id string) *ModelInfo { return protocol.ModelOrRetiredOrDefault(id) }
+
 func ModelFromEnum(e int) (*ModelInfo, string) { return protocol.ModelFromEnum(e) }
 
 func ModelFromEnumOrServed(e int, servedModel string) (*ModelInfo, string) {

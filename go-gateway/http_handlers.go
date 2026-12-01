@@ -760,7 +760,14 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		var body struct {
 			Mode string `json:"mode"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		if r.Body == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, 4097))
+		if readErr != nil || len(rawBody) > 4096 || json.Unmarshal(rawBody, &body) != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
@@ -773,15 +780,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			return
 		}
 		eff, stopped, pending := ApplyRuntimeAgentMode(body.Mode)
-		if pending {
+		if pending && GlobalEngine != nil && GlobalEngine.ModeSwitchPending() {
 			gs.prepareAgentModeSwitch()
-			if GlobalEngine != nil {
-				if st, p := GlobalEngine.StopIfAgentModeChanged(); st {
-					stopped, pending = true, p
-				} else {
-					pending = p
-				}
+			if st, _ := GlobalEngine.StopIfAgentModeChanged(); st {
+				stopped = true
 			}
+			pending = (GlobalEngine != nil && GlobalEngine.ModeSwitchPending()) || MediaRelayModeSwitchPending()
 		}
 		_, cfgMode, src := effectiveAgentModeMeta()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -804,13 +808,30 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 	if r.Method == http.MethodPost && path == "/api/accounts/agent-mode" {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		if isChildAccountWorker() {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"primary gateway only"}`))
+			return
+		}
 		if !requireDashboardMutationGuard(w, r) {
+			return
+		}
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if !strings.HasPrefix(ct, "application/json") {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"Content-Type must be application/json"}`))
 			return
 		}
 		var body struct {
 			Mode string `json:"mode"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+		if r.Body == nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
+			return
+		}
+		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, 4097))
+		if readErr != nil || len(rawBody) > 4096 || json.Unmarshal(rawBody, &body) != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
 			return
@@ -821,29 +842,30 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			return
 		}
 		var (
-			eff     string
-			stopped bool
-			pending bool
-			err     error
+			eff          string
+			stopped      bool
+			pending      bool
+			childPending bool
+			err          error
 		)
-		if GlobalAccountManager != nil && !isChildAccountWorker() {
-			eff, stopped, pending, err = GlobalAccountManager.UpdateAgentMode(body.Mode)
+		if GlobalAccountManager != nil {
+			var localPending bool
+			eff, stopped, localPending, childPending, err = GlobalAccountManager.updateAgentModeDetailed(body.Mode)
 			if err != nil {
 				w.WriteHeader(http.StatusInternalServerError)
 				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 				return
 			}
+			pending = localPending || childPending
 		} else {
 			eff, stopped, pending = ApplyRuntimeAgentMode(body.Mode)
 		}
 		if pending && GlobalEngine != nil && GlobalEngine.ModeSwitchPending() {
 			gs.prepareAgentModeSwitch()
-			if st, p := GlobalEngine.StopIfAgentModeChanged(); st {
+			if st, _ := GlobalEngine.StopIfAgentModeChanged(); st {
 				stopped = true
-				if !p {
-					pending = false
-				}
 			}
+			pending = (GlobalEngine != nil && GlobalEngine.ModeSwitchPending()) || MediaRelayModeSwitchPending() || childPending
 		}
 		_, cfgMode, src := effectiveAgentModeMeta()
 		_ = json.NewEncoder(w).Encode(map[string]any{

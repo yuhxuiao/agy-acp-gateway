@@ -443,6 +443,7 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.4.5` (2026-12-01)**：新增双窗口实际额度池反推（`impliedCap5hUsd` / `impliedCapWeeklyUsd` 与实时滑动增量 `Δ5h/Δ7d` 比值）及 `:18891` 面板根因诊断告警（区分 `weekly_cap_shrink` 上游周限缩水、`cap_or_price_shift` 同步偏移与倍率异常）；存在其他启用账号时在主面板与联邦统计中隐藏并隔离已停用的主账号；加固 `GlobalEngine` 与 `ws-media` 启停过渡期的 `PreToolUse` `hooks.json` 并发防删（`RequiresDefaultAgentHooks()` + `ws-media` 默认模式 fail-closed 沙箱校验），收紧 `POST /api/accounts/agent-mode` 的 CSRF/JSON/子进程门禁、加速轮末模式切换排空、根治子进程 `auto` 模式分裂与启动同步竞态、防止退役 3p/Argon 模型放宽 `allowedModels` 白名单，并保留退役模型历史遥测计价。
 - **`v2.4.4` (2026-12-01)**：鉴于官方已回退自定义 Agent 4x 计费，将 `AGY_ACP_AGENT_MODE=auto` 默认切回自定义纯净上下文模式（`--agent ws-bridge`），并在 `:18891` 面板新增运行模式一键热切换（`自定义纯净` vs `官方默认` + `PreToolUse` 安全钩子）；放行 `custom` 模式下的 `agy >=1.5.19`（继续拦截 `1.5.17` 与 `1.5.18`）；同步精简活跃模型目录为 8 个对话模型 + `gemini-3.1-flash-image`，平滑别名兼容已退役的 `gemini-3.8-flash`、`gemini-4-argon` 与 `gpt-oss-120b-medium`，并将健康探针与升级器校验统一迁移至 `gemini-4-hydrogen`。
 - **`v2.4.3` (2026-11-30)**：解耦 `:18891` 管理面密码（`AGY_DASHBOARD_PASSWORD` / `sha256:<64位十六进制>`）与 `:18890` 数据面鉴权，新增面板签发 SHA-256 客户端 API Key（`/api/client-keys*`、`agy-ck-...`）与本机升级器免 `docker exec` 校验凭据 `probe.token`；补齐原生 macOS（`darwin_arm64` / `darwin_amd64`）PTY 网页授权与独立钥匙串隔离、`/usage` 地区资格判定、同会话挂起工具结果图片续传，以及行首锚定的 `verification_required` 软错误识别（PR #12）。
 - **`v2.4.2` (2026-11-29)**：新增 `AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC=480` 长思考静默阶段，优化 Default Agent 1x 系统提示词一致性，支持 `agy 1.5.20` `-32002` 快速换号重试，并接入 `systemd-run` 独立 cgroup 的 `hot_deploy.sh` 热更新切换。

@@ -2141,6 +2141,11 @@ func (am *AccountManager) UpdateRoutingConfig(in AccountPoolConfig) (AccountPool
 	}
 	agentModeChanged := norm.AcpAgentMode != prevAgentMode
 	am.routing = norm
+	var syncSeq uint64
+	if agentModeChanged {
+		am.agentModeSeq++
+		syncSeq = am.agentModeSeq
+	}
 	err := am.saveToDiskLocked()
 	am.mu.Unlock()
 	if err != nil {
@@ -2149,8 +2154,12 @@ func (am *AccountManager) UpdateRoutingConfig(in AccountPoolConfig) (AccountPool
 	SetRuntimeMonitorPolicy(norm)
 	am.propagateMonitorPolicyToChildren(norm)
 	if agentModeChanged {
-		eff, _, _ := ApplyRuntimeAgentMode(norm.AcpAgentMode)
-		am.pushAgentModeToAllChildren(eff)
+		ApplyRuntimeAgentMode(norm.AcpAgentMode)
+		pushMode := norm.AcpAgentMode
+		if pushMode == "" {
+			pushMode = AgentModeAuto
+		}
+		am.pushAgentModeToAllChildrenWithSeq(pushMode, syncSeq)
 	}
 	InvalidatePeerDashboardCache()
 	return norm, nil

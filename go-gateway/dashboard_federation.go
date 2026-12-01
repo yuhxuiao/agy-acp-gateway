@@ -94,16 +94,22 @@ func InvalidatePeerDashboardCache() {
 	peerDashCacheGen++
 	peerDashCache = make(map[string]cachedPeerDashboard)
 	peerDashLastAttempt = make(map[string]time.Time)
+	peerDashInflight = make(map[string]*peerFetchFlight)
 	peerQuotaLiteCache = make(map[string]cachedPeerQuotaLite)
 	peerQuotaLiteLastAttempt = make(map[string]time.Time)
+	peerQuotaLiteInflight = make(map[string]*peerQuotaLiteFlight)
 	peerDashCacheMu.Unlock()
 }
 
 func anyFederatedAgentModeSwitchPending() bool {
 	peerDashCacheMu.Lock()
 	defer peerDashCacheMu.Unlock()
+	now := time.Now()
 	for _, entry := range peerDashCache {
 		if entry.decoded == nil || entry.decoded.Gateway == nil {
+			continue
+		}
+		if entry.fetchedAt.IsZero() || now.Sub(entry.fetchedAt) > peerFetchStaleTTL {
 			continue
 		}
 		if mp, _ := entry.decoded.Gateway["agentModeSwitchPending"].(bool); mp {
@@ -1022,6 +1028,13 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	}
 
 	if len(peers) == 0 && len(unauthInstances) == 0 {
+		if primDisabled {
+			selfGw["maxLiveWorkers"] = 0
+			selfGw["maxConcurrentPrompts"] = 0
+			selfGw["engineAlive"] = false
+			selfGw["binarySwitchPending"] = false
+			selfGw["agentModeSwitchPending"] = false
+		}
 		instList := []map[string]any{selfInst}
 		selfLiveW := int(mapInt64(selfGw, "globalLiveWorkers"))
 		selfLogical := int(mapInt64(selfGw, "globalLogicalSessions"))
@@ -1038,37 +1051,50 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 
 	winKeys := []string{"window5h", "windowWeekly", "rolling5h", "rolling7d", "last24h", "allTime"}
 	winsByKey := make(map[string][]WindowAggregate, len(winKeys))
-	for _, k := range winKeys {
-		if w, ok := selfWins[k]; ok {
-			winsByKey[k] = append(winsByKey[k], w)
-		}
-	}
+	mergedLive := []map[string]any{}
+	mergedTurns := []map[string]any{}
+	mergedSteps := []map[string]any{}
+	mergedCanary := []map[string]any{}
+	mergedWarn := []map[string]any{}
+	mergedBurnAnomalies := []map[string]any{}
 
-	mergedLive := append([]map[string]any{}, selfLive...)
-	mergedTurns := append([]map[string]any{}, selfTurns...)
-	mergedSteps := append([]map[string]any{}, selfSteps...)
-	mergedCanary := append([]map[string]any{}, selfCanary...)
-	mergedWarn := append([]map[string]any{}, selfWarn...)
-	mergedBurnAnomalies := append([]map[string]any{}, selfBurnAnomalies...)
-
-	totalActive := len(selfLive)
+	totalActive := 0
 	totalMaxWorkers := 0
 	totalMaxPrompts := 0
-	totalGlobalLiveWorkers := int(mapInt64(selfGw, "globalLiveWorkers"))
-	totalGlobalLogical := int(mapInt64(selfGw, "globalLogicalSessions"))
-	totalGlobalHibernated := int(mapInt64(selfGw, "globalHibernatedSessions"))
+	totalGlobalLiveWorkers := 0
+	totalGlobalLogical := 0
+	totalGlobalHibernated := 0
 	anyTosTripped := false
 	tosReason := ""
+	selfEngineAlive := false
 	anyEngineAlive := false
 	anySwitchPending := false
 	anyModeSwitchPending := false
 	peerActiveAgentMode := ""
+	peerAgentModePriority := 0
+	var promotedPeerQuota *QuotaSnapshot
 	if !primDisabled {
+		for _, k := range winKeys {
+			if w, ok := selfWins[k]; ok {
+				winsByKey[k] = append(winsByKey[k], w)
+			}
+		}
+		mergedLive = append(mergedLive, selfLive...)
+		mergedTurns = append(mergedTurns, selfTurns...)
+		mergedSteps = append(mergedSteps, selfSteps...)
+		mergedCanary = append(mergedCanary, selfCanary...)
+		mergedWarn = append(mergedWarn, selfWarn...)
+		mergedBurnAnomalies = append(mergedBurnAnomalies, selfBurnAnomalies...)
+		totalActive = len(selfLive)
 		totalMaxWorkers = int(mapInt64(selfGw, "maxLiveWorkers"))
 		totalMaxPrompts = int(mapInt64(selfGw, "maxConcurrentPrompts"))
+		totalGlobalLiveWorkers = int(mapInt64(selfGw, "globalLiveWorkers"))
+		totalGlobalLogical = int(mapInt64(selfGw, "globalLogicalSessions"))
+		totalGlobalHibernated = int(mapInt64(selfGw, "globalHibernatedSessions"))
 		anyTosTripped, _ = selfGw["tosTripped"].(bool)
 		tosReason, _ = selfGw["tosTrippedReason"].(string)
-		anyEngineAlive, _ = selfGw["engineAlive"].(bool)
+		selfEngineAlive, _ = selfGw["engineAlive"].(bool)
+		anyEngineAlive = selfEngineAlive
 		anySwitchPending, _ = selfGw["binarySwitchPending"].(bool)
 		anyModeSwitchPending, _ = selfGw["agentModeSwitchPending"].(bool)
 	}
@@ -1177,6 +1203,10 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 			dCopy.BurnAnomalyWeekly = nil
 			peerQuota.Deduction = &dCopy
 		}
+		if primDisabled && promotedPeerQuota == nil && res.reachable {
+			qCopy := peerQuota
+			promotedPeerQuota = &qCopy
+		}
 
 		peerInst := map[string]any{
 			"id":            pID,
@@ -1227,17 +1257,29 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 		totalGlobalLiveWorkers += pLiveW
 		totalGlobalLogical += int(mapInt64(pGw, "globalLogicalSessions"))
 		totalGlobalHibernated += int(mapInt64(pGw, "globalHibernatedSessions"))
-		if alive, _ := pGw["engineAlive"].(bool); alive {
+		pAlive, _ := pGw["engineAlive"].(bool)
+		if pAlive {
 			anyEngineAlive = true
 		}
 		if sp, _ := pGw["binarySwitchPending"].(bool); sp {
 			anySwitchPending = true
 		}
-		if mp, _ := pGw["agentModeSwitchPending"].(bool); mp {
+		pModePending, _ := pGw["agentModeSwitchPending"].(bool)
+		if pModePending {
 			anyModeSwitchPending = true
 		}
-		if peerActiveAgentMode == "" {
-			if pm, _ := pGw["agentMode"].(string); pm != "" {
+		if pm, _ := pGw["agentMode"].(string); pm != "" {
+			prio := 0
+			switch {
+			case pModePending && pAlive:
+				prio = 3
+			case pAlive:
+				prio = 2
+			case res.reachable:
+				prio = 1
+			}
+			if prio > peerAgentModePriority {
+				peerAgentModePriority = prio
 				peerActiveAgentMode = pm
 			}
 		}
@@ -1295,7 +1337,7 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	aggGw["engineAlive"] = anyEngineAlive
 	aggGw["binarySwitchPending"] = anySwitchPending
 	aggGw["agentModeSwitchPending"] = anyModeSwitchPending
-	if primDisabled && peerActiveAgentMode != "" {
+	if peerActiveAgentMode != "" && (primDisabled || (!selfEngineAlive && (anyModeSwitchPending || peerActiveAgentMode != ""))) {
 		aggGw["agentMode"] = peerActiveAgentMode
 	}
 
@@ -1325,6 +1367,9 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	out := make(map[string]any, len(self)+1)
 	for k, v := range self {
 		out[k] = v
+	}
+	if primDisabled && promotedPeerQuota != nil {
+		out["quota"] = *promotedPeerQuota
 	}
 	out["gateway"] = aggGw
 	out["windows"] = mergedWins

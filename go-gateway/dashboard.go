@@ -69,15 +69,21 @@ type QuotaGroup struct {
 }
 
 // QuotaBurnAnomaly reports an unexplained divergence between official pool USD burn and local+monitor
-// expected spend (e.g., upstream billing multiplier regression or unattributed external usage).
+// expected spend (e.g., upstream billing multiplier regression, weekly cap shrinkage, price shift, or
+// unattributed external usage).
 type QuotaBurnAnomaly struct {
-	Kind        string  `json:"kind"`     // "multiplier_anomaly" | "unattributed_burn"
-	Severity    string  `json:"severity"` // "warn" | "critical"
-	PoolUsedUsd float64 `json:"poolUsedUsd"`
-	ExpectedUsd float64 `json:"expectedUsd"`
-	Ratio       float64 `json:"ratio"`
-	AgyVersion  string  `json:"agyVersion,omitempty"`
-	Detail      string  `json:"detail,omitempty"`
+	Kind             string  `json:"kind"`     // "multiplier_anomaly" | "weekly_cap_shrink" | "cap_or_price_shift" | "unattributed_burn"
+	Severity         string  `json:"severity"` // "warn" | "critical"
+	PoolUsedUsd      float64 `json:"poolUsedUsd"`
+	ExpectedUsd      float64 `json:"expectedUsd"`
+	Ratio            float64 `json:"ratio"`
+	ImpliedCapUsd    float64 `json:"impliedCapUsd,omitempty"`
+	NominalCapUsd    float64 `json:"nominalCapUsd,omitempty"`
+	WindowRatio      float64 `json:"windowRatio,omitempty"`
+	DeltaWindowRatio float64 `json:"deltaWindowRatio,omitempty"`
+	ExpectedRatio    float64 `json:"expectedRatio,omitempty"`
+	AgyVersion       string  `json:"agyVersion,omitempty"`
+	Detail           string  `json:"detail,omitempty"`
 }
 
 // QuotaDeduction converts the official pool fractions into dollars and runnable tokens. The pool
@@ -110,6 +116,13 @@ type QuotaDeduction struct {
 	MonitorEscalatedWeekly         int               `json:"monitorEscalatedWeekly,omitempty"`
 	MonitorEstWeeklyUsd            float64           `json:"monitorEstWeeklyUsd,omitempty"`
 	BurnAnomalyWeekly              *QuotaBurnAnomaly `json:"burnAnomalyWeekly,omitempty"`
+	ImpliedCap5hUsd                *float64          `json:"impliedCap5hUsd,omitempty"`
+	ImpliedCapWeeklyUsd            *float64          `json:"impliedCapWeeklyUsd,omitempty"`
+	WindowRatio5hToWeekly          *float64          `json:"windowRatio5hToWeekly,omitempty"`
+	DeltaRatio5hToWeekly           *float64          `json:"deltaRatio5hToWeekly,omitempty"`
+	DeltaImpliedCap5hUsd           *float64          `json:"deltaImpliedCap5hUsd,omitempty"`
+	DeltaImpliedCapWeeklyUsd       *float64          `json:"deltaImpliedCapWeeklyUsd,omitempty"`
+	ExpectedWindowRatio            float64           `json:"expectedWindowRatio,omitempty"`
 	Rem5hTokensAt99PctCache        *int64            `json:"rem5hTokensAt99PctCache"`
 	Rem5hTokensAt0PctCache         *int64            `json:"rem5hTokensAt0PctCache"`
 	RemWeeklyTokensAt99PctCache    *int64            `json:"remWeeklyTokensAt99PctCache"`
@@ -2368,6 +2381,14 @@ func (gs *GatewayServer) HandleInternalV2326Routes(w http.ResponseWriter, r *htt
 	return false
 }
 
+func cloneFloat64Ptr(p *float64) *float64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func cloneQuotaSnapshot(q QuotaSnapshot) QuotaSnapshot {
 	out := q
 	if q.GeminiPool != nil {
@@ -2380,6 +2401,17 @@ func cloneQuotaSnapshot(q QuotaSnapshot) QuotaSnapshot {
 	}
 	if q.Deduction != nil {
 		cp := *q.Deduction
+		cp.PoolUsed5hUsd = cloneFloat64Ptr(q.Deduction.PoolUsed5hUsd)
+		cp.PoolRem5hUsd = cloneFloat64Ptr(q.Deduction.PoolRem5hUsd)
+		cp.PoolUsedWeeklyUsd = cloneFloat64Ptr(q.Deduction.PoolUsedWeeklyUsd)
+		cp.PoolRemWeeklyUsd = cloneFloat64Ptr(q.Deduction.PoolRemWeeklyUsd)
+		cp.EffectiveRemUsd = cloneFloat64Ptr(q.Deduction.EffectiveRemUsd)
+		cp.ImpliedCap5hUsd = cloneFloat64Ptr(q.Deduction.ImpliedCap5hUsd)
+		cp.ImpliedCapWeeklyUsd = cloneFloat64Ptr(q.Deduction.ImpliedCapWeeklyUsd)
+		cp.WindowRatio5hToWeekly = cloneFloat64Ptr(q.Deduction.WindowRatio5hToWeekly)
+		cp.DeltaRatio5hToWeekly = cloneFloat64Ptr(q.Deduction.DeltaRatio5hToWeekly)
+		cp.DeltaImpliedCap5hUsd = cloneFloat64Ptr(q.Deduction.DeltaImpliedCap5hUsd)
+		cp.DeltaImpliedCapWeeklyUsd = cloneFloat64Ptr(q.Deduction.DeltaImpliedCapWeeklyUsd)
 		if q.Deduction.BurnAnomaly5h != nil {
 			ba := *q.Deduction.BurnAnomaly5h
 			cp.BurnAnomaly5h = &ba
@@ -2773,6 +2805,152 @@ func detectQuotaBurnAnomaly(poolUsed *float64, localTotal, monitorEst, capUsd fl
 	return nil
 }
 
+type quotaDeltaSample struct {
+	reset5h        string
+	resetWeekly    string
+	used5h         float64
+	usedWeekly     float64
+	expected5h     float64
+	expectedWeekly float64
+	updatedAt      time.Time
+}
+
+const (
+	quotaDeltaMaxAccounts    = 64
+	quotaDeltaMaxBaselineAge = 6 * time.Hour
+)
+
+var (
+	quotaDeltaMu        sync.Mutex
+	quotaDeltaBaselines = map[string]quotaDeltaSample{}
+)
+
+func resetQuotaDeltaTrackerForTest() {
+	quotaDeltaMu.Lock()
+	quotaDeltaBaselines = map[string]quotaDeltaSample{}
+	quotaDeltaMu.Unlock()
+}
+
+func normalizeQuotaDeltaKey(accountID string) string {
+	key := strings.ToLower(strings.TrimSpace(accountID))
+	if key == "" {
+		return "primary"
+	}
+	return key
+}
+
+func sameQuotaResetWindow(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ta, errA := time.Parse(time.RFC3339, a)
+	tb, errB := time.Parse(time.RFC3339, b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	diff := ta.Sub(tb)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 2*time.Minute
+}
+
+func isSameQuotaWindowStart(reset5h, resetWeekly string) bool {
+	if reset5h == "" || resetWeekly == "" {
+		return false
+	}
+	t5, err5 := time.Parse(time.RFC3339, reset5h)
+	tw, errW := time.Parse(time.RFC3339, resetWeekly)
+	if err5 != nil || errW != nil {
+		return false
+	}
+	start5 := t5.Add(-5 * time.Hour)
+	startW := tw.Add(-7 * 24 * time.Hour)
+	diff := startW.Sub(start5)
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 20*time.Minute
+}
+
+func clearQuotaDeltaBaseline(accountID string) {
+	key := normalizeQuotaDeltaKey(accountID)
+	quotaDeltaMu.Lock()
+	delete(quotaDeltaBaselines, key)
+	quotaDeltaMu.Unlock()
+}
+
+func evaluateQuotaDelta(accountID, reset5h, resetWeekly string, used5h, usedWeekly, expected5h, expectedWeekly float64, now time.Time) (deltaRatio, deltaCap5h, deltaCapWeekly *float64) {
+	if reset5h == "" || resetWeekly == "" {
+		return nil, nil, nil
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	key := normalizeQuotaDeltaKey(accountID)
+
+	quotaDeltaMu.Lock()
+	defer quotaDeltaMu.Unlock()
+
+	base, ok := quotaDeltaBaselines[key]
+	needReset := !ok ||
+		!sameQuotaResetWindow(base.reset5h, reset5h) ||
+		!sameQuotaResetWindow(base.resetWeekly, resetWeekly) ||
+		used5h+0.0005 < base.used5h ||
+		usedWeekly+0.0005 < base.usedWeekly ||
+		expected5h+0.50 < base.expected5h ||
+		expectedWeekly+0.50 < base.expectedWeekly ||
+		now.Before(base.updatedAt) ||
+		now.Sub(base.updatedAt) > quotaDeltaMaxBaselineAge
+
+	if needReset {
+		if !ok && len(quotaDeltaBaselines) >= quotaDeltaMaxAccounts {
+			oldestKey := ""
+			var oldestTime time.Time
+			for k, v := range quotaDeltaBaselines {
+				if oldestKey == "" || v.updatedAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.updatedAt
+				}
+			}
+			if oldestKey != "" {
+				delete(quotaDeltaBaselines, oldestKey)
+			}
+		}
+		quotaDeltaBaselines[key] = quotaDeltaSample{
+			reset5h:        reset5h,
+			resetWeekly:    resetWeekly,
+			used5h:         used5h,
+			usedWeekly:     usedWeekly,
+			expected5h:     expected5h,
+			expectedWeekly: expectedWeekly,
+			updatedAt:      now,
+		}
+		return nil, nil, nil
+	}
+
+	du5h := used5h - base.used5h
+	duWk := usedWeekly - base.usedWeekly
+	de5h := expected5h - base.expected5h
+	deWk := expectedWeekly - base.expectedWeekly
+	if du5h >= 0.003 && duWk >= 0.0015 {
+		dr := roundTo(du5h/duWk, 2)
+		deltaRatio = &dr
+		if de5h >= 0.50 {
+			dc5 := roundTo(de5h/du5h, 1)
+			deltaCap5h = &dc5
+		}
+		if deWk >= 0.50 {
+			dcW := roundTo(deWk/duWk, 1)
+			deltaCapWeekly = &dcW
+		}
+	}
+	return deltaRatio, deltaCap5h, deltaCapWeekly
+}
+
 func logQuotaBurnAnomalyDebounced(accountID, window string, a *QuotaBurnAnomaly, now time.Time) {
 	if a == nil {
 		return
@@ -2790,7 +2968,7 @@ func logQuotaBurnAnomalyDebounced(accountID, window string, a *QuotaBurnAnomaly,
 	burnAnomalyLogLast[key] = now
 	burnAnomalyLogMu.Unlock()
 
-	LogEvent("QUOTA_BURN_ANOMALY", fmt.Sprintf("[%s] %s %s %s: %s", strings.ToUpper(a.Severity), accountID, window, a.Kind, a.Detail), map[string]any{
+	fields := map[string]any{
 		"accountId":   accountID,
 		"window":      window,
 		"kind":        a.Kind,
@@ -2799,7 +2977,23 @@ func logQuotaBurnAnomalyDebounced(accountID, window string, a *QuotaBurnAnomaly,
 		"expectedUsd": a.ExpectedUsd,
 		"ratio":       a.Ratio,
 		"agyVersion":  a.AgyVersion,
-	})
+	}
+	if a.ImpliedCapUsd > 0 {
+		fields["impliedCapUsd"] = a.ImpliedCapUsd
+	}
+	if a.NominalCapUsd > 0 {
+		fields["nominalCapUsd"] = a.NominalCapUsd
+	}
+	if a.WindowRatio > 0 {
+		fields["windowRatio"] = a.WindowRatio
+	}
+	if a.DeltaWindowRatio > 0 {
+		fields["deltaWindowRatio"] = a.DeltaWindowRatio
+	}
+	if a.ExpectedRatio > 0 {
+		fields["expectedRatio"] = a.ExpectedRatio
+	}
+	LogEvent("QUOTA_BURN_ANOMALY", fmt.Sprintf("[%s] %s %s %s: %s", strings.ToUpper(a.Severity), accountID, window, a.Kind, a.Detail), fields)
 }
 
 func isAccountBurnAnomalyIgnored(accountID string) bool {
@@ -2819,11 +3013,23 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 	if quota == nil || quota.Deduction == nil {
 		return
 	}
-	quota.Deduction.BurnAnomaly5h = nil
-	quota.Deduction.BurnAnomalyWeekly = nil
-	if isAccountBurnAnomalyIgnored(accountID) {
-		return
+	d := quota.Deduction
+	d.BurnAnomaly5h = nil
+	d.BurnAnomalyWeekly = nil
+	d.ImpliedCap5hUsd = nil
+	d.ImpliedCapWeeklyUsd = nil
+	d.WindowRatio5hToWeekly = nil
+	d.DeltaRatio5hToWeekly = nil
+	d.DeltaImpliedCap5hUsd = nil
+	d.DeltaImpliedCapWeeklyUsd = nil
+	d.ExpectedWindowRatio = 0
+
+	cap5h := d.Cap5hUsd
+	capWeekly := d.CapWeeklyUsd
+	if cap5h > 0 && capWeekly > 0 {
+		d.ExpectedWindowRatio = roundTo(capWeekly/cap5h, 2)
 	}
+
 	if quota.GeminiPool == nil || quota.GeminiPool.State != QuotaStateKnown {
 		return
 	}
@@ -2833,31 +3039,295 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 	}
 	b5h := findBucket(geminiGroup, "5h")
 	bWeekly := findBucket(geminiGroup, "weekly")
-	idle5h := quotaWindowIdle(b5h, quota.UpdatedAt, 5*time.Hour) && quota.Deduction.LocalSteps5h == 0
-	idleWeekly := quotaWindowIdle(bWeekly, quota.UpdatedAt, 7*24*time.Hour) && quota.Deduction.LocalStepsWeekly == 0
+	idle5h := quotaWindowIdle(b5h, quota.UpdatedAt, 5*time.Hour) && d.LocalSteps5h == 0
+	idleWeekly := quotaWindowIdle(bWeekly, quota.UpdatedAt, 7*24*time.Hour) && d.LocalStepsWeekly == 0
+
+	var usedFrac5h, usedFracWeekly float64
+	var reset5h, resetWeekly string
+	if b5h != nil {
+		usedFrac5h = b5h.UsedFraction
+		reset5h = b5h.ResetTime
+	}
+	if bWeekly != nil {
+		usedFracWeekly = bWeekly.UsedFraction
+		resetWeekly = bWeekly.ResetTime
+	}
+
+	expected5h := d.LocalTotal5hUsd + d.MonitorEst5hUsd
+	expectedWeekly := d.LocalTotalWeeklyUsd + d.MonitorEstWeeklyUsd
+
+	if b5h != nil && !idle5h && usedFrac5h >= 0.01 && expected5h >= 2.0 {
+		v := roundTo(expected5h/usedFrac5h, 1)
+		d.ImpliedCap5hUsd = &v
+	}
+	if bWeekly != nil && !idleWeekly && usedFracWeekly >= 0.01 && expectedWeekly >= 2.0 {
+		v := roundTo(expectedWeekly/usedFracWeekly, 1)
+		d.ImpliedCapWeeklyUsd = &v
+	}
+	if b5h != nil && bWeekly != nil && !idle5h && !idleWeekly && usedFrac5h >= 0.005 && usedFracWeekly >= 0.005 {
+		v := roundTo(usedFrac5h/usedFracWeekly, 2)
+		d.WindowRatio5hToWeekly = &v
+	}
+	if b5h != nil && bWeekly != nil && !idle5h && !idleWeekly {
+		d.DeltaRatio5hToWeekly, d.DeltaImpliedCap5hUsd, d.DeltaImpliedCapWeeklyUsd = evaluateQuotaDelta(
+			accountID, reset5h, resetWeekly, usedFrac5h, usedFracWeekly, expected5h, expectedWeekly, now,
+		)
+	} else if idle5h || idleWeekly {
+		clearQuotaDeltaBaseline(accountID)
+	}
+
+	if isAccountBurnAnomalyIgnored(accountID) {
+		return
+	}
 
 	a5 := detectQuotaBurnAnomaly(
-		quota.Deduction.PoolUsed5hUsd,
-		quota.Deduction.LocalTotal5hUsd,
-		quota.Deduction.MonitorEst5hUsd,
-		quota.Deduction.Cap5hUsd,
+		d.PoolUsed5hUsd,
+		d.LocalTotal5hUsd,
+		d.MonitorEst5hUsd,
+		cap5h,
 		idle5h,
 		agyVersion,
 	)
-	quota.Deduction.BurnAnomaly5h = a5
+	aw := detectQuotaBurnAnomaly(
+		d.PoolUsedWeeklyUsd,
+		d.LocalTotalWeeklyUsd,
+		d.MonitorEstWeeklyUsd,
+		capWeekly,
+		idleWeekly,
+		agyVersion,
+	)
+
+	winRatio := 0.0
+	if d.WindowRatio5hToWeekly != nil {
+		winRatio = *d.WindowRatio5hToWeekly
+	}
+	deltaRatio := 0.0
+	if d.DeltaRatio5hToWeekly != nil {
+		deltaRatio = *d.DeltaRatio5hToWeekly
+	}
+	expectedRatio := d.ExpectedWindowRatio
+
+	if a5 != nil {
+		if d.ImpliedCap5hUsd != nil {
+			a5.ImpliedCapUsd = *d.ImpliedCap5hUsd
+		}
+		if cap5h > 0 {
+			a5.NominalCapUsd = cap5h
+		}
+		a5.WindowRatio = winRatio
+		a5.DeltaWindowRatio = deltaRatio
+		a5.ExpectedRatio = expectedRatio
+	}
+	if aw != nil {
+		if d.ImpliedCapWeeklyUsd != nil {
+			aw.ImpliedCapUsd = *d.ImpliedCapWeeklyUsd
+		}
+		if capWeekly > 0 {
+			aw.NominalCapUsd = capWeekly
+		}
+		aw.WindowRatio = winRatio
+		aw.DeltaWindowRatio = deltaRatio
+		aw.ExpectedRatio = expectedRatio
+	}
+
+	if a5 == nil && aw == nil && cap5h > 0 && capWeekly > 0 && !idle5h && !idleWeekly && b5h != nil && bWeekly != nil {
+		used5hUsd := 0.0
+		if d.PoolUsed5hUsd != nil {
+			used5hUsd = roundTo(*d.PoolUsed5hUsd, 2)
+		} else {
+			used5hUsd = roundTo(cap5h*usedFrac5h, 2)
+		}
+		usedWeeklyUsd := 0.0
+		if d.PoolUsedWeeklyUsd != nil {
+			usedWeeklyUsd = roundTo(*d.PoolUsedWeeklyUsd, 2)
+		} else {
+			usedWeeklyUsd = roundTo(capWeekly*usedFracWeekly, 2)
+		}
+
+		minExp5h := math.Max(2.00, cap5h*0.02)
+		minExcess5h := roundTo(math.Max(2.00, cap5h*0.015), 2)
+		minExcessWeekly := roundTo(math.Max(2.00, capWeekly*0.015), 2)
+
+		ratio5h := 0.0
+		if expected5h > 0.01 {
+			ratio5h = used5hUsd / expected5h
+		}
+		ratioWeekly := 0.0
+		if expectedWeekly > 0.01 {
+			ratioWeekly = usedWeeklyUsd / expectedWeekly
+		}
+
+		sameWindowStart := isSameQuotaWindowStart(reset5h, resetWeekly)
+		verSuffix := ""
+		if agyVersion != "" {
+			verSuffix = " · agy " + agyVersion
+		}
+
+		// (a) weekly_cap_shrink: 5h looks normal, while weekly pool is burning disproportionately fast.
+		fiveHourNormal := expected5h < minExp5h || ratio5h < 1.50
+		if fiveHourNormal {
+			cumImpliedWeekly := 0.0
+			if d.ImpliedCapWeeklyUsd != nil {
+				cumImpliedWeekly = *d.ImpliedCapWeeklyUsd
+			}
+			triggerSameStart := sameWindowStart && usedFrac5h >= 0.02 && usedFracWeekly >= 0.01 && winRatio > 0 && winRatio < expectedRatio*0.75
+			triggerDelta := d.DeltaRatio5hToWeekly != nil && *d.DeltaRatio5hToWeekly < expectedRatio*0.75
+			triggerCumImplied := expectedWeekly >= math.Max(4.0, capWeekly*0.01) &&
+				usedFracWeekly >= 0.015 &&
+				cumImpliedWeekly > 0 &&
+				cumImpliedWeekly < capWeekly*0.72 &&
+				(ratioWeekly/math.Max(ratio5h, 1.0)) >= 1.35
+
+			if triggerSameStart || triggerDelta || triggerCumImplied {
+				activeRatio := 0.0
+				if triggerDelta {
+					activeRatio = deltaRatio
+				} else if triggerSameStart {
+					activeRatio = winRatio
+				} else if sameWindowStart && winRatio > 0 {
+					activeRatio = winRatio
+				}
+
+				bestImpliedWeekly := 0.0
+				if sameWindowStart {
+					if d.ImpliedCapWeeklyUsd != nil {
+						bestImpliedWeekly = *d.ImpliedCapWeeklyUsd
+					} else if d.DeltaImpliedCapWeeklyUsd != nil {
+						bestImpliedWeekly = *d.DeltaImpliedCapWeeklyUsd
+					}
+				} else {
+					if triggerDelta && d.DeltaImpliedCapWeeklyUsd != nil {
+						bestImpliedWeekly = *d.DeltaImpliedCapWeeklyUsd
+					} else if d.ImpliedCapWeeklyUsd != nil {
+						bestImpliedWeekly = *d.ImpliedCapWeeklyUsd
+					} else if d.DeltaImpliedCapWeeklyUsd != nil {
+						bestImpliedWeekly = *d.DeltaImpliedCapWeeklyUsd
+					}
+				}
+				if bestImpliedWeekly <= 0 && activeRatio > 0 {
+					base5h := cap5h
+					if d.ImpliedCap5hUsd != nil && *d.ImpliedCap5hUsd > 0 {
+						base5h = *d.ImpliedCap5hUsd
+					}
+					bestImpliedWeekly = roundTo(base5h*activeRatio, 1)
+				}
+
+				sev := "warn"
+				if (bestImpliedWeekly > 0 && bestImpliedWeekly < capWeekly*0.55) ||
+					(activeRatio > 0 && activeRatio < expectedRatio*0.55) {
+					sev = "critical"
+				}
+
+				awRatio := 0.0
+				if ratioWeekly > 0 {
+					awRatio = roundTo(ratioWeekly, 2)
+				}
+				if bestImpliedWeekly > 0 && capWeekly > 0 {
+					impliedRatio := roundTo(capWeekly/bestImpliedWeekly, 2)
+					if awRatio < 1.2 || (!sameWindowStart && triggerDelta && impliedRatio > awRatio) {
+						awRatio = impliedRatio
+					}
+				} else if activeRatio > 0 && awRatio < 1.2 {
+					awRatio = roundTo(expectedRatio/activeRatio, 2)
+				}
+
+				var parts []string
+				if d.ImpliedCap5hUsd != nil {
+					parts = append(parts, fmt.Sprintf("5h 正常(推算 ~$%.0f)", *d.ImpliedCap5hUsd))
+				} else {
+					parts = append(parts, "5h 正常")
+				}
+				if bestImpliedWeekly > 0 {
+					parts = append(parts, fmt.Sprintf("7d 推算 ~$%.0f / 名义 $%.0f", bestImpliedWeekly, capWeekly))
+				} else {
+					parts = append(parts, fmt.Sprintf("7d 扣额偏快(名义 $%.0f)", capWeekly))
+				}
+				switch {
+				case winRatio > 0 && deltaRatio > 0:
+					parts = append(parts, fmt.Sprintf("5h/7d=%.2fx / 增量 %.2fx vs 预期 %.1fx", winRatio, deltaRatio, expectedRatio))
+				case deltaRatio > 0:
+					parts = append(parts, fmt.Sprintf("增量 5h/7d=%.2fx vs 预期 %.1fx", deltaRatio, expectedRatio))
+				case winRatio > 0:
+					parts = append(parts, fmt.Sprintf("5h/7d=%.2fx vs 预期 %.1fx", winRatio, expectedRatio))
+				}
+				parts = append(parts, "疑似上游缩减周限")
+				detail := strings.Join(parts, "，") + verSuffix
+
+				aw = &QuotaBurnAnomaly{
+					Kind:             "weekly_cap_shrink",
+					Severity:         sev,
+					PoolUsedUsd:      usedWeeklyUsd,
+					ExpectedUsd:      roundTo(expectedWeekly, 2),
+					Ratio:            awRatio,
+					ImpliedCapUsd:    bestImpliedWeekly,
+					NominalCapUsd:    capWeekly,
+					WindowRatio:      winRatio,
+					DeltaWindowRatio: deltaRatio,
+					ExpectedRatio:    expectedRatio,
+					AgyVersion:       agyVersion,
+					Detail:           detail,
+				}
+			}
+		}
+
+		// (b) cap_or_price_shift: both 5h and 7d elevated in lockstep (1.4x..2.2x).
+		if aw == nil {
+			excess5h := roundTo(used5hUsd-roundTo(expected5h, 2), 2)
+			excessWeekly := roundTo(usedWeeklyUsd-roundTo(expectedWeekly, 2), 2)
+			ratioLockstepOK := true
+			if deltaRatio > 0 {
+				ratioLockstepOK = deltaRatio >= expectedRatio*0.75
+			} else if sameWindowStart && winRatio > 0 {
+				ratioLockstepOK = winRatio >= expectedRatio*0.75
+			} else if ratio5h > 0 && ratioWeekly/ratio5h >= 1.35 {
+				ratioLockstepOK = false
+			}
+
+			if ratio5h >= 1.40 && ratio5h < 2.2 && excess5h >= minExcess5h &&
+				ratioWeekly >= 1.40 && ratioWeekly < 2.2 && excessWeekly >= minExcessWeekly &&
+				ratioLockstepOK {
+				implied5hVal := 0.0
+				if d.ImpliedCap5hUsd != nil {
+					implied5hVal = *d.ImpliedCap5hUsd
+				}
+				impliedWkVal := 0.0
+				if d.ImpliedCapWeeklyUsd != nil {
+					impliedWkVal = *d.ImpliedCapWeeklyUsd
+				}
+				detail := fmt.Sprintf("5h 实扣 $%.2f vs 预期 $%.2f (%.2fx)", used5hUsd, roundTo(expected5h, 2), roundTo(ratio5h, 2))
+				if implied5hVal > 0 {
+					detail += fmt.Sprintf("，推算 ~$%.0f", implied5hVal)
+				}
+				detail += fmt.Sprintf("；7d 实扣 $%.2f vs 预期 $%.2f (%.2fx)", usedWeeklyUsd, roundTo(expectedWeekly, 2), roundTo(ratioWeekly, 2))
+				if impliedWkVal > 0 {
+					detail += fmt.Sprintf("，推算 ~$%.0f", impliedWkVal)
+				}
+				detail += "；5h 与 7d 扣额同步偏高，疑似上游调价或双池收紧" + verSuffix
+
+				a5 = &QuotaBurnAnomaly{
+					Kind:             "cap_or_price_shift",
+					Severity:         "warn",
+					PoolUsedUsd:      used5hUsd,
+					ExpectedUsd:      roundTo(expected5h, 2),
+					Ratio:            roundTo(ratio5h, 2),
+					ImpliedCapUsd:    implied5hVal,
+					NominalCapUsd:    cap5h,
+					WindowRatio:      winRatio,
+					DeltaWindowRatio: deltaRatio,
+					ExpectedRatio:    expectedRatio,
+					AgyVersion:       agyVersion,
+					Detail:           detail,
+				}
+			}
+		}
+	}
+
+	d.BurnAnomaly5h = a5
 	if a5 != nil {
 		logQuotaBurnAnomalyDebounced(accountID, "5h", a5, now)
 	}
 
-	aw := detectQuotaBurnAnomaly(
-		quota.Deduction.PoolUsedWeeklyUsd,
-		quota.Deduction.LocalTotalWeeklyUsd,
-		quota.Deduction.MonitorEstWeeklyUsd,
-		quota.Deduction.CapWeeklyUsd,
-		idleWeekly,
-		agyVersion,
-	)
-	quota.Deduction.BurnAnomalyWeekly = aw
+	d.BurnAnomalyWeekly = aw
 	if aw != nil {
 		logQuotaBurnAnomalyDebounced(accountID, "weekly", aw, now)
 	}
@@ -2872,7 +3342,7 @@ func collectQuotaBurnAnomalies(accountID, accountLabel string, q QuotaSnapshot) 
 		if a == nil {
 			return
 		}
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"accountId":    accountID,
 			"accountLabel": accountLabel,
 			"window":       win,
@@ -2883,7 +3353,23 @@ func collectQuotaBurnAnomalies(accountID, accountLabel string, q QuotaSnapshot) 
 			"ratio":        a.Ratio,
 			"agyVersion":   a.AgyVersion,
 			"detail":       a.Detail,
-		})
+		}
+		if a.ImpliedCapUsd > 0 {
+			item["impliedCapUsd"] = a.ImpliedCapUsd
+		}
+		if a.NominalCapUsd > 0 {
+			item["nominalCapUsd"] = a.NominalCapUsd
+		}
+		if a.WindowRatio > 0 {
+			item["windowRatio"] = a.WindowRatio
+		}
+		if a.DeltaWindowRatio > 0 {
+			item["deltaWindowRatio"] = a.DeltaWindowRatio
+		}
+		if a.ExpectedRatio > 0 {
+			item["expectedRatio"] = a.ExpectedRatio
+		}
+		out = append(out, item)
 	}
 	appendOne("5h", q.Deduction.BurnAnomaly5h)
 	appendOne("weekly", q.Deduction.BurnAnomalyWeekly)

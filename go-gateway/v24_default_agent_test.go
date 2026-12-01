@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -243,11 +244,12 @@ func TestV24_P0AutoUpdateTrueAndEnvSanitization(t *testing.T) {
 		t.Fatalf("child worker env must propagate AGY_ACP_SHADOW_BUILTIN_SKILLS=1, got %q", got)
 	}
 
-	// Runtime override takes precedence over process env in child worker env builder with no duplicates.
+	// Child worker env builder injects the base configured AGY_ACP_AGENT_MODE (not runtime override)
+	// so child agentModeConfig stays aligned with base env while runtime overrides sync over loopback.
 	SetRuntimeAgentModeOverride(AgentModeCustom)
 	childEnvOverride := buildAccountWorkerEnvEx(AccountProfile{ID: "acc1", Label: "Acc 1"}, "/tmp/acc1", "", "80MiB", 18910, 18911, 2, 4, 4, 6, 18891, false)
-	if got := lookupEnvSliceValue(childEnvOverride, "AGY_ACP_AGENT_MODE"); got != AgentModeCustom {
-		t.Fatalf("child worker env must propagate runtime override custom, got %q", got)
+	if got := lookupEnvSliceValue(childEnvOverride, "AGY_ACP_AGENT_MODE"); got != AgentModeDefault {
+		t.Fatalf("child worker env must preserve base configured AGY_ACP_AGENT_MODE=default despite runtime override, got %q", got)
 	}
 	modeCount := 0
 	for _, kv := range childEnvOverride {
@@ -1652,6 +1654,7 @@ func TestV244_LiveAgentModeTogglePersistenceChildSyncAndHooks(t *testing.T) {
 	badReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/accounts/agent-mode", strings.NewReader(`{"mode":"bogus"}`))
 	badReq.RemoteAddr = "127.0.0.1:50002"
 	badReq.Host = "127.0.0.1:8081"
+	badReq.Header.Set("Content-Type", "application/json")
 	badRec := httptest.NewRecorder()
 	gs.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest {
@@ -1663,6 +1666,7 @@ func TestV244_LiveAgentModeTogglePersistenceChildSyncAndHooks(t *testing.T) {
 	defReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/accounts/agent-mode", strings.NewReader(`{"mode":"default"}`))
 	defReq.RemoteAddr = "127.0.0.1:50003"
 	defReq.Host = "127.0.0.1:8081"
+	defReq.Header.Set("Content-Type", "application/json")
 	defReq.Header.Set("Origin", "http://127.0.0.1:8081")
 	defReq.Header.Set("X-Agy-Requested-With", "dashboard")
 	defRec := httptest.NewRecorder()
@@ -1725,6 +1729,7 @@ func TestV244_LiveAgentModeTogglePersistenceChildSyncAndHooks(t *testing.T) {
 	custReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/accounts/agent-mode", strings.NewReader(`{"mode":"custom"}`))
 	custReq.RemoteAddr = "127.0.0.1:50004"
 	custReq.Host = "127.0.0.1:8081"
+	custReq.Header.Set("Content-Type", "application/json")
 	custReq.Header.Set("Origin", "http://127.0.0.1:8081")
 	custReq.Header.Set("X-Agy-Requested-With", "dashboard")
 	custRec := httptest.NewRecorder()
@@ -2071,5 +2076,409 @@ func TestV244_CarbonAuditSecurityAndDrainHardening(t *testing.T) {
 	}
 	if _, err := os.Stat(mediaHooksPath); !os.IsNotExist(err) {
 		t.Fatal("expected media-home/config/hooks.json removed once drained default ws-media engine stopped")
+	}
+}
+
+func TestV245_RequiresDefaultAgentHooksBootingStoppingAndMediaRelay(t *testing.T) {
+	origOverride := GetRuntimeAgentModeOverride()
+	origHome := PureApiHome
+	origEng := GlobalEngine
+	origMedia := GlobalMediaRelay
+	origPool := activeGatewayPool.Load()
+	t.Cleanup(func() {
+		activeGatewayPool.Store(origPool)
+		GlobalEngine = origEng
+		GlobalMediaRelay = origMedia
+		PureApiHome = origHome
+		SetRuntimeAgentModeOverride(origOverride)
+		initConfig()
+	})
+
+	tmp := t.TempDir()
+	PureApiHome = filepath.Join(tmp, "pure-home")
+	t.Setenv("AGY_ACP_AGENT_MODE", "auto")
+	SetRuntimeAgentModeOverride(AgentModeDefault)
+	EnsurePureApiHomeForMode(AgentModeDefault)
+	hooksPath := filepath.Join(PureApiHome, "config", "hooks.json")
+	if _, err := os.Stat(hooksPath); err != nil {
+		t.Fatalf("expected hooks.json created in default mode: %v", err)
+	}
+
+	// 1. GlobalEngine booting in default mode protects hooks.json and reports ModeSwitchPending=true on switch to custom.
+	eng := &SharedAcpEngine{}
+	eng.bootCond = sync.NewCond(&eng.mu)
+	GlobalEngine = eng
+	activeGatewayPool.Store(nil)
+
+	eng.mu.Lock()
+	eng.booting = true
+	eng.bootingAgentMode = AgentModeDefault
+	eng.mu.Unlock()
+	if !eng.RequiresDefaultAgentHooks() {
+		t.Fatal("expected GlobalEngine.RequiresDefaultAgentHooks() == true while booting in default mode")
+	}
+	_, _, pendingBoot := ApplyRuntimeAgentMode(AgentModeCustom)
+	if !pendingBoot || !eng.ModeSwitchPending() {
+		t.Fatalf("expected pendingSwitch=true while GlobalEngine is booting in default mode, got pending=%v modePending=%v", pendingBoot, eng.ModeSwitchPending())
+	}
+	if _, err := os.Stat(hooksPath); err != nil {
+		t.Fatalf("P0 regression: hooks.json deleted while GlobalEngine was booting in default mode: %v", err)
+	}
+
+	// 2. GlobalEngine stopping from default mode ALSO protects hooks.json.
+	eng.mu.Lock()
+	eng.booting = false
+	eng.bootingAgentMode = ""
+	eng.stopping = true
+	eng.stoppingAgentMode = AgentModeDefault
+	eng.mu.Unlock()
+	if !eng.RequiresDefaultAgentHooks() {
+		t.Fatal("expected GlobalEngine.RequiresDefaultAgentHooks() == true while stopping from default mode")
+	}
+	_, _, pendingStop := ApplyRuntimeAgentMode(AgentModeCustom)
+	if !pendingStop || !eng.ModeSwitchPending() {
+		t.Fatalf("expected pendingSwitch=true while GlobalEngine is stopping from default mode, got pending=%v modePending=%v", pendingStop, eng.ModeSwitchPending())
+	}
+	if _, err := os.Stat(hooksPath); err != nil {
+		t.Fatalf("P0 regression: hooks.json deleted while GlobalEngine was stopping from default mode: %v", err)
+	}
+
+	// Clearing stopping allows ApplyRuntimeAgentMode(custom) to remove hooks.json cleanly.
+	eng.mu.Lock()
+	eng.stopping = false
+	eng.stoppingAgentMode = ""
+	eng.mu.Unlock()
+	if eng.RequiresDefaultAgentHooks() {
+		t.Fatal("expected GlobalEngine.RequiresDefaultAgentHooks() == false once idle")
+	}
+
+	// 3. ws-media booting/stopping in default mode protects media-home/config/hooks.json and surfaces MediaRelayModeSwitchPending().
+	SetRuntimeAgentModeOverride(AgentModeDefault)
+	if _, err := ensureMediaRelayHomeForMode(PureApiHome, AgentModeDefault); err != nil {
+		t.Fatalf("ensureMediaRelayHomeForMode(default): %v", err)
+	}
+	mediaHooksPath := filepath.Join(PureApiHome, MediaRelayHomeSubdir, "config", "hooks.json")
+	if _, err := os.Stat(mediaHooksPath); err != nil {
+		t.Fatalf("expected media-home/config/hooks.json present in default mode: %v", err)
+	}
+	mgr := newMediaRelayManager()
+	mediaEng := &SharedAcpEngine{agentName: MediaRelayAgentName, appDataDir: MediaRelayAppDataDirName, auxiliary: true}
+	mediaEng.bootCond = sync.NewCond(&mediaEng.mu)
+	mgr.eng = mediaEng
+	GlobalMediaRelay = mgr
+
+	// Booting ws-media in default mode
+	mediaEng.mu.Lock()
+	mediaEng.booting = true
+	mediaEng.bootingAgentMode = AgentModeDefault
+	mediaEng.mu.Unlock()
+	if !mediaEng.RequiresDefaultAgentHooks() {
+		t.Fatal("expected ws-media RequiresDefaultAgentHooks() == true while booting in default mode")
+	}
+	_, _, pendingMediaBoot := ApplyRuntimeAgentMode(AgentModeCustom)
+	if !pendingMediaBoot || !MediaRelayModeSwitchPending() {
+		t.Fatalf("expected MediaRelayModeSwitchPending() == true while ws-media is booting in default mode, got pending=%v mediaPending=%v", pendingMediaBoot, MediaRelayModeSwitchPending())
+	}
+	if effectiveMediaRelayHomeMode() != AgentModeDefault {
+		t.Fatalf("expected effectiveMediaRelayHomeMode() == default while ws-media booting, got %q", effectiveMediaRelayHomeMode())
+	}
+	if _, err := ensureMediaRelayHome(PureApiHome); err != nil {
+		t.Fatalf("ensureMediaRelayHome during booting ws-media: %v", err)
+	}
+	if _, err := os.Stat(mediaHooksPath); err != nil {
+		t.Fatalf("P0 regression: media-home/config/hooks.json removed while ws-media was booting in default mode: %v", err)
+	}
+
+	// Stopping ws-media from default mode
+	mediaEng.mu.Lock()
+	mediaEng.booting = false
+	mediaEng.bootingAgentMode = ""
+	mediaEng.stopping = true
+	mediaEng.stoppingAgentMode = AgentModeDefault
+	mediaEng.mu.Unlock()
+	if !mediaEng.RequiresDefaultAgentHooks() || !MediaRelayModeSwitchPending() {
+		t.Fatal("expected ws-media RequiresDefaultAgentHooks() & MediaRelayModeSwitchPending() == true while stopping")
+	}
+	if _, err := ensureMediaRelayHome(PureApiHome); err != nil {
+		t.Fatalf("ensureMediaRelayHome during stopping ws-media: %v", err)
+	}
+	if _, err := os.Stat(mediaHooksPath); err != nil {
+		t.Fatalf("P0 regression: media-home/config/hooks.json removed while ws-media was stopping from default mode: %v", err)
+	}
+
+	// Once idle, ensureMediaRelayHome removes media hooks.json and MediaRelayModeSwitchPending becomes false.
+	mediaEng.mu.Lock()
+	mediaEng.stopping = false
+	mediaEng.stoppingAgentMode = ""
+	mediaEng.mu.Unlock()
+	if MediaRelayModeSwitchPending() {
+		t.Fatal("expected MediaRelayModeSwitchPending() == false once ws-media is idle")
+	}
+	if _, err := ensureMediaRelayHome(PureApiHome); err != nil {
+		t.Fatalf("ensureMediaRelayHome after ws-media idle: %v", err)
+	}
+	if _, err := os.Stat(mediaHooksPath); !os.IsNotExist(err) {
+		t.Fatal("expected media-home/config/hooks.json removed once ws-media idle in custom mode")
+	}
+}
+
+func TestV245_AgentModeEndpointGuardsAndChildPendingPreservation(t *testing.T) {
+	origOverride := GetRuntimeAgentModeOverride()
+	origHome := PureApiHome
+	origEng := GlobalEngine
+	origBin := PatchedAgyBin
+	origAM := GlobalAccountManager
+	origPool := activeGatewayPool.Load()
+	t.Cleanup(func() {
+		if GlobalEngine != nil && GlobalEngine != origEng {
+			GlobalEngine.WaitModeSwitchIdle()
+			GlobalEngine.StopEngine()
+		}
+		activeGatewayPool.Store(origPool)
+		GlobalEngine = origEng
+		PatchedAgyBin = origBin
+		PureApiHome = origHome
+		GlobalAccountManager = origAM
+		SetRuntimeAgentModeOverride(origOverride)
+		initConfig()
+	})
+
+	tmp := t.TempDir()
+	PureApiHome = filepath.Join(tmp, "pure-home")
+	PatchedAgyBin = fakeAcpBin
+	t.Setenv("AGY_ACCOUNTS_FILE", filepath.Join(tmp, "accounts.json"))
+	t.Setenv("AGY_ACP_AGENT_MODE", "auto")
+	t.Setenv("FAKE_ACP_VERSION", "1.5.20")
+	t.Setenv("AGY_CHILD_ACCOUNT_WORKER", "")
+	SetRuntimeAgentModeOverride(AgentModeDefault)
+	initConfig()
+
+	var childPendingResp atomic.Bool
+	childPendingResp.Store(true)
+	childSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/internal/agent-mode" && r.Method == http.MethodPost {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":            true,
+				"agentMode":     AgentModeCustom,
+				"pendingSwitch": childPendingResp.Load(),
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer childSrv.Close()
+	childURL, err := url.Parse(childSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPort, err := strconv.Atoi(childURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	am := NewAccountManager()
+	am.Init()
+	am.mu.Lock()
+	am.workers["child-pending"] = &accountWorkerProc{
+		id:       "child-pending",
+		dashPort: childPort,
+		stopped:  false,
+	}
+	am.mu.Unlock()
+	GlobalAccountManager = am
+
+	eng := &SharedAcpEngine{}
+	eng.bootCond = sync.NewCond(&eng.mu)
+	GlobalEngine = eng
+	gs := NewGatewayServer()
+	defer gs.Close()
+	activeGatewayPool.Store(gs)
+
+	// 1. Child worker must reject POST /api/accounts/agent-mode with 403.
+	t.Setenv("AGY_CHILD_ACCOUNT_WORKER", "1")
+	initConfig()
+	childPostReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/accounts/agent-mode", strings.NewReader(`{"mode":"custom"}`))
+	childPostReq.RemoteAddr = "127.0.0.1:50101"
+	childPostReq.Host = "127.0.0.1:8081"
+	childPostReq.Header.Set("Content-Type", "application/json")
+	childPostRec := httptest.NewRecorder()
+	gs.ServeHTTP(childPostRec, childPostReq)
+	if childPostRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for POST /api/accounts/agent-mode on child worker, got %d (%s)", childPostRec.Code, childPostRec.Body.String())
+	}
+	t.Setenv("AGY_CHILD_ACCOUNT_WORKER", "")
+	initConfig()
+
+	// 2. Reject text/plain form CSRF with 415.
+	textReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/accounts/agent-mode", strings.NewReader(`{"mode":"custom"}`))
+	textReq.RemoteAddr = "127.0.0.1:50102"
+	textReq.Host = "127.0.0.1:8081"
+	textReq.Header.Set("Content-Type", "text/plain")
+	textRec := httptest.NewRecorder()
+	gs.ServeHTTP(textRec, textReq)
+	if textRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain POST /api/accounts/agent-mode, got %d (%s)", textRec.Code, textRec.Body.String())
+	}
+
+	// 3. Reject trailing form bytes (e.g. JSON + trailing form suffix) with 400.
+	trailReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/accounts/agent-mode", strings.NewReader(`{"mode":"custom"}&x=1`))
+	trailReq.RemoteAddr = "127.0.0.1:50103"
+	trailReq.Host = "127.0.0.1:8081"
+	trailReq.Header.Set("Content-Type", "application/json")
+	trailRec := httptest.NewRecorder()
+	gs.ServeHTTP(trailRec, trailReq)
+	if trailRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing bytes on POST /api/accounts/agent-mode, got %d (%s)", trailRec.Code, trailRec.Body.String())
+	}
+
+	// 4. Child pendingSwitch=true MUST be preserved even when Primary's own engine stops immediately!
+	SetRuntimeAgentModeOverride(AgentModeDefault)
+	if err := eng.EnsureStarted(); err != nil {
+		t.Fatalf("eng.EnsureStarted(default): %v", err)
+	}
+	if eng.ActiveAgentMode() != AgentModeDefault {
+		t.Fatalf("expected eng.ActiveAgentMode=default, got %q", eng.ActiveAgentMode())
+	}
+	req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/accounts/agent-mode", strings.NewReader(`{"mode":"custom"}`))
+	req1.RemoteAddr = "127.0.0.1:50104"
+	req1.Host = "127.0.0.1:8081"
+	req1.Header.Set("Content-Type", "application/json")
+	rec1 := httptest.NewRecorder()
+	gs.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200 on switch to custom, got %d (%s)", rec1.Code, rec1.Body.String())
+	}
+	var resp1 map[string]any
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("decode resp1: %v", err)
+	}
+	if resp1["stoppedEngine"] != true || resp1["pendingSwitch"] != true || resp1["agentModeSwitchPending"] != true {
+		t.Fatalf("expected stoppedEngine=true AND child pendingSwitch=true preserved, got %+v", resp1)
+	}
+
+	// 5. When child returns pendingSwitch=false and Primary stops immediately, pendingSwitch MUST be false.
+	childPendingResp.Store(false)
+	if err := eng.EnsureStarted(); err != nil {
+		t.Fatalf("eng.EnsureStarted(custom): %v", err)
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8081/api/accounts/agent-mode", strings.NewReader(`{"mode":"default"}`))
+	req2.RemoteAddr = "127.0.0.1:50105"
+	req2.Host = "127.0.0.1:8081"
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	gs.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on switch to default, got %d (%s)", rec2.Code, rec2.Body.String())
+	}
+	var resp2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode resp2: %v", err)
+	}
+	if resp2["stoppedEngine"] != true || resp2["pendingSwitch"] != false || resp2["agentModeSwitchPending"] != false {
+		t.Fatalf("expected stoppedEngine=true and pendingSwitch=false when child is not pending, got %+v", resp2)
+	}
+}
+
+func TestV245_RetiredAllowlistNoWideningAndTelemetryPricing(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. v3 and v4 allowedModels containing retired gpt-oss-120b-medium / gemini-4-argon must NOT widen ACL
+	//    to gemini-4-hydrogen or auto-grant gemini-3.1-flash-image.
+	for _, ver := range []int{3, 4} {
+		accPath := filepath.Join(tmp, fmt.Sprintf("v%d-accounts.json", ver))
+		payload := fmt.Sprintf(`{
+  "version": %d,
+  "accounts": [
+    {"id":"primary","label":"OnlyRetired","primary":true,"enabled":true,"allowedModels":["gpt-oss-120b-medium","gemini-4-argon"]},
+    {"id":"flash-legacy","label":"FlashLegacy","primary":false,"enabled":true,"allowedModels":["gemini-3.8-flash"]}
+  ]
+}`, ver)
+		if err := os.WriteFile(accPath, []byte(payload), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AGY_ACCOUNTS_FILE", accPath)
+		am := NewAccountManager()
+		am.Init()
+		pAcc, ok := am.GetAccount("primary")
+		if !ok {
+			t.Fatalf("v%d: missing primary account", ver)
+		}
+		if pAcc.AllowsModel("gemini-4-hydrogen") {
+			t.Fatalf("v%d ACL widening regression: gpt-oss-120b-medium must NOT grant gemini-4-hydrogen, got %+v", ver, pAcc.AllowedModels)
+		}
+		if pAcc.AllowsModel(imageGenServedModel) {
+			t.Fatalf("v%d ACL widening regression: gpt-oss-120b-medium must NOT auto-grant %s, got %+v", ver, imageGenServedModel, pAcc.AllowedModels)
+		}
+		if len(pAcc.AllowedModels) != 0 {
+			t.Fatalf("v%d expected retired cross-pool/tier allowlist entries dropped cleanly, got %+v", ver, pAcc.AllowedModels)
+		}
+
+		fAcc, ok := am.GetAccount("flash-legacy")
+		if !ok {
+			t.Fatalf("v%d: missing flash-legacy account", ver)
+		}
+		if !fAcc.AllowsModel("gemini-4-hydrogen") {
+			t.Fatalf("v%d expected gemini-3.8-flash to migrate to gemini-4-hydrogen, got %+v", ver, fAcc.AllowedModels)
+		}
+		if ver == 3 && !fAcc.AllowsModel(imageGenServedModel) {
+			t.Fatalf("v3 expected gemini-3.8-flash to auto-grant %s during v3->v4 migration, got %+v", imageGenServedModel, fAcc.AllowedModels)
+		}
+	}
+
+	// 2. CollectDashboardTelemetry preserves retired model pricing and produces zero false servedMismatch.
+	t.Setenv("AGY_STATE_DB", filepath.Join(tmp, "gateway.db"))
+	initConfig()
+	t.Cleanup(initConfig)
+	gs := NewGatewayServer()
+	defer gs.Close()
+	retiredSess := NewAcpProjectSession("conv:retired-flash", tmp, "")
+	retiredSess.SessionID = "sid-retired-flash"
+	retiredSess.ModelID = "gemini-3.8-flash"
+	retiredSess.ThoughtLevel = "medium"
+	retiredSess.CreatedAt = time.Now().Add(-time.Minute)
+	retiredSess.LastUsedAt = time.Now()
+	retiredSess.TotalTurns = 1
+	retiredSess.TurnHistory = []TurnHistoryEntry{
+		{
+			TurnIndex:     1,
+			SessionID:     "sid-retired-flash",
+			Model:         "gemini-3.8-flash",
+			ServedModel:   "gemini-3.8-flash",
+			ThoughtLevel:  "medium",
+			CompletedAtMs: time.Now().UnixMilli(),
+			Ts:            time.Now().UTC().Format(time.RFC3339),
+			Usage: &TurnUsage{
+				InputTokens:            100000,
+				RawUncachedInputTokens: 100000,
+				OutputTokens:           10000,
+				UsageSource:            "acp",
+			},
+		},
+	}
+	gs.mu.Lock()
+	gs.sessions["conv:retired-flash"] = retiredSess
+	gs.mu.Unlock()
+
+	liveSessions, gatewayTurns := gs.CollectDashboardTelemetry(map[string]bool{})
+	if len(liveSessions) != 1 {
+		t.Fatalf("expected 1 liveSession, got %d", len(liveSessions))
+	}
+	if liveSessions[0]["model"] != "gemini-3.8-flash" {
+		t.Fatalf("expected liveSession model=gemini-3.8-flash, got %v", liveSessions[0]["model"])
+	}
+	if liveSessions[0]["servedMismatch"] != false {
+		t.Fatalf("expected zero false servedMismatch for retired gemini-3.8-flash, got %+v", liveSessions[0])
+	}
+	if len(gatewayTurns) != 1 {
+		t.Fatalf("expected 1 gatewayTurn, got %d", len(gatewayTurns))
+	}
+	if gatewayTurns[0]["model"] != "gemini-3.8-flash" {
+		t.Fatalf("expected gatewayTurn model=gemini-3.8-flash, got %v", gatewayTurns[0]["model"])
+	}
+	wantCost := PriceUsage(GetModelOrRetired("gemini-3.8-flash"), 100000, 0, 10000, 0, 0).CostUsd
+	gotCost, _ := gatewayTurns[0]["costUsd"].(float64)
+	if math.Abs(gotCost-wantCost) > 1e-6 {
+		t.Fatalf("expected retired historical costUsd=%.6f, got %.6f", wantCost, gotCost)
 	}
 }

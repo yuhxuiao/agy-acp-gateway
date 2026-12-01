@@ -252,9 +252,12 @@ func ApplyRuntimeAgentMode(mode string) (effectiveMode string, stoppedEngine boo
 		}
 	}
 	StopMediaRelayEngineIfModeChanged()
+	if MediaRelayModeSwitchPending() {
+		pendingSwitch = true
+	}
 	if eff != AgentModeDefault {
-		// Only remove PureApiHome/config/hooks.json once no default-mode main engine remains alive.
-		if GlobalEngine == nil || !GlobalEngine.IsAlive() || GlobalEngine.ActiveAgentMode() != AgentModeDefault {
+		// Only remove PureApiHome/config/hooks.json once no default-mode main engine is alive, booting, or stopping.
+		if GlobalEngine == nil || !GlobalEngine.RequiresDefaultAgentHooks() {
 			EnsurePureApiHomeForMode(eff)
 		}
 	}
@@ -649,6 +652,105 @@ func verifyDefaultAgentSandboxReady(pureHome string) error {
 	anw, hasAnw := sObj["allowNonWorkspaceAccess"].(bool)
 	if tp != "strict" || !hasAnw || anw {
 		return fmt.Errorf("Default Agent strict settings.json missing strict permissions (%s)", settingsPath)
+	}
+	return nil
+}
+
+// verifyMediaRelayDefaultSandboxReady verifies fail-closed that <mediaHome>/config/hooks.json
+// and <mediaHome>/antigravity-cli-media/settings.json are regular non-symlink valid files with
+// PreToolUse hooks and strict toolPermission before launching ws-media without `--agent`.
+func verifyMediaRelayDefaultSandboxReady(mediaHome string) error {
+	cleanMedia := strings.TrimSpace(mediaHome)
+	if cleanMedia == "" || isWindowsCDrivePath(cleanMedia) {
+		return errors.New("Media Relay Default Agent sandbox verification failed: mediaHome is empty or restricted")
+	}
+	mfi, mErr := os.Lstat(cleanMedia)
+	if mErr != nil {
+		return fmt.Errorf("Media Relay Default Agent sandbox mediaHome unreadable (%s): %w", cleanMedia, mErr)
+	}
+	if mfi.Mode()&os.ModeSymlink != 0 || !mfi.IsDir() {
+		return fmt.Errorf("Media Relay Default Agent sandbox mediaHome must be a non-symlink directory (%s)", cleanMedia)
+	}
+
+	configDir := filepath.Join(cleanMedia, "config")
+	cfi, cErr := os.Lstat(configDir)
+	if cErr != nil {
+		return fmt.Errorf("Media Relay Default Agent sandbox config directory missing (%s): %w", configDir, cErr)
+	}
+	if cfi.Mode()&os.ModeSymlink != 0 || !cfi.IsDir() {
+		return fmt.Errorf("Media Relay Default Agent sandbox config directory must be a non-symlink directory (%s)", configDir)
+	}
+
+	hooksPath := filepath.Join(configDir, "hooks.json")
+	hfi, hErr := os.Lstat(hooksPath)
+	if hErr != nil {
+		return fmt.Errorf("Media Relay Default Agent PreToolUse hooks.json missing (%s): %w", hooksPath, hErr)
+	}
+	if hfi.Mode()&os.ModeSymlink != 0 || !hfi.Mode().IsRegular() {
+		return fmt.Errorf("Media Relay Default Agent PreToolUse hooks.json must be a regular non-symlink file (%s)", hooksPath)
+	}
+	hooksBytes, rErr := os.ReadFile(hooksPath)
+	if rErr != nil {
+		return fmt.Errorf("Media Relay Default Agent PreToolUse hooks.json unreadable (%s): %w", hooksPath, rErr)
+	}
+	if bytes.HasPrefix(hooksBytes, []byte("\xef\xbb\xbf")) {
+		return fmt.Errorf("Media Relay Default Agent PreToolUse hooks.json must not contain a UTF-8 BOM (%s)", hooksPath)
+	}
+	trimmedHooks := bytes.TrimSpace(hooksBytes)
+	if len(trimmedHooks) == 0 || !json.Valid(trimmedHooks) {
+		return fmt.Errorf("Media Relay Default Agent PreToolUse hooks.json contains invalid JSON (%s)", hooksPath)
+	}
+	var hooksDecoded any
+	if err := unmarshalJSONPreserveNumbers(trimmedHooks, &hooksDecoded); err != nil {
+		return fmt.Errorf("Media Relay Default Agent PreToolUse hooks.json parse failed (%s): %w", hooksPath, err)
+	}
+	hooksDoc, okDoc := hooksDecoded.(map[string]any)
+	if !okDoc || !hasValidPreToolUseHookRule(hooksDoc) {
+		return fmt.Errorf("Media Relay Default Agent PreToolUse hooks.json missing valid PreToolUse command rule (%s)", hooksPath)
+	}
+
+	appDataDir := filepath.Join(cleanMedia, MediaRelayAppDataDirName)
+	afi, aErr := os.Lstat(appDataDir)
+	if aErr != nil {
+		return fmt.Errorf("Media Relay Default Agent appDataDir missing (%s): %w", appDataDir, aErr)
+	}
+	if afi.Mode()&os.ModeSymlink != 0 || !afi.IsDir() {
+		return fmt.Errorf("Media Relay Default Agent appDataDir must be a non-symlink directory (%s)", appDataDir)
+	}
+
+	settingsPath := filepath.Join(appDataDir, "settings.json")
+	sfi, sErr := os.Lstat(settingsPath)
+	if sErr != nil {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json missing (%s): %w", settingsPath, sErr)
+	}
+	if sfi.Mode()&os.ModeSymlink != 0 || !sfi.Mode().IsRegular() {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json must be a regular non-symlink file (%s)", settingsPath)
+	}
+	sBytes, srErr := os.ReadFile(settingsPath)
+	if srErr != nil {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json unreadable (%s): %w", settingsPath, srErr)
+	}
+	if bytes.HasPrefix(sBytes, []byte("\xef\xbb\xbf")) {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json must not contain a UTF-8 BOM (%s)", settingsPath)
+	}
+	trimmedSettings := bytes.TrimSpace(sBytes)
+	if len(trimmedSettings) == 0 || !json.Valid(trimmedSettings) {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json contains invalid JSON (%s)", settingsPath)
+	}
+	var sDecoded any
+	if err := unmarshalJSONPreserveNumbers(trimmedSettings, &sDecoded); err != nil {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json parse failed (%s): %w", settingsPath, err)
+	}
+	sObj, okSObj := sDecoded.(map[string]any)
+	if !okSObj || sObj == nil {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json must be a JSON object (%s)", settingsPath)
+	}
+	tp, _ := sObj["toolPermission"].(string)
+	if tp != "strict" {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json missing toolPermission=strict (%s)", settingsPath)
+	}
+	if anw, hasAnw := sObj["allowNonWorkspaceAccess"].(bool); hasAnw && anw {
+		return fmt.Errorf("Media Relay Default Agent strict settings.json must not enable allowNonWorkspaceAccess (%s)", settingsPath)
 	}
 	return nil
 }

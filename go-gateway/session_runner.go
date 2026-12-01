@@ -1161,6 +1161,7 @@ func (s *AcpProjectSession) expireDetachedTurn(det *detachedTurnState) {
 		s.mu.Lock()
 		s.leaveStreamingTurnLocked()
 		s.mu.Unlock()
+		triggerPendingAgentModeDrain(s)
 	}()
 
 	// If a non-trivial (>=16K-token) upstream turn already finished cleanly as a pure end_turn
@@ -1427,6 +1428,7 @@ func (s *AcpProjectSession) JoinDetachedTurnWithCompaction(ctx context.Context, 
 		s.leaveStreamingTurnLocked()
 		s.LastUsedAt = time.Now()
 		s.mu.Unlock()
+		triggerPendingAgentModeDrain(s)
 	}()
 
 	notifySessionWarn(ctx, s)
@@ -3933,6 +3935,32 @@ func (s *AcpProjectSession) applyParkedResumeModelSelection(sel *ModelSelection)
 	return nil
 }
 
+func triggerPendingAgentModeDrain(s *AcpProjectSession) {
+	if GlobalEngine == nil || !GlobalEngine.ModeSwitchPending() {
+		return
+	}
+	go func() {
+		if s != nil {
+			// RunTurn's caller (gateway_pool.go) releases turnClaimed right after RunTurn returns;
+			// wait briefly for that defer so prepareAgentModeSwitch sees IsAvailableForNewTurn()==true.
+			deadline := time.Now().Add(50 * time.Millisecond)
+			for {
+				s.mu.Lock()
+				waitingClaim := s.turnClaimed && !s.IsBusy && !s.PromptInFlight && len(s.ParkedCalls) == 0
+				s.mu.Unlock()
+				if !waitingClaim || !time.Now().Before(deadline) {
+					break
+				}
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+		if gs := activeGatewayPool.Load(); gs != nil {
+			gs.prepareAgentModeSwitch()
+		}
+		_, _ = GlobalEngine.StopIfAgentModeChanged()
+	}()
+}
+
 func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]any, toolsCatalog []ToolDef, thoughtLevel string, onDelta func(DeltaChunk), sel *ModelSelection) (TurnResult, error) {
 	if err := circuitError(); err != nil {
 		return TurnResult{}, err
@@ -4021,6 +4049,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		s.leaveStreamingTurnLocked()
 		s.LastUsedAt = time.Now()
 		s.mu.Unlock()
+		triggerPendingAgentModeDrain(s)
 	}()
 
 	currentFirstFp := firstUserFingerprintFromContext(ctx)
@@ -4682,6 +4711,28 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	}
 
 	origThoughtLevel := thoughtLevel
+	hibernatedForModeSwitch := false
+	if se, ok := s.engine().(*SharedAcpEngine); ok && se != nil && se.ModeSwitchPending() {
+		s.mu.Lock()
+		canHibernateForMode := s.SessionID != "" && !s.PromptInFlight && len(s.ParkedCalls) == 0 && len(s.RelayedCalls) == 0
+		prevModeSid := s.SessionID
+		s.mu.Unlock()
+		if canHibernateForMode && s.HibernateWorker("acp_agent_mode_switch", true) {
+			hibernatedForModeSwitch = true
+			if rolloverReason == "" {
+				rolloverReason = "rollover_agent_mode_switch"
+			}
+			LogEvent("AGENT_MODE_SWITCH_ROLLOVER", "Hibernated non-parked warm session at turn start to drain pending ACP agent mode switch", map[string]any{
+				"convKey":    s.ConvKey,
+				"sessionId":  prevModeSid,
+				"targetMode": effectiveAgyAgentMode(),
+			})
+		}
+		if gs := activeGatewayPool.Load(); gs != nil {
+			gs.prepareAgentModeSwitch()
+		}
+		_, _ = se.stopIfAgentModeChangedExcluding(s)
+	}
 	trsCheck := extractToolResultsFromMessages(messages)
 	// Decide rollover before booting/resuming or touching the model:
 	// 1) A hibernated session that already needs rollover skips a wasted session/resume child spawn
@@ -4691,7 +4742,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	hasExistingSession := s.SessionID != "" || s.HibernatedSessionID != ""
 	prevForceRoll := s.ForceRolloverNext
 	prevForceWhy := s.ForceRolloverReason
-	isRollover := s.ForceRolloverNext || (rolledOverFromParked && hasExistingSession)
+	isRollover := s.ForceRolloverNext || (rolledOverFromParked && hasExistingSession) || hibernatedForModeSwitch
 	if isRollover && rolloverReason == "" {
 		if s.ForceRolloverReason != "" {
 			rolloverReason = s.ForceRolloverReason

@@ -4206,7 +4206,7 @@ func (gs *GatewayServer) CollectDashboardTelemetry(gwSids map[string]bool) ([]ma
 			if len(s.TurnHistory) > totalTurns {
 				totalTurns = len(s.TurnHistory)
 			}
-			sm := ModelOrDefault(s.ModelID)
+			sm := ModelOrRetiredOrDefault(s.ModelID)
 			pendingTier := ""
 			if s.PendingThoughtLevel != "" && s.PendingThoughtLevel != s.ThoughtLevel {
 				pendingTier = s.PendingThoughtLevel
@@ -4325,7 +4325,7 @@ func (gs *GatewayServer) CollectDashboardTelemetry(gwSids map[string]bool) ([]ma
 			gens = t.Usage.Generations
 			ctxTok = t.Usage.ContextTotal()
 		}
-		tm := ModelOrDefault(t.Model)
+		tm := ModelOrRetiredOrDefault(t.Model)
 		stepCost := PriceUsage(tm, rawIn, rawCr, outT, 0, 0).CostUsd
 		cID, cLbl, cProto := t.ClientID, t.ClientLabel, t.Protocol
 		if cID == "" {

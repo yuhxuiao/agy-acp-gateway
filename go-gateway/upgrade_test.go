@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -680,5 +681,58 @@ func TestUpgradeModeAwareBlockedVersionPolicyAndPayload(t *testing.T) {
 	}
 	if got := blockedAgyVersionReason("1.5.18"); got != "" {
 		t.Fatalf("expected unlisted 1.5.18 unblocked under explicit AGY_BLOCKED_VERSIONS list, got %q", got)
+	}
+}
+
+func TestV245_UpgradePayloadPeerAgentModePrecedenceAndMediaRelayPending(t *testing.T) {
+	origOverride := GetRuntimeAgentModeOverride()
+	origMedia := GlobalMediaRelay
+	origEng := GlobalEngine
+	t.Cleanup(func() {
+		GlobalMediaRelay = origMedia
+		GlobalEngine = origEng
+		SetRuntimeAgentModeOverride(origOverride)
+		initConfig()
+	})
+
+	// 1. aggregateUpgradeEngineInfoWithMode prioritizes draining > alive > first reachable peer.
+	self := map[string]any{"current": "/usr/local/bin/agy", "alive": false}
+	_, _, agg1 := aggregateUpgradeEngineInfoWithMode(self, false, false, []peerUpgradeEngineReport{
+		{ID: "p1", Label: "P1", Alive: false, AgentMode: AgentModeCustom},
+		{ID: "p2", Label: "P2", Alive: true, AgentMode: AgentModeCustom},
+		{ID: "p3", Label: "P3", Alive: true, AgentMode: AgentModeDefault, AgentModeSwitchPending: true},
+	})
+	if !agg1.peerModePending || !agg1.peerDrainingOrAlive || agg1.peerActiveAgentMode != AgentModeDefault {
+		t.Fatalf("expected draining peer mode=default to win precedence, got %+v", agg1)
+	}
+
+	_, _, agg2 := aggregateUpgradeEngineInfoWithMode(self, false, false, []peerUpgradeEngineReport{
+		{ID: "p1", Label: "P1", Alive: false, AgentMode: AgentModeDefault},
+		{ID: "p2", Label: "P2", Alive: true, AgentMode: AgentModeCustom},
+	})
+	if agg2.peerModePending || !agg2.peerDrainingOrAlive || agg2.peerActiveAgentMode != AgentModeCustom {
+		t.Fatalf("expected alive peer mode=custom to beat idle peer, got %+v", agg2)
+	}
+
+	// 2. BuildUpgradePayload reflects MediaRelayModeSwitchPending() even when GlobalEngine is idle.
+	GlobalEngine = &SharedAcpEngine{}
+	GlobalEngine.bootCond = sync.NewCond(&GlobalEngine.mu)
+	mgr := newMediaRelayManager()
+	mediaEng := &SharedAcpEngine{agentName: MediaRelayAgentName, appDataDir: MediaRelayAppDataDirName, auxiliary: true}
+	mediaEng.bootCond = sync.NewCond(&mediaEng.mu)
+	mediaEng.mu.Lock()
+	mediaEng.booting = true
+	mediaEng.bootingAgentMode = AgentModeDefault
+	mediaEng.mu.Unlock()
+	mgr.eng = mediaEng
+	GlobalMediaRelay = mgr
+
+	t.Setenv("AGY_ACP_AGENT_MODE", "auto")
+	SetRuntimeAgentModeOverride(AgentModeCustom)
+	initConfig()
+
+	payload := BuildUpgradePayload()
+	if payload["agentModeSwitchPending"] != true {
+		t.Fatalf("expected BuildUpgradePayload agentModeSwitchPending=true when ws-media is booting in default mode, got %+v", payload)
 	}
 }

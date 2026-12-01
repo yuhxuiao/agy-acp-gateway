@@ -180,12 +180,20 @@ func CurrentUpgradeMetricState() string {
 }
 
 type peerUpgradeEngineReport struct {
-	ID            string
-	Label         string
-	Alive         bool
-	Running       string
-	StartedAt     string
-	PendingSwitch bool
+	ID                     string
+	Label                  string
+	Alive                  bool
+	Running                string
+	StartedAt              string
+	PendingSwitch          bool
+	AgentMode              string
+	AgentModeSwitchPending bool
+}
+
+type aggregatedUpgradeEngineMode struct {
+	peerActiveAgentMode string
+	peerModePending     bool
+	peerDrainingOrAlive bool
 }
 
 func fetchPeerUpgradeEngine(peer gwcfg.DashboardPeerConfig, fallbackKey string) (peerUpgradeEngineReport, bool) {
@@ -211,8 +219,10 @@ func fetchPeerUpgradeEngine(peer gwcfg.DashboardPeerConfig, fallbackKey string) 
 		return peerUpgradeEngineReport{}, false
 	}
 	var body struct {
-		Engine        map[string]any `json:"engine"`
-		PendingSwitch bool           `json:"pendingSwitch"`
+		Engine                 map[string]any `json:"engine"`
+		PendingSwitch          bool           `json:"pendingSwitch"`
+		AgentMode              string         `json:"agentMode"`
+		AgentModeSwitchPending bool           `json:"agentModeSwitchPending"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
 		return peerUpgradeEngineReport{}, false
@@ -221,16 +231,23 @@ func fetchPeerUpgradeEngine(peer gwcfg.DashboardPeerConfig, fallbackKey string) 
 	running, _ := body.Engine["running"].(string)
 	startedAt, _ := body.Engine["startedAt"].(string)
 	return peerUpgradeEngineReport{
-		ID:            peer.ID,
-		Label:         peer.Label,
-		Alive:         alive,
-		Running:       strings.TrimSpace(running),
-		StartedAt:     strings.TrimSpace(startedAt),
-		PendingSwitch: body.PendingSwitch,
+		ID:                     peer.ID,
+		Label:                  peer.Label,
+		Alive:                  alive,
+		Running:                strings.TrimSpace(running),
+		StartedAt:              strings.TrimSpace(startedAt),
+		PendingSwitch:          body.PendingSwitch,
+		AgentMode:              strings.TrimSpace(body.AgentMode),
+		AgentModeSwitchPending: body.AgentModeSwitchPending,
 	}, true
 }
 
 func aggregateUpgradeEngineInfo(self map[string]any, selfPending bool, primaryEnabled bool, peers []peerUpgradeEngineReport) (map[string]any, bool) {
+	out, anyPending, _ := aggregateUpgradeEngineInfoWithMode(self, selfPending, primaryEnabled, peers)
+	return out, anyPending
+}
+
+func aggregateUpgradeEngineInfoWithMode(self map[string]any, selfPending bool, primaryEnabled bool, peers []peerUpgradeEngineReport) (map[string]any, bool, aggregatedUpgradeEngineMode) {
 	out := make(map[string]any, len(self)+2)
 	for k, v := range self {
 		out[k] = v
@@ -245,6 +262,11 @@ func aggregateUpgradeEngineInfo(self map[string]any, selfPending bool, primaryEn
 	var oldAlive *peerUpgradeEngineReport
 	var curAlive *peerUpgradeEngineReport
 	var latestIdle *peerUpgradeEngineReport
+	var modeAgg aggregatedUpgradeEngineMode
+	drainingAliveMode := ""
+	drainingMode := ""
+	aliveMode := ""
+	firstReachableMode := ""
 
 	if (primaryEnabled || selfAlive) && selfAlive && selfRunning != "" {
 		prim := peerUpgradeEngineReport{
@@ -264,6 +286,7 @@ func aggregateUpgradeEngineInfo(self map[string]any, selfPending bool, primaryEn
 
 	for i := range peers {
 		p := peers[i]
+		pMode := strings.TrimSpace(p.AgentMode)
 		w := map[string]any{
 			"id":            p.ID,
 			"label":         p.Label,
@@ -275,6 +298,27 @@ func aggregateUpgradeEngineInfo(self map[string]any, selfPending bool, primaryEn
 		}
 		if p.StartedAt != "" {
 			w["startedAt"] = p.StartedAt
+		}
+		if pMode != "" {
+			w["agentMode"] = pMode
+		}
+		if p.AgentModeSwitchPending {
+			w["agentModeSwitchPending"] = true
+			modeAgg.peerModePending = true
+			if pMode != "" {
+				if p.Alive && drainingAliveMode == "" {
+					drainingAliveMode = pMode
+				}
+				if drainingMode == "" {
+					drainingMode = pMode
+				}
+			}
+		}
+		if p.Alive && pMode != "" && aliveMode == "" {
+			aliveMode = pMode
+		}
+		if pMode != "" && firstReachableMode == "" {
+			firstReachableMode = pMode
 		}
 		workers = append(workers, w)
 		if p.PendingSwitch {
@@ -297,6 +341,18 @@ func aggregateUpgradeEngineInfo(self map[string]any, selfPending bool, primaryEn
 				latestIdle = &cp
 			}
 		}
+	}
+
+	modeAgg.peerDrainingOrAlive = drainingAliveMode != "" || drainingMode != "" || aliveMode != ""
+	switch {
+	case drainingAliveMode != "":
+		modeAgg.peerActiveAgentMode = drainingAliveMode
+	case drainingMode != "":
+		modeAgg.peerActiveAgentMode = drainingMode
+	case aliveMode != "":
+		modeAgg.peerActiveAgentMode = aliveMode
+	default:
+		modeAgg.peerActiveAgentMode = firstReachableMode
 	}
 
 	if len(workers) > 0 {
@@ -324,18 +380,23 @@ func aggregateUpgradeEngineInfo(self map[string]any, selfPending bool, primaryEn
 			}
 		}
 	}
-	return out, anyPending
+	return out, anyPending, modeAgg
 }
 
 func federatedUpgradeEngineInfo() (map[string]any, bool) {
+	eng, pend, _ := federatedUpgradeEngineInfoWithMode()
+	return eng, pend
+}
+
+func federatedUpgradeEngineInfoWithMode() (map[string]any, bool, aggregatedUpgradeEngineMode) {
 	self := GlobalEngine.binaryInfo()
 	selfPending := acpBinarySwitchPending()
 	if isChildAccountWorker() || GlobalAccountManager == nil || !GlobalAccountManager.HasConfiguredAccounts() {
-		return self, selfPending
+		return self, selfPending, aggregatedUpgradeEngineMode{}
 	}
 	peers, _ := GlobalAccountManager.ManagedPeersForDashboard()
 	if len(peers) == 0 {
-		return self, selfPending
+		return self, selfPending, aggregatedUpgradeEngineMode{}
 	}
 	primaryEnabled := true
 	if prim, ok := GlobalAccountManager.GetPrimaryAccount(); ok {
@@ -359,7 +420,7 @@ func federatedUpgradeEngineInfo() (map[string]any, bool) {
 			reached = append(reached, results[i])
 		}
 	}
-	return aggregateUpgradeEngineInfo(self, selfPending, primaryEnabled, reached)
+	return aggregateUpgradeEngineInfoWithMode(self, selfPending, primaryEnabled, reached)
 }
 
 var defaultAlwaysBlockedAgyVersions = map[string]string{
@@ -464,7 +525,7 @@ func detectRunningAgyVersion(engInfo map[string]any, raw map[string]any) string 
 
 // BuildUpgradePayload is what GET /api/upgrade returns.
 func BuildUpgradePayload() map[string]any {
-	engInfo, pendingSwitch := federatedUpgradeEngineInfo()
+	engInfo, pendingSwitch, peerMode := federatedUpgradeEngineInfoWithMode()
 	out := map[string]any{
 		"enabled":         dashboardAuthEnabled(),
 		"engine":          engInfo,
@@ -490,12 +551,24 @@ func BuildUpgradePayload() map[string]any {
 	effMode, cfgMode, modeSource := effectiveAgentModeMeta()
 	activeAgentMode := effMode
 	modeSwitchPending := false
+	primaryAlive := false
 	if GlobalEngine != nil {
+		primaryAlive = GlobalEngine.IsAlive()
 		activeAgentMode = GlobalEngine.ActiveAgentMode()
 		modeSwitchPending = GlobalEngine.ModeSwitchPending()
 	}
-	if !isChildAccountWorker() && anyFederatedAgentModeSwitchPending() {
+	if MediaRelayModeSwitchPending() {
 		modeSwitchPending = true
+	}
+	modeSwitchPending = modeSwitchPending || peerMode.peerModePending || (!isChildAccountWorker() && anyFederatedAgentModeSwitchPending())
+	primaryDisabled := false
+	if !isChildAccountWorker() && GlobalAccountManager != nil {
+		if prim, ok := GlobalAccountManager.GetPrimaryAccount(); ok && !prim.Enabled {
+			primaryDisabled = true
+		}
+	}
+	if (primaryDisabled || !primaryAlive) && peerMode.peerDrainingOrAlive && peerMode.peerActiveAgentMode != "" {
+		activeAgentMode = peerMode.peerActiveAgentMode
 	}
 	blockedReason := blockedAgyVersionReasonForMode(runningVer, activeAgentMode)
 	out["currentAgyVersion"] = runningVer

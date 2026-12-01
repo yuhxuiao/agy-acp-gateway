@@ -934,3 +934,166 @@ func TestFederatedDashboardDisabledPrimaryBypassAndParallelPeers(t *testing.T) {
 		t.Fatalf("missing instances in federated payload")
 	}
 }
+
+func TestV245_DisabledPrimaryNoTelemetryLeakAndChildQuotaPromotion(t *testing.T) {
+	waitQuotaRefreshIdle(t)
+	resetPeerDashboardCacheForTest()
+	resetCreditsTierCacheForTest()
+	origOverride := GetRuntimeAgentModeOverride()
+	t.Cleanup(func() {
+		waitQuotaRefreshIdle(t)
+		GlobalAccountManager.StopAll()
+		GlobalAccountManager = NewAccountManager()
+		resetPeerDashboardCacheForTest()
+		resetCreditsTierCacheForTest()
+		SetRuntimeAgentModeOverride(origOverride)
+		initConfig()
+	})
+
+	tmp := t.TempDir()
+	accFile := filepath.Join(tmp, "accounts.json")
+
+	peerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"now": time.Now().UTC().Format(time.RFC3339),
+			"gateway": map[string]any{
+				"instanceId":             "acct-b",
+				"instanceLabel":          "Account B",
+				"engineAlive":            true,
+				"agentMode":              AgentModeDefault,
+				"agentModeSwitchPending": true,
+				"activeSessionsCount":    1,
+				"maxLiveWorkers":         4,
+				"maxConcurrentPrompts":   2,
+			},
+			"quota": QuotaSnapshot{
+				Status:    "ok",
+				PlanLabel: "Ultra 20x",
+				Groups: []QuotaGroup{
+					{
+						Name: "Gemini Models",
+						Buckets: []QuotaBucket{
+							{Window: "5h", RemainingFraction: 0.75},
+						},
+					},
+				},
+			},
+			"windows": map[string]WindowAggregate{
+				"allTime": {
+					StepsCount: 5,
+					CostUsd:    1.25,
+				},
+			},
+			"liveSessions": []map[string]any{
+				{"convKey": "child-sess-1", "sessionId": "sid-child-1", "model": "gemini-4-neon"},
+			},
+			"gatewayTurns": []map[string]any{
+				{"convKey": "child-sess-1", "sessionId": "sid-child-1", "turnIndex": 1, "completedAtMs": time.Now().UnixMilli()},
+			},
+			"recentDbSteps": []map[string]any{
+				{"sessionId": "sid-child-1", "stepIndex": 1, "tsMs": time.Now().UnixMilli()},
+			},
+			"quotaBurnAnomalies": []map[string]any{
+				{
+					"accountId": "acct-b",
+					"window":    "weekly",
+					"kind":      "weekly_cap_shrink",
+					"severity":  "warn",
+				},
+			},
+		})
+	}))
+	defer peerSrv.Close()
+
+	t.Setenv("AGY_STATE_DB", filepath.Join(tmp, "gateway.db"))
+	t.Setenv("AGY_ACCOUNTS_FILE", accFile)
+	t.Setenv("AGY_INSTANCE_ID", "primary")
+	t.Setenv("AGY_INSTANCE_LABEL", "Primary")
+	t.Setenv("AGY_MAX_LIVE_WORKERS", "8")
+	t.Setenv("AGY_DASHBOARD_PEERS", "acct-b|Account B|"+peerSrv.URL)
+	SetRuntimeAgentModeOverride(AgentModeCustom)
+	initConfig()
+
+	GlobalAccountManager.StopAll()
+	GlobalAccountManager = NewAccountManager()
+	GlobalAccountManager.Init()
+	if _, err := GlobalAccountManager.UpsertAccount(AccountProfile{
+		ID:             "acct-b",
+		Label:          "Account B",
+		Enabled:        true,
+		ProxyPreset:    "direct",
+		MaxLiveWorkers: 4,
+		AllowedModels:  []string{"gemini-4-neon"},
+	}); err != nil {
+		t.Fatalf("upsert acct-b: %v", err)
+	}
+	if _, err := GlobalAccountManager.PerformAccountActionEx(AccountActionRequest{AccountID: "primary", Action: "disable"}); err != nil {
+		t.Fatalf("disable primary: %v", err)
+	}
+
+	gs := NewGatewayServer()
+	defer gs.Close()
+
+	// Seed disabled Primary with a live session and turn to prove zero leakage into federated payload.
+	primSess := NewAcpProjectSession("prim-leaked-sess", tmp, "")
+	primSess.SessionID = "sid-prim-leaked"
+	primSess.ModelID = "gemini-4-carbon"
+	primSess.CreatedAt = time.Now().Add(-time.Minute)
+	primSess.LastUsedAt = time.Now()
+	primSess.TotalTurns = 3
+	primSess.TurnHistory = []TurnHistoryEntry{
+		{
+			TurnIndex:     1,
+			SessionID:     "sid-prim-leaked",
+			Model:         "gemini-4-carbon",
+			CompletedAtMs: time.Now().UnixMilli(),
+			Ts:            time.Now().UTC().Format(time.RFC3339),
+			Usage:         &TurnUsage{InputTokens: 5000, OutputTokens: 500},
+		},
+	}
+	gs.mu.Lock()
+	gs.sessions["prim-leaked-sess"] = primSess
+	gs.mu.Unlock()
+
+	payload := BuildFederatedDashboardPayload(gs, false)
+
+	// 1. Top-level quota must be promoted from the active child, not disabled Primary's not_enabled.
+	topQuota, ok := payload["quota"].(QuotaSnapshot)
+	if !ok || topQuota.Status != "ok" || topQuota.PlanLabel != "Ultra 20x" {
+		t.Fatalf("expected active child quota promoted to top-level, got %#v", payload["quota"])
+	}
+
+	// 2. Live sessions, gateway turns, recentDbSteps, and quotaBurnAnomalies must NOT contain Primary items.
+	liveSessions, _ := payload["liveSessions"].([]map[string]any)
+	if len(liveSessions) != 1 || liveSessions[0]["convKey"] != "child-sess-1" {
+		t.Fatalf("disabled primary leaked liveSessions: %+v", liveSessions)
+	}
+	gwTurns, _ := payload["gatewayTurns"].([]map[string]any)
+	if len(gwTurns) != 1 || gwTurns[0]["convKey"] != "child-sess-1" {
+		t.Fatalf("disabled primary leaked gatewayTurns: %+v", gwTurns)
+	}
+	recentSteps, _ := payload["recentDbSteps"].([]map[string]any)
+	if len(recentSteps) != 1 || recentSteps[0]["sessionId"] != "sid-child-1" {
+		t.Fatalf("disabled primary leaked recentDbSteps: %+v", recentSteps)
+	}
+	anomalies, _ := payload["quotaBurnAnomalies"].([]map[string]any)
+	if len(anomalies) != 1 || anomalies[0]["accountId"] != "acct-b" || anomalies[0]["kind"] != "weekly_cap_shrink" {
+		t.Fatalf("unexpected federated quotaBurnAnomalies: %+v", anomalies)
+	}
+
+	// 3. Federated windows["allTime"] must only reflect active child's 5 steps.
+	wins, _ := payload["windows"].(map[string]WindowAggregate)
+	if wins["allTime"].StepsCount != 5 {
+		t.Fatalf("expected windows[allTime] StepsCount=5 from active child only, got %+v", wins["allTime"])
+	}
+
+	// 4. Aggregated gateway must reflect draining child's agentMode and agentModeSwitchPending.
+	aggGw, _ := payload["gateway"].(map[string]any)
+	if aggGw["agentMode"] != AgentModeDefault || aggGw["agentModeSwitchPending"] != true {
+		t.Fatalf("expected aggregated gateway agentMode=default & agentModeSwitchPending=true from active child, got %+v", aggGw)
+	}
+	if gotActive := mapInt64(aggGw, "activeSessionsCount"); gotActive != 1 {
+		t.Fatalf("expected activeSessionsCount=1 (child only), got %d", gotActive)
+	}
+}

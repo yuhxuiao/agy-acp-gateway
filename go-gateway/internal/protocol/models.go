@@ -272,6 +272,14 @@ func ModelOrDefault(id string) *ModelInfo {
 	return modelByID[defID]
 }
 
+// ModelOrRetiredOrDefault returns GetModelOrRetired(id) or the active default model.
+func ModelOrRetiredOrDefault(id string) *ModelInfo {
+	if m := GetModelOrRetired(id); m != nil {
+		return m
+	}
+	return ModelOrDefault(id)
+}
+
 // LruProtectionWeight scales session context tokens by relative uncached input price.
 func (m *ModelInfo) LruProtectionWeight() float64 {
 	if m == nil {
@@ -373,7 +381,9 @@ func ResolveRequestedModel(requested string, body map[string]any) ModelSelection
 	s = oneMSuffixRe.ReplaceAllString(s, "")
 	tier := ""
 	explicitTier := false
-	if _, exact := modelByID[s]; !exact {
+	_, exact := modelByID[s]
+	_, exactRetired := retiredByID[s]
+	if !exact && !exactRetired {
 		if m := tierSuffixRe.FindStringSubmatch(s); m != nil {
 			tier = normalizeEffortTier(m[1])
 			explicitTier = tier != ""

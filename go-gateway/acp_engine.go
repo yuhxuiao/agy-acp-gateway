@@ -293,29 +293,31 @@ type rpcResult struct {
 }
 
 type SharedAcpEngine struct {
-	agentName        string
-	appDataDir       string
-	auxiliary        bool
-	capsMu           sync.RWMutex
-	caps             acpCapabilities
-	mu               sync.Mutex
-	modeStopMu       sync.Mutex
-	cmd              *exec.Cmd
-	startedBin       string
-	startedHome      string
-	startedAgentMode string
-	exitDone         chan struct{}
-	replyCh          chan map[string]any
-	stdin            *bufio.Writer
-	stdinCloser      io.Closer
-	stdinMu          sync.Mutex
-	gen              atomic.Uint64
-	nextID           atomic.Int64
-	pending          sync.Map // int64 -> chan rpcResult
-	sessionListeners sync.Map // sessionId -> acp.SessionListener
-	booting          bool
-	stopping         bool
-	bootCond         *sync.Cond
+	agentName         string
+	appDataDir        string
+	auxiliary         bool
+	capsMu            sync.RWMutex
+	caps              acpCapabilities
+	mu                sync.Mutex
+	modeStopMu        sync.Mutex
+	cmd               *exec.Cmd
+	startedBin        string
+	startedHome       string
+	startedAgentMode  string
+	bootingAgentMode  string
+	stoppingAgentMode string
+	exitDone          chan struct{}
+	replyCh           chan map[string]any
+	stdin             *bufio.Writer
+	stdinCloser       io.Closer
+	stdinMu           sync.Mutex
+	gen               atomic.Uint64
+	nextID            atomic.Int64
+	pending           sync.Map // int64 -> chan rpcResult
+	sessionListeners  sync.Map // sessionId -> acp.SessionListener
+	booting           bool
+	stopping          bool
+	bootCond          *sync.Cond
 }
 
 var GlobalEngine = newSharedAcpEngine()
@@ -408,8 +410,22 @@ func (e *SharedAcpEngine) hasPendingRPCs() bool {
 	return hasAny
 }
 
-// ModeSwitchPending reports whether a live non-imagegen ACP engine was booted under a different
-// agent mode than effectiveAgyAgentMode() and is waiting to restart on the new mode.
+// RequiresDefaultAgentHooks reports whether this engine currently requires <home>/config/hooks.json
+// to remain on disk (alive in default mode, booting into default mode, or stopping from default mode).
+func (e *SharedAcpEngine) RequiresDefaultAgentHooks() bool {
+	if e == nil || e.agentName == ImageGenAgentName {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	alive := e.cmd != nil && e.cmd.Process != nil
+	return (alive && e.startedAgentMode == AgentModeDefault) ||
+		(e.booting && e.bootingAgentMode == AgentModeDefault) ||
+		(e.stopping && e.stoppingAgentMode == AgentModeDefault)
+}
+
+// ModeSwitchPending reports whether a live or transitioning non-imagegen ACP engine was booted
+// (or is booting/stopping) under a different agent mode than effectiveAgyAgentMode().
 func (e *SharedAcpEngine) ModeSwitchPending() bool {
 	if e == nil || e.agentName == ImageGenAgentName {
 		return false
@@ -417,11 +433,54 @@ func (e *SharedAcpEngine) ModeSwitchPending() bool {
 	e.mu.Lock()
 	alive := e.cmd != nil && e.cmd.Process != nil
 	started := e.startedAgentMode
+	booting := e.booting
+	bootMode := e.bootingAgentMode
+	stopping := e.stopping
+	stopMode := e.stoppingAgentMode
 	e.mu.Unlock()
+	target := effectiveAgyAgentMode()
+	if booting && bootMode != "" && bootMode != target {
+		return true
+	}
+	if stopping && stopMode != "" && stopMode != target {
+		return true
+	}
 	if !alive || started == "" {
 		return false
 	}
-	return started != effectiveAgyAgentMode()
+	return started != target
+}
+
+func gatewayHasBusyOrSpawningSessionsExcluding(gs *GatewayServer, exclude *AcpProjectSession) bool {
+	if gs == nil {
+		return false
+	}
+	if exclude == nil {
+		return gs.hasBusyOrSpawningSessions()
+	}
+	if gs.activeProbeWorkers.Load() > 0 {
+		return true
+	}
+	gs.mu.RLock()
+	defer gs.mu.RUnlock()
+	for _, s := range gs.sessions {
+		if s == exclude {
+			s.mu.Lock()
+			busy := s.SessionID != "" || s.spawning || s.PromptInFlight
+			s.mu.Unlock()
+			if busy {
+				return true
+			}
+			continue
+		}
+		s.mu.Lock()
+		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight
+		s.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
 }
 
 // StopIfAgentModeChanged stops the primary engine immediately if its booted agent mode differs from
@@ -430,6 +489,10 @@ func (e *SharedAcpEngine) ModeSwitchPending() bool {
 // restarts safely once active work drains. Auxiliary engines (ws-media / ws-imagegen) are managed
 // under their own managers and are not stopped directly here.
 func (e *SharedAcpEngine) StopIfAgentModeChanged() (stopped bool, pending bool) {
+	return e.stopIfAgentModeChangedExcluding(nil)
+}
+
+func (e *SharedAcpEngine) stopIfAgentModeChangedExcluding(exclude *AcpProjectSession) (stopped bool, pending bool) {
 	if e == nil || e.auxiliary || e.agentName == ImageGenAgentName {
 		return false, false
 	}
@@ -438,13 +501,22 @@ func (e *SharedAcpEngine) StopIfAgentModeChanged() (stopped bool, pending bool) 
 	e.mu.Lock()
 	alive := e.cmd != nil && e.cmd.Process != nil
 	started := e.startedAgentMode
-	busyTransition := e.booting || e.stopping
+	booting := e.booting
+	bootMode := e.bootingAgentMode
+	stopping := e.stopping
+	stopMode := e.stoppingAgentMode
 	e.mu.Unlock()
 	target := effectiveAgyAgentMode()
+	if booting && bootMode != "" && bootMode != target {
+		return false, true
+	}
+	if stopping && stopMode != "" && stopMode != target {
+		return false, true
+	}
 	if !alive || started == "" || started == target {
 		return false, false
 	}
-	if busyTransition || e.hasSessionListeners() || e.hasPendingRPCs() || promptsInFlightCount() > 0 {
+	if booting || stopping || e.hasSessionListeners() || e.hasPendingRPCs() || promptsInFlightCount() > 0 {
 		return false, true
 	}
 	if gs := activeGatewayPool.Load(); gs != nil && gs.engine() == e {
@@ -453,7 +525,7 @@ func (e *SharedAcpEngine) StopIfAgentModeChanged() (stopped bool, pending bool) 
 			gs.workerAdmitMu.Unlock()
 			return false, false
 		}
-		if e.IsBooting() || e.hasSessionListeners() || e.hasPendingRPCs() || promptsInFlightCount() > 0 || gs.hasBusyOrSpawningSessions() {
+		if e.IsBooting() || e.hasSessionListeners() || e.hasPendingRPCs() || promptsInFlightCount() > 0 || gatewayHasBusyOrSpawningSessionsExcluding(gs, exclude) {
 			gs.workerAdmitMu.Unlock()
 			return false, true
 		}
@@ -466,8 +538,11 @@ func (e *SharedAcpEngine) StopIfAgentModeChanged() (stopped bool, pending bool) 
 		return false, true
 	}
 	// Now that the previous engine has stopped, it is safe to sync PureApiHome hooks/settings
-	// for the target mode (e.g., removing hooks.json after a default -> custom switch).
-	EnsurePureApiHomeForMode(effectiveAgyAgentMode())
+	// for the target mode (e.g., removing hooks.json after a default -> custom switch), unless
+	// another engine transition still requires Default Agent hooks.
+	if targetNow := effectiveAgyAgentMode(); targetNow == AgentModeDefault || !e.RequiresDefaultAgentHooks() {
+		EnsurePureApiHomeForMode(targetNow)
+	}
 	publishEngineInfo()
 	return true, false
 }
@@ -546,6 +621,17 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	if err := circuitError(); err != nil {
 		return err
 	}
+	agentName := e.agentName
+	if agentName == "" {
+		agentName = McpBridgeName
+	}
+	appDataDir := strings.TrimSpace(e.appDataDir)
+	if appDataDir == "" {
+		appDataDir = DefaultAppDataDirName
+	}
+	isImageGen := agentName == ImageGenAgentName
+	isMediaRelay := agentName == MediaRelayAgentName
+
 	e.mu.Lock()
 	for e.booting || e.stopping {
 		e.bootCond.Wait()
@@ -554,12 +640,22 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 		e.mu.Unlock()
 		return circuitError()
 	}
+	mainMode := effectiveAgyAgentMode()
+	effectiveMode := mainMode
+	if isImageGen {
+		// ws-imagegen uses a dedicated image quota pool (#1680) and requires --agent ws-imagegen.
+		// Its plugin frontmatter sets inheritCustomizations: false, so PureApiHome/config/hooks.json
+		// must continue reflecting mainMode and never be deleted when ws-imagegen starts.
+		effectiveMode = AgentModeCustom
+	}
 	e.booting = true
+	e.bootingAgentMode = effectiveMode
 	e.mu.Unlock()
 
 	defer func() {
 		e.mu.Lock()
 		e.booting = false
+		e.bootingAgentMode = ""
 		e.bootCond.Broadcast()
 		e.mu.Unlock()
 	}()
@@ -572,27 +668,9 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	// Upstream proxy for agy -> Google. Respects primary account proxy overrides if configured.
 	proxy := resolvePrimaryUpstreamProxy()
 
-	agentName := e.agentName
-	if agentName == "" {
-		agentName = McpBridgeName
-	}
-	appDataDir := strings.TrimSpace(e.appDataDir)
-	if appDataDir == "" {
-		appDataDir = DefaultAppDataDirName
-	}
-	isImageGen := agentName == ImageGenAgentName
-	isMediaRelay := agentName == MediaRelayAgentName
-	mainMode := effectiveAgyAgentMode()
-	effectiveMode := mainMode
-	if isImageGen {
-		// ws-imagegen uses a dedicated image quota pool (#1680) and requires --agent ws-imagegen.
-		// Its plugin frontmatter sets inheritCustomizations: false, so PureApiHome/config/hooks.json
-		// must continue reflecting mainMode and never be deleted when ws-imagegen starts.
-		effectiveMode = AgentModeCustom
-	}
 	pureHomeMode := mainMode
-	if (isImageGen || isMediaRelay) && GlobalEngine != nil && GlobalEngine.IsAlive() && GlobalEngine.ActiveAgentMode() == AgentModeDefault {
-		// Never strip PureApiHome/config/hooks.json while a live default-mode main engine is still draining.
+	if (isImageGen || isMediaRelay) && GlobalEngine != nil && GlobalEngine.RequiresDefaultAgentHooks() {
+		// Never strip PureApiHome/config/hooks.json while a default-mode main engine is alive, booting, or stopping.
 		pureHomeMode = AgentModeDefault
 	}
 	EnsurePureApiHomeForMode(pureHomeMode)
@@ -620,6 +698,15 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 		procCwd = filepath.Join(mh, "empty-cwd")
 		agyHome = filepath.Join(mh, "empty-home")
 		mediaTmpDir = filepath.Join(mh, "tmp")
+		if effectiveMode == AgentModeDefault {
+			if err := verifyMediaRelayDefaultSandboxReady(geminiDir); err != nil {
+				LogEvent("ACP_SANDBOX_VERIFY_FAILED", "Refusing to start Default Agent 1x ws-media engine without verified PreToolUse hooks and strict settings", map[string]any{
+					"home":  geminiDir,
+					"error": err.Error(),
+				})
+				return err
+			}
+		}
 	} else if appDataDir != DefaultAppDataDirName {
 		ensureIsolatedAppDataDir(PureApiHome, appDataDir)
 	}
@@ -691,6 +778,26 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	if tripped, _ := tosTrippedLocked(); tripped {
 		tosMu.Unlock()
 		return newCircuitError()
+	}
+	if !isMediaRelay && !isImageGen && effectiveMode == AgentModeDefault {
+		if err := verifyDefaultAgentSandboxReady(PureApiHome); err != nil {
+			tosMu.Unlock()
+			LogEvent("ACP_SANDBOX_VERIFY_FAILED", "Refusing to start Default Agent 1x engine without verified PreToolUse hooks and strict settings", map[string]any{
+				"home":  PureApiHome,
+				"error": err.Error(),
+			})
+			return err
+		}
+	}
+	if isMediaRelay && effectiveMode == AgentModeDefault {
+		if err := verifyMediaRelayDefaultSandboxReady(geminiDir); err != nil {
+			tosMu.Unlock()
+			LogEvent("ACP_SANDBOX_VERIFY_FAILED", "Refusing to start Default Agent 1x ws-media engine without verified PreToolUse hooks and strict settings", map[string]any{
+				"home":  geminiDir,
+				"error": err.Error(),
+			})
+			return err
+		}
 	}
 	if !e.auxiliary {
 		recordEngineBinary()
@@ -776,10 +883,18 @@ func (e *SharedAcpEngine) StopEngine() {
 		e.bootCond.Wait()
 	}
 	e.stopping = true
+	prevMode := e.startedAgentMode
+	e.stoppingAgentMode = prevMode
 	cmd, done, stdinCloser := e.cmd, e.exitDone, e.stdinCloser
 	e.cmd, e.startedBin, e.startedHome, e.startedAgentMode, e.stdin, e.stdinCloser, e.replyCh = nil, "", "", "", nil, nil, nil
 	e.mu.Unlock()
-	defer func() { e.mu.Lock(); e.stopping = false; e.bootCond.Broadcast(); e.mu.Unlock() }()
+	defer func() {
+		e.mu.Lock()
+		e.stopping = false
+		e.stoppingAgentMode = ""
+		e.bootCond.Broadcast()
+		e.mu.Unlock()
+	}()
 	if stdinCloser != nil {
 		_ = stdinCloser.Close()
 	}
@@ -1611,6 +1726,9 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 	ownStopping := false
 	if !e.stopping {
 		e.stopping = true
+		if e.cmd == cmd {
+			e.stoppingAgentMode = e.startedAgentMode
+		}
 		ownStopping = true
 	}
 	e.mu.Unlock()
@@ -1650,6 +1768,7 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 		e.cmd = nil
 		e.startedBin = ""
 		e.startedHome = ""
+		e.startedAgentMode = ""
 		e.stdin = nil
 		e.stdinCloser = nil
 		e.replyCh = nil
@@ -1657,6 +1776,7 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 	}
 	if ownStopping {
 		e.stopping = false
+		e.stoppingAgentMode = ""
 		e.bootCond.Broadcast()
 	}
 	e.mu.Unlock()

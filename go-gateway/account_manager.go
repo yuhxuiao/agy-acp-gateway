@@ -293,6 +293,27 @@ func isImageGenCanonicalModel(raw string) bool {
 	return low == imageGenServedModel || low == imageGenServedModel+"-preview"
 }
 
+var allowlistTierSuffixRe = regexp.MustCompile(`(?i)[-_](minimal|low|medium|high|xhigh|max|ultra)$`)
+
+// isRetiredCrossPoolOrTierAllowlistModel reports whether raw refers to a retired cross-pool or
+// cross-tier model (3p GPT-OSS or Gemini 4 Argon) that must be dropped from allowedModels ACLs
+// rather than aliased into active Gemini models (which would widen permissions or trigger migrations).
+func isRetiredCrossPoolOrTierAllowlistModel(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "models/")
+	s = strings.TrimSuffix(s, "[1m]")
+	switch s {
+	case "gpt-oss-120b-medium", "gpt-oss-120b", "gpt-oss", "gemini-4-argon", "argon":
+		return true
+	}
+	base := allowlistTierSuffixRe.ReplaceAllString(s, "")
+	switch base {
+	case "gpt-oss-120b", "gpt-oss", "gemini-4-argon", "argon":
+		return true
+	}
+	return strings.HasPrefix(s, "gpt-oss-120b-") || strings.HasPrefix(s, "gemini-4-argon-")
+}
+
 func normalizeCanonicalModelList(in []string) []string {
 	if len(in) == 0 {
 		return []string{}
@@ -322,6 +343,9 @@ func normalizeCanonicalModelList(in []string) []string {
 				seen[imageGenServedModel] = true
 				out = append(out, imageGenServedModel)
 			}
+			continue
+		}
+		if isRetiredCrossPoolOrTierAllowlistModel(raw) {
 			continue
 		}
 		sel := ResolveRequestedModel(raw, nil)
@@ -385,20 +409,22 @@ type workerCrashState struct {
 }
 
 type accountWorkerProc struct {
-	id              string
-	gwPort          int
-	dashPort        int
-	cmd             *exec.Cmd
-	proxy           *httputil.ReverseProxy
-	transport       *http.Transport
-	trCloseOnce     sync.Once
-	done            chan struct{}
-	readyCh         chan struct{}
-	readyOnce       sync.Once
-	readyErr        error
-	healthyAt       time.Time
-	intentionalStop bool
-	stopped         bool
+	id               string
+	gwPort           int
+	dashPort         int
+	cmd              *exec.Cmd
+	proxy            *httputil.ReverseProxy
+	transport        *http.Transport
+	trCloseOnce      sync.Once
+	done             chan struct{}
+	readyCh          chan struct{}
+	readyOnce        sync.Once
+	readyErr         error
+	healthyAt        time.Time
+	intentionalStop  bool
+	stopped          bool
+	syncMu           sync.Mutex
+	lastAgentModeSeq uint64
 }
 
 func (p *accountWorkerProc) closeTransport() {
@@ -497,6 +523,7 @@ type AccountManager struct {
 	admitWaiters           []*globalAdmitWaiter
 	childSlotSnaps         map[string]childSlotCountSnap
 	childLoopbackKey       string
+	agentModeSeq           uint64
 }
 
 func (am *AccountManager) SetPrimaryOccupiedSlotsFn(fn func() int) {
@@ -1328,6 +1355,9 @@ func (am *AccountManager) listChildWorkerTargets() []globalWorkerTarget {
 	out := make([]globalWorkerTarget, 0, len(am.workers))
 	for id, proc := range am.workers {
 		if proc != nil && !proc.stopped && proc.dashPort > 0 {
+			if (proc.readyCh != nil || proc.cmd != nil) && proc.healthyAt.IsZero() {
+				continue
+			}
 			out = append(out, globalWorkerTarget{
 				accountID: id,
 				dashPort:  proc.dashPort,
@@ -2695,6 +2725,7 @@ func (am *AccountManager) loadFromDiskLocked() bool {
 		return false
 	}
 	am.routing = f.Routing.Normalized()
+	am.agentModeSeq++
 	SetRuntimeMonitorPolicy(am.routing)
 	if !isChildAccountWorker() {
 		SetRuntimeAgentModeOverride(am.routing.AcpAgentMode)
@@ -2726,7 +2757,11 @@ func hasImageGenMigrationTriggerModel(models []string) bool {
 }
 
 func migrateImageGenAllowlist(models []string, rawSource []string) []string {
-	hasOuter := hasImageGenMigrationTriggerModel(models) || hasImageGenMigrationTriggerModel(rawSource)
+	triggerSrc := rawSource
+	if triggerSrc == nil {
+		triggerSrc = models
+	}
+	hasOuter := hasImageGenMigrationTriggerModel(triggerSrc)
 	hasImg := false
 	for _, m := range models {
 		if m == imageGenServedModel {
@@ -3269,9 +3304,10 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 	if runtime.GOOS == "darwin" && !hasSSH {
 		env = append(env, "SSH_CONNECTION=1 1 1 1")
 	}
+	baseAgentMode := normalizeAgentModeConfig(gwcfg.Current().AgyAcpAgentMode)
 	env = append(env,
 		"AGY_CHILD_ACCOUNT_WORKER=1",
-		"AGY_ACP_AGENT_MODE="+effectiveAgyAgentMode(),
+		"AGY_ACP_AGENT_MODE="+baseAgentMode,
 		"GOGC="+hostGOGC,
 		"GOMEMLIMIT="+childMemLimit,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
@@ -3663,61 +3699,138 @@ func (am *AccountManager) pollAccountWorkerReady(acc AccountProfile, proc *accou
 	bootCtx, bootCancel := context.WithTimeout(context.Background(), bootTimeout)
 	defer bootCancel()
 	deadline := time.Now().Add(bootTimeout)
-	healthy := false
-	for time.Now().Before(deadline) {
-		select {
-		case <-proc.done:
-			cleanupFailed(fmt.Errorf("worker for account %q exited before becoming healthy", acc.ID))
-			return
-		case <-proc.readyCh:
-			return
-		case <-bootCtx.Done():
-			cleanupFailed(fmt.Errorf("worker for account %q healthz timeout", acc.ID))
-			return
-		default:
-		}
-		probeTimeout := time.Until(deadline)
-		if probeTimeout > 500*time.Millisecond {
-			probeTimeout = 500 * time.Millisecond
-		}
-		if probeTimeout <= 0 {
-			break
-		}
-		probeCtx, probeCancel := context.WithTimeout(bootCtx, probeTimeout)
-		reqH, reqErr := http.NewRequestWithContext(probeCtx, http.MethodGet, healthURL, nil)
-		if reqErr == nil {
-			resp, doErr := peerHTTPClient.Do(reqH)
-			if doErr == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					probeCancel()
-					healthy = true
-					break
+
+	probeUntilOK := func(targetURL string) bool {
+		for time.Now().Before(deadline) {
+			select {
+			case <-proc.done:
+				cleanupFailed(fmt.Errorf("worker for account %q exited before becoming healthy", acc.ID))
+				return false
+			case <-proc.readyCh:
+				return false
+			case <-bootCtx.Done():
+				cleanupFailed(fmt.Errorf("worker for account %q healthz timeout", acc.ID))
+				return false
+			default:
+			}
+			probeTimeout := time.Until(deadline)
+			if probeTimeout > 500*time.Millisecond {
+				probeTimeout = 500 * time.Millisecond
+			}
+			if probeTimeout <= 0 {
+				break
+			}
+			probeCtx, probeCancel := context.WithTimeout(bootCtx, probeTimeout)
+			reqH, reqErr := http.NewRequestWithContext(probeCtx, http.MethodGet, targetURL, nil)
+			if reqErr == nil {
+				resp, doErr := peerHTTPClient.Do(reqH)
+				if doErr == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+					_ = resp.Body.Close()
+					if resp.StatusCode == http.StatusOK {
+						probeCancel()
+						return true
+					}
 				}
 			}
+			probeCancel()
+			t := time.NewTimer(40 * time.Millisecond)
+			select {
+			case <-t.C:
+			case <-proc.done:
+				t.Stop()
+				cleanupFailed(fmt.Errorf("worker for account %q exited before becoming healthy", acc.ID))
+				return false
+			case <-proc.readyCh:
+				t.Stop()
+				return false
+			case <-bootCtx.Done():
+				t.Stop()
+				cleanupFailed(fmt.Errorf("worker for account %q healthz timeout", acc.ID))
+				return false
+			}
 		}
-		probeCancel()
-		t := time.NewTimer(40 * time.Millisecond)
-		select {
-		case <-t.C:
-		case <-proc.done:
-			t.Stop()
-			cleanupFailed(fmt.Errorf("worker for account %q exited before becoming healthy", acc.ID))
-			return
-		case <-proc.readyCh:
-			t.Stop()
-			return
-		case <-bootCtx.Done():
-			t.Stop()
-			cleanupFailed(fmt.Errorf("worker for account %q healthz timeout", acc.ID))
-			return
-		}
-	}
-	if !healthy {
 		cleanupFailed(fmt.Errorf("worker for account %q healthz timeout", acc.ID))
+		return false
+	}
+
+	if !probeUntilOK(healthURL) {
 		return
 	}
+
+	am.mu.RLock()
+	if proc.stopped || am.workers[acc.ID] != proc {
+		am.mu.RUnlock()
+		return
+	}
+	dashPort := proc.dashPort
+	am.mu.RUnlock()
+
+	if dashPort > 0 {
+		dashHealthURL := fmt.Sprintf("http://127.0.0.1:%d/healthz", dashPort)
+		if !probeUntilOK(dashHealthURL) {
+			return
+		}
+		am.mu.RLock()
+		if proc.stopped || am.workers[acc.ID] != proc {
+			am.mu.RUnlock()
+			return
+		}
+		routingSnap := am.routing
+		am.mu.RUnlock()
+
+		ign := acc.IgnoreBurnAnomaly
+		am.pushMonitorPolicyToChildSync(acc.ID, dashPort, routingSnap, &ign)
+
+		for attempts := 0; attempts < 4; attempts++ {
+			select {
+			case <-proc.done:
+				cleanupFailed(fmt.Errorf("worker for account %q exited before becoming healthy", acc.ID))
+				return
+			default:
+			}
+			am.mu.RLock()
+			if proc.stopped || am.workers[acc.ID] != proc {
+				am.mu.RUnlock()
+				return
+			}
+			seq := am.agentModeSeq
+			syncMode := am.routing.AcpAgentMode
+			am.mu.RUnlock()
+			if syncMode == "" {
+				syncMode = AgentModeAuto
+			}
+
+			proc.syncMu.Lock()
+			am.pushAgentModeToChild(acc.ID, dashPort, syncMode)
+			if seq > proc.lastAgentModeSeq {
+				proc.lastAgentModeSeq = seq
+			}
+			proc.syncMu.Unlock()
+
+			select {
+			case <-proc.done:
+				cleanupFailed(fmt.Errorf("worker for account %q exited before becoming healthy", acc.ID))
+				return
+			default:
+			}
+			am.mu.Lock()
+			if proc.stopped || am.workers[acc.ID] != proc {
+				am.mu.Unlock()
+				return
+			}
+			if am.agentModeSeq == seq || attempts == 3 {
+				proc.healthyAt = time.Now()
+				proc.finishReady(nil)
+				am.mu.Unlock()
+				InvalidatePeerDashboardCache()
+				return
+			}
+			am.mu.Unlock()
+		}
+		return
+	}
+
 	am.mu.Lock()
 	if proc.stopped || am.workers[acc.ID] != proc {
 		am.mu.Unlock()
@@ -3725,21 +3838,7 @@ func (am *AccountManager) pollAccountWorkerReady(acc AccountProfile, proc *accou
 	}
 	proc.healthyAt = time.Now()
 	proc.finishReady(nil)
-	routingSnap := am.routing
-	dashPort := proc.dashPort
 	am.mu.Unlock()
-	if dashPort > 0 {
-		ign := acc.IgnoreBurnAnomaly
-		am.pushMonitorPolicyToChild(acc.ID, dashPort, routingSnap, &ign)
-		syncMode := routingSnap.AcpAgentMode
-		if syncMode == "" {
-			syncMode = AgentModeAuto
-		}
-		go func(id string, port int, mode string) {
-			am.pushAgentModeToChild(id, port, mode)
-			InvalidatePeerDashboardCache()
-		}(acc.ID, dashPort, syncMode)
-	}
 }
 
 func (am *AccountManager) StopAccountWorker(accountID string) {
@@ -4131,6 +4230,39 @@ func (am *AccountManager) cancelHoppedSession(oldAccountID, sessionKey string, c
 	}
 }
 
+func (am *AccountManager) pushMonitorPolicyToChildSync(accountID string, dashPort int, cfg AccountPoolConfig, ignoreBurn *bool) {
+	if am == nil || dashPort <= 0 {
+		return
+	}
+	apiKey := am.childLoopbackCredential()
+	pol := MonitorPolicyFromRouting(cfg, ignoreBurn)
+	payload, err := json.Marshal(pol)
+	if err != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	urlStr := fmt.Sprintf("http://127.0.0.1:%d/api/internal/monitor-policy", dashPort)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if apiKey != "" {
+		req.Header.Set("x-api-key", apiKey)
+	}
+	resp, err := peerHTTPClient.Do(req)
+	if err != nil {
+		LogEvent("MONITOR_POLICY_PROPAGATE_ERR", "Failed to propagate monitor policy to child worker", map[string]any{
+			"accountId": accountID,
+			"error":     gwcfg.RedactSecretsInString(err.Error()),
+		})
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+}
+
 // pushMonitorPolicyToChild sends the active runtime Monitor Governor v3 policy to a child worker
 // via POST /api/internal/monitor-policy so its toolRelayIntervalForTool sees live preset/cap changes
 // with zero restart.
@@ -4138,39 +4270,15 @@ func (am *AccountManager) pushMonitorPolicyToChild(accountID string, dashPort in
 	if am == nil || dashPort <= 0 {
 		return
 	}
-	apiKey := am.childLoopbackCredential()
-	pol := MonitorPolicyFromRouting(cfg, ignoreBurn)
-	doPush := func(port int, p MonitorPolicy, key, accID string) {
-		payload, err := json.Marshal(p)
-		if err != nil {
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		urlStr := fmt.Sprintf("http://127.0.0.1:%d/api/internal/monitor-policy", port)
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bytes.NewReader(payload))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if key != "" {
-			req.Header.Set("x-api-key", key)
-		}
-		resp, err := peerHTTPClient.Do(req)
-		if err != nil {
-			LogEvent("MONITOR_POLICY_PROPAGATE_ERR", "Failed to propagate monitor policy to child worker", map[string]any{
-				"accountId": accID,
-				"error":     gwcfg.RedactSecretsInString(err.Error()),
-			})
-			return
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-	}
 	if testing.Testing() {
-		doPush(dashPort, pol, apiKey, accountID)
+		am.pushMonitorPolicyToChildSync(accountID, dashPort, cfg, ignoreBurn)
 	} else {
-		go doPush(dashPort, pol, apiKey, accountID)
+		var ignCopy *bool
+		if ignoreBurn != nil {
+			v := *ignoreBurn
+			ignCopy = &v
+		}
+		go am.pushMonitorPolicyToChildSync(accountID, dashPort, cfg, ignCopy)
 	}
 }
 
@@ -4244,6 +4352,10 @@ func (am *AccountManager) pushAgentModeToChild(accountID string, dashPort int, m
 // pushAgentModeToAllChildren pushes an updated ACP agent mode override to all running child
 // workers in parallel and waits for completion before returning whether any child is pending drain.
 func (am *AccountManager) pushAgentModeToAllChildren(mode string) bool {
+	return am.pushAgentModeToAllChildrenWithSeq(mode, 0)
+}
+
+func (am *AccountManager) pushAgentModeToAllChildrenWithSeq(mode string, seq uint64) bool {
 	if am == nil || isChildAccountWorker() {
 		return false
 	}
@@ -4259,8 +4371,21 @@ func (am *AccountManager) pushAgentModeToAllChildren(mode string) bool {
 		wg.Add(1)
 		go func(accID string, port int) {
 			defer wg.Done()
+			am.mu.RLock()
+			proc := am.workers[accID]
+			am.mu.RUnlock()
+			if proc != nil {
+				proc.syncMu.Lock()
+				defer proc.syncMu.Unlock()
+				if seq > 0 && proc.lastAgentModeSeq > seq {
+					return
+				}
+			}
 			if am.pushAgentModeToChild(accID, port, mode) {
 				anyPending.Store(true)
+			}
+			if proc != nil && seq > proc.lastAgentModeSeq {
+				proc.lastAgentModeSeq = seq
 			}
 		}(tgt.accountID, tgt.dashPort)
 	}
@@ -4272,9 +4397,14 @@ func (am *AccountManager) pushAgentModeToAllChildren(mode string) bool {
 // applies the live runtime override on the primary gateway, and synchronously pushes the change to
 // all running child workers before invalidating the federated peer dashboard cache.
 func (am *AccountManager) UpdateAgentMode(mode string) (effectiveMode string, stoppedEngine bool, pendingSwitch bool, err error) {
+	eff, stopped, localPending, childPending, err := am.updateAgentModeDetailed(mode)
+	return eff, stopped, localPending || childPending, err
+}
+
+func (am *AccountManager) updateAgentModeDetailed(mode string) (effectiveMode string, stoppedEngine bool, localPending bool, childPending bool, err error) {
 	norm, ok := parseAgentModeChoice(mode)
 	if !ok {
-		return "", false, false, fmt.Errorf("unsupported agent mode %q (expected auto, custom, or default)", mode)
+		return "", false, false, false, fmt.Errorf("unsupported agent mode %q (expected auto, custom, or default)", mode)
 	}
 	am.ensureInitialized()
 	am.mu.Lock()
@@ -4284,23 +4414,23 @@ func (am *AccountManager) UpdateAgentMode(mode string) (effectiveMode string, st
 	}
 	am.routing = am.routing.Normalized()
 	am.routing.AcpAgentMode = norm
+	am.agentModeSeq++
+	syncSeq := am.agentModeSeq
 	if shouldSave {
 		err = am.saveToDiskLocked()
 	}
 	am.mu.Unlock()
 	if err != nil {
-		return "", false, false, err
+		return "", false, false, false, err
 	}
-	effectiveMode, stoppedEngine, pendingSwitch = ApplyRuntimeAgentMode(norm)
+	effectiveMode, stoppedEngine, localPending = ApplyRuntimeAgentMode(norm)
 	pushMode := norm
 	if pushMode == "" {
 		pushMode = AgentModeAuto
 	}
-	if am.pushAgentModeToAllChildren(pushMode) {
-		pendingSwitch = true
-	}
+	childPending = am.pushAgentModeToAllChildrenWithSeq(pushMode, syncSeq)
 	InvalidatePeerDashboardCache()
-	return effectiveMode, stoppedEngine, pendingSwitch, nil
+	return effectiveMode, stoppedEngine, localPending, childPending, nil
 }
 
 // RoutePickResult holds the resolved account, routing metadata, and lifecycle callbacks.
