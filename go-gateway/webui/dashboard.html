@@ -1664,8 +1664,18 @@ const state = {
   data: null,
 };
 
+function isInstanceDisabled(inst) {
+  if (!inst) return false;
+  return !!inst.disabled || inst.schedState === 'disabled' || inst.enabled === false;
+}
+function getVisibleInstances(d) {
+  const all = (d && Array.isArray(d.instances)) ? d.instances : [];
+  if (all.length <= 1) return all;
+  const active = all.filter(x => x && !isInstanceDisabled(x));
+  return active.length > 0 ? active : all;
+}
 function isMultiInstances(d) {
-  return !!(d && Array.isArray(d.instances) && d.instances.length > 1);
+  return getVisibleInstances(d).length > 1;
 }
 function instBadgeHTML(item) {
   if (!isMultiInstances(state.data) || state.inst !== 'ALL') return '';
@@ -1679,11 +1689,28 @@ function setInstanceView(instId) {
   if (state.data) render(state.data, false);
 }
 function projectInstanceView(d) {
-  if (!isMultiInstances(d)) return d;
+  const vis = getVisibleInstances(d);
+  if (vis.length <= 1) {
+    if (state.inst !== 'ALL') {
+      state.inst = 'ALL';
+      try { localStorage.setItem('acp.inst', 'ALL'); } catch (e) {}
+    }
+    if (vis.length === 1 && Array.isArray(d && d.instances) && d.instances.length > 1 && isInstanceDisabled(d.instances[0])) {
+      const only = vis[0];
+      return {
+        ...d,
+        instanceId: only.id,
+        health: only.health || d.health || null,
+        quota: only.quota || d.quota,
+      };
+    }
+    return d;
+  }
   if (state.inst !== 'ALL') {
-    const found = d.instances.find(x => x && x.id === state.inst);
+    const found = vis.find(x => x && x.id === state.inst);
     if (!found) {
       state.inst = 'ALL';
+      try { localStorage.setItem('acp.inst', 'ALL'); } catch (e) {}
       return d;
     }
     return {
@@ -3152,7 +3179,8 @@ function renderQuotaMiniBar(d, rootData = d) {
   const rootPoolStats = (pr && pr.poolStats) || accState.poolStats || {};
   const multi = isMultiInstances(rootData) && state.inst === 'ALL';
   if (multi) {
-    const chips = (rootData.instances || []).map(inst => {
+    const vis = getVisibleInstances(rootData);
+    const chips = vis.map(inst => {
       const q = inst.quota || {};
       const gw = inst.gateway || {};
       const h = inst.health || {};
@@ -3217,6 +3245,7 @@ function renderMultiInstanceQuotaCards(rootData, fromPoll = false) {
   const ctrlBar = document.getElementById('pool-ctrl-bar');
   const single = document.getElementById('quota-single');
   if (!wrap || !single) return;
+  const visInstances = getVisibleInstances(rootData);
   const pr = rootData && rootData.poolRouting ? rootData.poolRouting : null;
   const multi = isMultiInstances(rootData) || (pr && (pr.poolStats && pr.poolStats.totalAccounts > 1));
   if (!multi || state.inst !== 'ALL') {
@@ -3233,7 +3262,7 @@ function renderMultiInstanceQuotaCards(rootData, fromPoll = false) {
       const ae = document.activeElement;
       const editingSelect = fromPoll && ae && ae.tagName === 'SELECT' && ctrlBar.contains(ae);
       if (!editingSelect) {
-        setHTML('pool-ctrl-bar', buildPoolCtrlBarHTML(pr.routing, pr.poolStats, rootData.instances || [], 'dash'));
+        setHTML('pool-ctrl-bar', buildPoolCtrlBarHTML(pr.routing, pr.poolStats, visInstances, 'dash'));
       }
     } else {
       ctrlBar.hidden = true;
@@ -3253,10 +3282,10 @@ function renderMultiInstanceQuotaCards(rootData, fromPoll = false) {
   };
   const accById = new Map((accState.accounts || []).map(a => [a.id, a]));
   const rootPoolStats = pr && pr.poolStats ? pr.poolStats : accState.poolStats;
-  const activeAgyVers = collectActiveAgyVersions(rootData.instances || [], rootData);
+  const activeAgyVers = collectActiveAgyVersions(visInstances, rootData);
   const hasMixedAgyVer = activeAgyVers.size > 1;
   const activeAgyVerList = [...activeAgyVers];
-  const cardsHTML = (rootData.instances || []).map(inst => {
+  const cardsHTML = visInstances.map(inst => {
     const q = inst.quota || {};
     const gw = inst.gateway || {};
     const h = inst.health || {};
@@ -3471,8 +3500,9 @@ function renderPools(d, rootData = d, fromPoll = false) {
   const tpCap5hFallback = unknownCaps ? null : (isProPlan ? 2.5 : 25);
   const tpCapWkFallback = unknownCaps ? null : (isProPlan ? 5 : 50);
 
-  const activeSingleInst = (Array.isArray(rootData && rootData.instances) && rootData.instances.length)
-    ? (state.inst !== 'ALL' ? rootData.instances.find(x => x && x.id === state.inst) : rootData.instances[0])
+  const visPoolInsts = getVisibleInstances(rootData);
+  const activeSingleInst = visPoolInsts.length
+    ? (state.inst !== 'ALL' ? visPoolInsts.find(x => x && x.id === state.inst) : visPoolInsts[0])
     : null;
   const activeSingleId = (d && d.instanceId) || (activeSingleInst && activeSingleInst.id) || 'primary';
   const activeSingleAcc = (accState.accounts || []).find(a => a && a.id === activeSingleId) || null;
@@ -3532,8 +3562,12 @@ function renderPools(d, rootData = d, fromPoll = false) {
   }));
   setHTML('a-tp', poolAlertHTML(tst, tp.error));
 
+  const latestVisUpdatedAt = visPoolInsts.reduce((best, x) => {
+    const u = x && x.quota && x.quota.updatedAt;
+    return u && (!best || u > best) ? u : best;
+  }, q.updatedAt || '');
   const note = isMultiInstances(rootData) && state.inst === 'ALL'
-    ? rootData.instances.length + ' 账号 · ' + hhmm(q.updatedAt)
+    ? visPoolInsts.length + ' 账号 · ' + hhmm(latestVisUpdatedAt)
     : (q.status === 'ok' ? hhmm(q.updatedAt) : q.status === 'stale' ? '缓存 ' + hhmm(q.updatedAt) : '读取异常');
   document.getElementById('quota-note').textContent = note;
   renderMultiInstanceQuotaCards(rootData, fromPoll);
@@ -3544,14 +3578,14 @@ function renderPools(d, rootData = d, fromPoll = false) {
   const showSingleMonPills = !ctrlBar || ctrlBar.hidden;
   if (showSingleMonPills) {
     const ps = (rootData && rootData.poolRouting && rootData.poolRouting.poolStats) || accState.poolStats || {};
-    const singleInst = (Array.isArray(rootData && rootData.instances) && rootData.instances.length)
-      ? (state.inst !== 'ALL' ? rootData.instances.find(x => x && x.id === state.inst) : rootData.instances[0])
+    const singleInst = visPoolInsts.length
+      ? (state.inst !== 'ALL' ? visPoolInsts.find(x => x && x.id === state.inst) : visPoolInsts[0])
       : null;
     const singleId = (d && d.instanceId) || (singleInst && singleInst.id) || 'primary';
     const singleHealth = (d && d.health) || (singleInst && singleInst.health) || null;
     const singleGw = resolveAccountGatewayInfo(singleInst || { gateway: d && d.gateway, primary: true }, rootData);
     const activeVers = isMultiInstances(rootData)
-      ? collectActiveAgyVersions(rootData.instances, rootData)
+      ? collectActiveAgyVersions(visPoolInsts, rootData)
       : new Set(singleGw.agyVersion ? [singleGw.agyVersion] : []);
     const mon = resolveAccountMonitor(singleId, singleHealth, ps);
     const pills = [];
@@ -4425,6 +4459,7 @@ function renderTop(d, rootData = d) {
       defTag.title = '默认模型 ' + defShort;
     }
   }
+  const topVisInsts = getVisibleInstances(rootData);
   const instBar = document.getElementById('inst-bar');
   const instSeg = document.getElementById('inst-seg');
   if (instSeg) {
@@ -4434,9 +4469,9 @@ function renderTop(d, rootData = d) {
     } else {
       if (instBar) instBar.hidden = false;
       instSeg.hidden = false;
-      const btns = ['<button type="button" role="tab" aria-selected="' + (state.inst === 'ALL' ? 'true' : 'false') + '" data-inst="ALL" class="' + (state.inst === 'ALL' ? 'on' : '') + '">全部 (' + rootData.instances.length + ')</button>'];
+      const btns = ['<button type="button" role="tab" aria-selected="' + (state.inst === 'ALL' ? 'true' : 'false') + '" data-inst="ALL" class="' + (state.inst === 'ALL' ? 'on' : '') + '">全部 (' + topVisInsts.length + ')</button>'];
       const rootPoolStats = (rootData && rootData.poolRouting && rootData.poolRouting.poolStats) || accState.poolStats;
-      for (const inst of rootData.instances) {
+      for (const inst of topVisInsts) {
         const igw = inst.gateway || {};
         const iq = inst.quota || {};
         const ih = inst.health || {};

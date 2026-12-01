@@ -573,6 +573,66 @@ vm.runInNewContext(code + '\n;this.__up = up;', ctx);
   ctx.__up.data = { blockedVersionsDisabled: true, currentVersionBlocked: false, currentAgyVersion: '1.5.18', agentMode: 'default' };
   assert.strictEqual(ctx.isBlockedAgyVersion('1.5.18', 'default'), false, 'blockedVersionsDisabled=true must unblock 1.5.18');
   assert.strictEqual(ctx.isBlockedAgyVersion('1.5.18', 'custom'), false, 'blockedVersionsDisabled=true must unblock 1.5.18 custom');
+
+  // 5) Disabled primary account is hidden from main dashboard (tabs, quota cards, mini strip, count)
+  //    whenever at least one active child account exists, and stale state.inst='primary' resets to 'ALL'.
+  const mkInst = (id, label, selfFlag, disabledFlag, rem5h) => ({
+    id, label, self: selfFlag, reachable: true, disabled: disabledFlag,
+    schedState: disabledFlag ? 'disabled' : 'active',
+    gateway: { agyVersion: '1.5.20', agentMode: 'custom', agentModeConfig: 'auto', engineAlive: !disabledFlag, activeSessionsCount: 0, maxLiveWorkers: disabledFlag ? 0 : 4 },
+    quota: disabledFlag
+      ? { status: 'not_enabled', error: '账号已停用', updatedAt: '2026-12-01T08:00:00Z', groups: [] }
+      : { status: 'ok', updatedAt: '2026-12-01T09:05:00Z', planTier: 'ultra', planLabel: 'Ultra 20x',
+          groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remainingFraction: rem5h, resetTime: '2026-12-01T11:00:00Z' }] }],
+          deduction: { cap5hUsd: 200, capWeeklyUsd: 800, poolUsed5hUsd: 20, poolRem5hUsd: 180 } },
+    health: { state: disabledFlag ? 'disabled' : 'healthy' },
+    windows: samplePayload.windows,
+  });
+
+  // Case A: disabled primary + 2 active children -> hide primary, show 2 tabs & 2 cards, reset stale state.inst
+  const disPrimMulti = JSON.parse(JSON.stringify(samplePayload));
+  disPrimMulti.instances = [
+    mkInst('tr20x', 'PrimaryDisabled', true, true, null),
+    mkInst('acc4', 'ChildA', false, false, 0.90),
+    mkInst('acc5', 'ChildB', false, false, 0.85),
+  ];
+  disPrimMulti.poolRouting = { routing: { strategy: 'sticky' }, groups: [], poolStats: { totalAccounts: 3, enabledAccounts: 2, healthyAccounts: 2 } };
+  const vmState = vm.runInContext('state', ctx);
+  vmState.inst = 'tr20x';
+  vmState.quotaCollapsed = true;
+  ctx.render(disPrimMulti, false);
+  assert.strictEqual(vmState.inst, 'ALL', 'selecting hidden disabled primary must auto-reset state.inst to ALL');
+  assert(getEl('inst-seg').innerHTML.includes('全部 (2)'), 'inst-seg count must exclude disabled primary: ' + getEl('inst-seg').innerHTML);
+  assert(!getEl('inst-seg').innerHTML.includes('PrimaryDisabled'), 'inst-seg must hide disabled primary: ' + getEl('inst-seg').innerHTML);
+  assert(getEl('inst-seg').innerHTML.includes('ChildA') && getEl('inst-seg').innerHTML.includes('ChildB'), 'inst-seg must keep active children');
+  assert(!getEl('quota-multi').innerHTML.includes('PrimaryDisabled'), 'quota-multi cards must hide disabled primary');
+  assert(getEl('quota-multi').innerHTML.includes('ChildA') && getEl('quota-multi').innerHTML.includes('ChildB'), 'quota-multi cards must keep active children');
+  assert(!getEl('quota-mini-bar').innerHTML.includes('PrimaryDisabled'), 'quota-mini-bar must hide disabled primary');
+  assert(getEl('quota-note').textContent.startsWith('2 账号'), 'quota-note must count 2 active accounts, got: ' + getEl('quota-note').textContent);
+
+  // Case B: disabled primary + 1 active child -> hide primary, hide redundant 1-item tab bar, project child quota
+  const disPrimOneChild = JSON.parse(JSON.stringify(samplePayload));
+  disPrimOneChild.quota = { status: 'not_enabled', error: '账号已停用', updatedAt: '2026-12-01T08:00:00Z', groups: [] };
+  disPrimOneChild.instances = [
+    mkInst('tr20x', 'PrimaryDisabled', true, true, null),
+    mkInst('acc4', 'ChildOnly', false, false, 0.88),
+  ];
+  disPrimOneChild.poolRouting = { routing: { strategy: 'sticky' }, groups: [], poolStats: { totalAccounts: 2, enabledAccounts: 1, healthyAccounts: 1 } };
+  vmState.inst = 'tr20x';
+  ctx.render(disPrimOneChild, false);
+  assert.strictEqual(vmState.inst, 'ALL', 'single active child case must reset state.inst to ALL');
+  assert.strictEqual(getEl('inst-seg').hidden, true, 'single active child must hide redundant 1-item inst-seg');
+  assert(!getEl('quota-multi').innerHTML.includes('PrimaryDisabled'), 'single active child quota-multi must hide disabled primary');
+  assert(getEl('quota-multi').innerHTML.includes('ChildOnly'), 'single active child quota-multi must show ChildOnly');
+  assert(getEl('quota-mini-bar').innerHTML.includes('88%'), 'collapsed mini-bar must project ChildOnly 88% quota instead of disabled primary: ' + getEl('quota-mini-bar').innerHTML);
+
+  // Case C: all accounts disabled (only disabled primary) -> keep visible so dashboard is never blank
+  const allDisabled = JSON.parse(JSON.stringify(samplePayload));
+  allDisabled.instances = [mkInst('tr20x', 'PrimaryOnlyDisabled', true, true, null)];
+  allDisabled.poolRouting = { routing: { strategy: 'sticky' }, groups: [], poolStats: { totalAccounts: 1, enabledAccounts: 0, healthyAccounts: 0 } };
+  vmState.quotaCollapsed = false;
+  ctx.render(allDisabled, false);
+  assert.strictEqual(ctx.getVisibleInstances(allDisabled).length, 1, 'when all accounts are disabled, fallback must keep primary visible');
 })().catch(err => {
   console.error(err);
   process.exit(1);
