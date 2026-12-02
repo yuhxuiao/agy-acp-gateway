@@ -100,6 +100,14 @@ class UpgradeGateTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 upgrade.validate_manifest(self.stage)
 
+    def test_acp_smoke_uses_active_models_only(self):
+        smoke_src = (Path(__file__).resolve().parent / "agy_acp_smoke.py").read_text(encoding="utf-8")
+        for retired in ("gemini-4-argon", "gemini-3.8-flash", "gpt-oss-120b-medium"):
+            self.assertNotIn(retired, smoke_src, f"retired model {retired} must not be required by G3 ACP smoke")
+        for active in ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5"):
+            self.assertIn(f'"{active}"', smoke_src)
+        self.assertIn('"value": "gemini-4-hydrogen"', smoke_src)
+
     def test_isolation_overrides_inherited_production_paths(self):
         with patch.dict(os.environ, {"AGY_STATE_DB": "/production.db", "AGY_ACP_RECORD": "/production-log", "AGY_API_KEYS": "synthetic-secret", "AGY_APPDATA_LINK": "/production-home", "FAKE_ACP_CAPABILITIES": "{}"}):
             env = upgrade.instance_env(self.stage, "fake", self.stage/"fakeacp")

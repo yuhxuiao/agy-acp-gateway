@@ -22,7 +22,7 @@ import argparse, json, os, socket, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-GATEWAY_MODELS = ["gemini-4-argon", "gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash", "claude-opus-5-5", "claude-sonnet-5-5"]
+GATEWAY_MODELS = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5"]
 TIERS = ["low", "medium", "high"]
 
 ap = argparse.ArgumentParser()
@@ -194,9 +194,9 @@ try:
     check("config.model offers gateway models", not missing, f"missing={missing}" if missing else "")
     check("config.thought_level low/medium/high", all(t in tiers for t in TIERS), f"got={tiers}")
     if sid:
-        sm = rpc(3, "session/set_config_option", {"sessionId": sid, "configId": "model", "value": "gemini-3.8-flash"}, 30)
+        sm = rpc(3, "session/set_config_option", {"sessionId": sid, "configId": "model", "value": "gemini-4-hydrogen"}, 30)
         check("set_config_option model", bool((sm or {}).get("result")), json.dumps((sm or {}).get("error")) if not (sm or {}).get("result") else "")
-        check("model ack currentValue (P1)", ack_value(sm, "model") == "gemini-3.8-flash", f"got={ack_value(sm, 'model')!r}")
+        check("model ack currentValue (P1)", ack_value(sm, "model") == "gemini-4-hydrogen", f"got={ack_value(sm, 'model')!r}")
         st = rpc(4, "session/set_config_option", {"sessionId": sid, "configId": "thought_level", "value": "low"}, 30)
         check("set_config_option thought_level", bool((st or {}).get("result")), json.dumps((st or {}).get("error")) if not (st or {}).get("result") else "")
         check("thought_level ack currentValue (P1)", ack_value(st, "thought_level") == "low", f"got={ack_value(st, 'thought_level')!r}")
