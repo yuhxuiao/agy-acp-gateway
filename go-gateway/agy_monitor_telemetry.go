@@ -146,7 +146,10 @@ func estimateAgyMonitorCallUsd(monitorName, modelName string, trajChars, respCha
 	outPerM := sirFlashLiteOutPerM
 
 	switch {
-	case strings.Contains(lmod, "carbon") || strings.Contains(lmod, "argon"):
+	case strings.Contains(lmod, "carbon"):
+		rubric = severeInternalRubricChars
+		inPerM, outPerM = 4.0, 20.0
+	case strings.Contains(lmod, "argon"):
 		rubric = severeInternalRubricChars
 		inPerM, outPerM = 2.0, 10.0
 	case strings.Contains(lmod, "neon"):

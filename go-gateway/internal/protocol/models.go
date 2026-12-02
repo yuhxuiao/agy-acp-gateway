@@ -24,19 +24,26 @@ type ModelPricing struct {
 	LongCtxOutMult    float64 `json:"longCtxOutMult,omitempty"`
 }
 
+// CarbonStandardPricingEffectiveUnix is 2026-12-01T16:00:00Z (2026-12-01 08:00 PST / 2026-12-02 00:00 CST),
+// when Google ended Gemini 4 Carbon's half-price introductory window ($2/$0.10/$10) and moved standard
+// API and Antigravity quota-pool metering to $4.00 input / $0.20 cached read / $20.00 output per 1M tokens.
+const CarbonStandardPricingEffectiveUnix int64 = 1796140800
+
 // ModelInfo describes a supported Antigravity model family, context window, and enum mapping.
 type ModelInfo struct {
-	ID              string         `json:"id"`
-	Label           string         `json:"label"`
-	Family          string         `json:"family"`
-	QuotaGroup      string         `json:"quotaGroup"`
-	ContextWindow   int            `json:"contextWindow"`
-	TranscriptChars int            `json:"-"`
-	MaxImages       int            `json:"maxImages,omitempty"`
-	Enums           map[int]string `json:"-"`
-	FixedTier       string         `json:"fixedTier,omitempty"`
-	SupportsXHigh   bool           `json:"supportsXHigh,omitempty"`
-	Pricing         ModelPricing   `json:"pricing"`
+	ID                   string         `json:"id"`
+	Label                string         `json:"label"`
+	Family               string         `json:"family"`
+	QuotaGroup           string         `json:"quotaGroup"`
+	ContextWindow        int            `json:"contextWindow"`
+	TranscriptChars      int            `json:"-"`
+	MaxImages            int            `json:"maxImages,omitempty"`
+	Enums                map[int]string `json:"-"`
+	FixedTier            string         `json:"fixedTier,omitempty"`
+	SupportsXHigh        bool           `json:"supportsXHigh,omitempty"`
+	Pricing              ModelPricing   `json:"pricing"`
+	PriorPricing         *ModelPricing  `json:"-"`
+	PricingEffectiveUnix int64          `json:"-"`
 }
 
 // RuntimeSettings controls reloadable model routing and listing flags.
@@ -78,8 +85,10 @@ func init() {
 		{
 			ID: "gemini-4-carbon", Label: "Gemini 4 Carbon", Family: "gemini", QuotaGroup: "gemini",
 			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
-			Enums:   map[int]string{1427: "high", 1437: "medium", 1438: "low"},
-			Pricing: ModelPricing{InPerM: 2.0, CachedPerM: 0.10, OutPerM: 10.0},
+			Enums:                map[int]string{1427: "high", 1437: "medium", 1438: "low"},
+			Pricing:              ModelPricing{InPerM: 4.0, CachedPerM: 0.20, OutPerM: 20.0},
+			PriorPricing:         &ModelPricing{InPerM: 2.0, CachedPerM: 0.10, OutPerM: 10.0},
+			PricingEffectiveUnix: CarbonStandardPricingEffectiveUnix,
 		},
 		{
 			ID: "gemini-4-neon", Label: "Gemini 4 Neon", Family: "gemini", QuotaGroup: "gemini",
@@ -115,7 +124,9 @@ func init() {
 			ID: "gemini-pro-orchestrator", Label: "Gemini Pro Orchestrator", Family: "gemini", QuotaGroup: "gemini",
 			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
 			Enums: map[int]string{1667: "high"}, FixedTier: "high",
-			Pricing: ModelPricing{InPerM: 2.0, CachedPerM: 0.10, OutPerM: 10.0},
+			Pricing:              ModelPricing{InPerM: 4.0, CachedPerM: 0.20, OutPerM: 20.0},
+			PriorPricing:         &ModelPricing{InPerM: 2.0, CachedPerM: 0.10, OutPerM: 10.0},
+			PricingEffectiveUnix: CarbonStandardPricingEffectiveUnix,
 		},
 		{
 			ID: "gemini-pro-orchestrator-neon", Label: "Gemini Pro Orchestrator Neon", Family: "gemini", QuotaGroup: "gemini",
@@ -159,7 +170,7 @@ func init() {
 	UnknownModel = &ModelInfo{
 		ID: "unknown", Label: "其他/旧模型", Family: "other", QuotaGroup: "gemini",
 		ContextWindow: 1048576, TranscriptChars: 1800000, Enums: map[int]string{},
-		Pricing: AgyModels[0].Pricing,
+		Pricing: ModelPricing{InPerM: 2.0, CachedPerM: 0.10, OutPerM: 10.0},
 	}
 	for _, m := range AgyModels {
 		modelByID[m.ID] = m
@@ -578,12 +589,29 @@ type PricedUsage struct {
 	SavedUsd       float64
 }
 
-// PriceUsage computes dollar quota cost and cache savings for a turn.
+// PricingAt returns the active pricing for m at Unix timestamp tsSec.
+// When tsSec <= 0 (or no historical revision applies), the current Pricing is returned.
+func (m *ModelInfo) PricingAt(tsSec int64) ModelPricing {
+	if m == nil {
+		return ModelPricing{}
+	}
+	if tsSec > 0 && m.PriorPricing != nil && m.PricingEffectiveUnix > 0 && tsSec < m.PricingEffectiveUnix {
+		return *m.PriorPricing
+	}
+	return m.Pricing
+}
+
+// PriceUsage computes dollar quota cost and cache savings for a turn at current pricing.
 func PriceUsage(m *ModelInfo, inTok, crTok, outTok, thTok, cwTok int) PricedUsage {
+	return PriceUsageAt(m, 0, inTok, crTok, outTok, thTok, cwTok)
+}
+
+// PriceUsageAt computes dollar quota cost and cache savings for a turn using the pricing era active at tsSec.
+func PriceUsageAt(m *ModelInfo, tsSec int64, inTok, crTok, outTok, thTok, cwTok int) PricedUsage {
 	if m == nil {
 		return PricedUsage{}
 	}
-	p := m.Pricing
+	p := m.PricingAt(tsSec)
 	totalCtx := inTok + crTok
 	effInPerM := p.InPerM
 	if p.UncachedWritePerM > 0 && crTok > 0 {

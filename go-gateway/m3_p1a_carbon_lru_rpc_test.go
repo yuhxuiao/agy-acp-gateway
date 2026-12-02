@@ -534,14 +534,14 @@ func TestCarbon4xCostWeightedLRUEviction(t *testing.T) {
 	if got := GetModel("nonexistent-model").LruProtectionWeight(); got != 0.5 {
 		t.Fatalf("GetModel(\"nonexistent-model\").LruProtectionWeight() = %v, want 0.5", got)
 	}
-	if got := GetModel("gemini-4-carbon").LruProtectionWeight(); got != 4.0 {
-		t.Fatalf("GetModel(\"gemini-4-carbon\").LruProtectionWeight() = %v, want 4.0", got)
+	if got := GetModel("gemini-4-carbon").LruProtectionWeight(); got != 8.0 {
+		t.Fatalf("GetModel(\"gemini-4-carbon\").LruProtectionWeight() = %v, want 8.0", got)
 	}
 	for _, tc := range []struct {
 		id   string
 		want float64
 	}{
-		{"gemini-4-carbon", 4.0},
+		{"gemini-4-carbon", 8.0},
 		{"gemini-4-neon", 2.0},
 		{"gemini-4-hydrogen", 1.0},
 		{"claude-opus-5-5", 8.0},
@@ -1086,8 +1086,8 @@ func TestCarbonLRUFailModelOrTierSwitchEvictsFlashNotCarbon(t *testing.T) {
 	if got := GetModel("nonexistent-model").LruProtectionWeight(); got != 0.5 {
 		t.Fatalf("GetModel(\"nonexistent-model\").LruProtectionWeight() = %v, want 0.5", got)
 	}
-	if got := GetModel("gemini-4-carbon").LruProtectionWeight(); got != 4.0 {
-		t.Fatalf("GetModel(\"gemini-4-carbon\").LruProtectionWeight() = %v, want 4.0", got)
+	if got := GetModel("gemini-4-carbon").LruProtectionWeight(); got != 8.0 {
+		t.Fatalf("GetModel(\"gemini-4-carbon\").LruProtectionWeight() = %v, want 8.0", got)
 	}
 
 	t.Run("Probe 1b same-model tier reject preserves Flash ModelID and evicts Flash over Carbon 50K", func(t *testing.T) {

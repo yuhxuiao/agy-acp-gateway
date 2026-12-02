@@ -27,16 +27,17 @@ type GeminiPricing struct {
 	CapWeeklyUsd        float64 `json:"capWeeklyUsd"`
 }
 
-// DefaultGeminiPricing describes the Gemini quota pool in Gemini 4 Argon list-price USD.
-// Pool sizes measured 2026-11-11 against official /usage fractions (weekly = 4x the 5h pool).
+// DefaultGeminiPricing describes the Ultra/20x Gemini quota pool in Gemini 4 Carbon standard list-price USD
+// ($4.00 input / $0.20 cached read / $20.00 output per 1M tokens effective 2026-12-01).
+// Pool capacities ($200 per 5h / $800 per week, 4:1) are calibrated against official /usage fractions.
 var DefaultGeminiPricing = GeminiPricing{
-	BaseInputPerM:       2.0,
-	BaseCachedReadPerM:  0.10,
-	BaseOutputPerM:      10.0,
+	BaseInputPerM:       4.0,
+	BaseCachedReadPerM:  0.20,
+	BaseOutputPerM:      20.0,
 	Context1MMultiplier: 1.0,
-	InputPerM:           2.0,
-	CachedReadPerM:      0.10,
-	OutputPerM:          10.0,
+	InputPerM:           4.0,
+	CachedReadPerM:      0.20,
+	OutputPerM:          20.0,
 	Cap5hUsd:            200.0,
 	CapWeeklyUsd:        800.0,
 }
@@ -784,13 +785,13 @@ func ParseStepMetadataBlob(r4, r9 []byte) *ParsedModelStep {
 	alignedIn := inTok
 	alignedCr := crTok
 
-	pr := protocol.PriceUsage(model, inTok, crTok, outTok, thTok, cwTok)
-	mult := pr.TierMultiplier
-
 	tsSec := int64(tStart)
 	if tsSec == 0 {
 		tsSec = int64(tEnd)
 	}
+
+	pr := protocol.PriceUsageAt(model, tsSec, inTok, crTok, outTok, thTok, cwTok)
+	mult := pr.TierMultiplier
 
 	return &ParsedModelStep{
 		TsSec:          tsSec,
@@ -1999,7 +2000,7 @@ func applyGenStepMeta(step *ParsedModelStep, meta GenStepMeta) {
 					step.ModelTier = tier
 				}
 				if step.RawIn > 0 || step.RawCr > 0 || step.OutTok > 0 {
-					pr := protocol.PriceUsage(m, step.RawIn, step.RawCr, step.OutTok, step.ThTok, step.CwTok)
+					pr := protocol.PriceUsageAt(m, step.TsSec, step.RawIn, step.RawCr, step.OutTok, step.ThTok, step.CwTok)
 					step.TierMultiplier = pr.TierMultiplier
 					step.InputCostUsd = pr.InputCostUsd
 					step.CacheCostUsd = pr.CacheCostUsd

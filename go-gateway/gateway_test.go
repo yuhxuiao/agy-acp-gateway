@@ -249,43 +249,63 @@ func TestModelFromEnumNeon(t *testing.T) {
 }
 
 func TestPriceUsageTiers(t *testing.T) {
-	// Gemini 4 Argon (retired historical) / Carbon (active): official flat introductory price ($2 in / $0.10 cached / $10 out per 1M) at any context size
-	for _, id := range []string{"gemini-4-argon", "gemini-4-carbon"} {
-		m := GetModelOrRetired(id)
+	// Gemini 4 Argon (retired historical): flat $2 in / $0.10 cached / $10 out per 1M at any context size.
+	// Gemini 4 Carbon (active): flat standard price $4 in / $0.20 cached / $20 out per 1M from 2026-12-01T16:00:00Z
+	// onward, with historical introductory price ($2 / $0.10 / $10) preserved before that cutover.
+	for _, tc := range []struct {
+		id    string
+		tsSec int64
+		inM   float64
+		crM   float64
+		outM  float64
+	}{
+		{"gemini-4-argon", 0, 2.0, 0.10, 10.0},
+		{"gemini-4-carbon", 0, 4.0, 0.20, 20.0},
+		{"gemini-4-carbon", CarbonStandardPricingEffectiveUnix, 4.0, 0.20, 20.0},
+		{"gemini-4-carbon", CarbonStandardPricingEffectiveUnix - 1, 2.0, 0.10, 10.0},
+	} {
+		m := GetModelOrRetired(tc.id)
 		for _, cr := range []int{100000, 500000} {
-			p := PriceUsage(m, 100000, cr, 1000, 0, 0)
-			want := (100000*2.0 + float64(cr)*0.10 + 1000*10.0) / 1e6
+			p := PriceUsageAt(m, tc.tsSec, 100000, cr, 1000, 0, 0)
+			want := (100000*tc.inM + float64(cr)*tc.crM + 1000*tc.outM) / 1e6
 			if p.TierMultiplier != 1.0 || math.Abs(p.CostUsd-want) > 1e-6 {
-				t.Fatalf("%s cached=%d: got mult=%v cost=%v, want 1.0x %v", id, cr, p.TierMultiplier, p.CostUsd, want)
+				t.Fatalf("%s ts=%d cached=%d: got mult=%v cost=%v, want 1.0x %v", tc.id, tc.tsSec, cr, p.TierMultiplier, p.CostUsd, want)
 			}
 		}
 	}
 
 	// Gemini pool ($200 per 5h) measured requests: raw uncached / cached / output (incl. thinking).
+	// Historical Nov-2026 Carbon intro measurements use tsSec before CarbonStandardPricingEffectiveUnix;
+	// Dec-2026 Carbon standard measurements use tsSec >= CarbonStandardPricingEffectiveUnix.
+	preCutover := CarbonStandardPricingEffectiveUnix - 3600
+	postCutover := CarbonStandardPricingEffectiveUnix + 3600
 	gemini := []struct {
 		id          string
+		tsSec       int64
 		in, cr, out int
 		fraction    float64
 	}{
-		{"gemini-3.8-flash", 22898, 0, 48, 2.891e-05},
-		{"gemini-3.8-flash", 612, 0, 5639, 3.594e-05},
-		{"gemini-3.8-flash", 3555, 20415, 20, 7.15e-06},
-		{"gemini-4-carbon", 22791, 0, 5, 0.00022829},
-		{"gemini-4-carbon", 646, 0, 5718, 0.00029242},
-		{"gemini-4-neon", 33997, 0, 28, 0.00017071},
-		{"gemini-4-neon", 34115, 0, 1524, 0.000208675},
-		{"gemini-4-hydrogen", 46364, 0, 5, 0.00011599},
-		{"gemini-4-hydrogen", 8909, 0, 3361, 6.4313e-05},
-		{"gemini-4-hydrogen", 2133, 44310, 6, 1.0967e-05},
-		{"gemini-4-argon", 646, 0, 3321, 0.00017262},
-		{"gemini-4-argon", 2129, 34056, 6, 3.862e-05},
-		{"gemini-4-argon", 289745, 0, 5, 0.00289768}, // no long-context premium
+		{"gemini-3.8-flash", 0, 22898, 0, 48, 2.891e-05},
+		{"gemini-3.8-flash", 0, 612, 0, 5639, 3.594e-05},
+		{"gemini-3.8-flash", 0, 3555, 20415, 20, 7.15e-06},
+		{"gemini-4-carbon", preCutover, 22791, 0, 5, 0.00022829},
+		{"gemini-4-carbon", preCutover, 646, 0, 5718, 0.00029242},
+		{"gemini-4-carbon", postCutover, 22791, 0, 5, 0.00045658},
+		{"gemini-4-carbon", postCutover, 646, 0, 5718, 0.00058484},
+		{"gemini-4-neon", postCutover, 33997, 0, 28, 0.00017071},
+		{"gemini-4-neon", postCutover, 34115, 0, 1524, 0.000208675},
+		{"gemini-4-hydrogen", postCutover, 46364, 0, 5, 0.00011599},
+		{"gemini-4-hydrogen", postCutover, 8909, 0, 3361, 6.4313e-05},
+		{"gemini-4-hydrogen", postCutover, 2133, 44310, 6, 1.0967e-05},
+		{"gemini-4-argon", 0, 646, 0, 3321, 0.00017262},
+		{"gemini-4-argon", 0, 2129, 34056, 6, 3.862e-05},
+		{"gemini-4-argon", 0, 289745, 0, 5, 0.00289768}, // no long-context premium
 	}
 	for _, c := range gemini {
-		got := PriceUsage(GetModelOrRetired(c.id), c.in, c.cr, c.out, 0, 0).CostUsd
+		got := PriceUsageAt(GetModelOrRetired(c.id), c.tsSec, c.in, c.cr, c.out, 0, 0).CostUsd
 		want := c.fraction * DefaultGeminiPricing.Cap5hUsd
 		if math.Abs(got-want)/want > 0.02 {
-			t.Errorf("%s in=%d cr=%d out=%d: cost %.6f, measured %.6f", c.id, c.in, c.cr, c.out, got, want)
+			t.Errorf("%s ts=%d in=%d cr=%d out=%d: cost %.6f, measured %.6f", c.id, c.tsSec, c.in, c.cr, c.out, got, want)
 		}
 	}
 

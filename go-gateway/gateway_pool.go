@@ -4326,7 +4326,7 @@ func (gs *GatewayServer) CollectDashboardTelemetry(gwSids map[string]bool) ([]ma
 			ctxTok = t.Usage.ContextTotal()
 		}
 		tm := ModelOrRetiredOrDefault(t.Model)
-		stepCost := PriceUsage(tm, rawIn, rawCr, outT, 0, 0).CostUsd
+		stepCost := PriceUsageAt(tm, t.CompletedAtMs/1000, rawIn, rawCr, outT, 0, 0).CostUsd
 		cID, cLbl, cProto := t.ClientID, t.ClientLabel, t.Protocol
 		if cID == "" {
 			cID = c.sClientID

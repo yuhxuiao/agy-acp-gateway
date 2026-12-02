@@ -1363,7 +1363,8 @@ func (a *windowStepAccumulator) add(item annotatedStep) {
 		if item.miss == "" {
 			mm.SteadyHits++
 		} else if m := GetModelOrRetired(s.ModelID); m != nil && item.inTok > item.slack {
-			mm.MissResendUsd += float64(item.inTok-item.slack) * (m.Pricing.InPerM - m.Pricing.CachedPerM) / 1e6
+			p := m.PricingAt(s.TsSec)
+			mm.MissResendUsd += float64(item.inTok-item.slack) * (p.InPerM - p.CachedPerM) / 1e6
 		}
 	}
 	if isServedModelMismatch(s.ModelID, s.ModelTier, s.ServedModel) {

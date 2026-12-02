@@ -2421,7 +2421,7 @@ func normalizeScannedUsageStep(s *ParsedModelStep) {
 		}
 		s.AlignedIn = s.RawIn
 		s.AlignedCr = s.RawCr
-		pr := PriceUsage(model, s.RawIn, s.RawCr, s.OutTok, s.ThTok, s.CwTok)
+		pr := PriceUsageAt(model, s.TsSec, s.RawIn, s.RawCr, s.OutTok, s.ThTok, s.CwTok)
 		s.TierMultiplier = pr.TierMultiplier
 		s.InputCostUsd = pr.InputCostUsd
 		s.CacheCostUsd = pr.CacheCostUsd
@@ -2556,7 +2556,13 @@ func priceUsageLinearBucket(p ModelPricing, rIn, rCr, outT int64, hasCr bool) (c
 	return costUsd, savedUsd
 }
 
-func queryExactModelPricingWithDB(rDB *sql.DB, modelEnum int, modelID string, p ModelPricing, excludeApp bool) (costUsd, savedUsd float64) {
+func queryExactModelPricingWithDB(rDB *sql.DB, modelEnum int, modelID, servedModel string, p ModelPricing, excludeApp bool) (costUsd, savedUsd float64) {
+	return queryExactModelPricingEraWithDB(rDB, modelEnum, modelID, servedModel, p, excludeApp, 0, 0)
+}
+
+// queryExactModelPricingEraWithDB aggregates exact per-row cost/savings for (modelEnum, modelID, servedModel).
+// eraMode: 0 = all rows; -1 = historical rows (ts_sec > 0 AND ts_sec < effUnix); +1 = current rows (ts_sec <= 0 OR ts_sec >= effUnix).
+func queryExactModelPricingEraWithDB(rDB *sql.DB, modelEnum int, modelID, servedModel string, p ModelPricing, excludeApp bool, eraMode int, effUnix int64) (costUsd, savedUsd float64) {
 	if rDB == nil {
 		return 0, 0
 	}
@@ -2588,7 +2594,8 @@ FROM (
 				(CASE WHEN ? > 0 AND (raw_in + raw_cr) > ? THEN ? WHEN ? > 0 AND (raw_in + raw_cr) > ? THEN ? ELSE 1.0 END)
 		) / 1000000.0 AS row_nocache
 	FROM usage_steps
-	WHERE model_enum = ? AND model_id = ? AND (? = 0 OR source_cat != 'AGY_APP') AND (raw_in > 0 OR raw_cr > 0 OR out_tok > 0)
+	WHERE model_enum = ? AND model_id = ? AND served_model = ? AND (? = 0 OR source_cat != 'AGY_APP') AND (raw_in > 0 OR raw_cr > 0 OR out_tok > 0)
+	  AND (? = 0 OR (? < 0 AND ts_sec > 0 AND ts_sec < ?) OR (? > 0 AND (ts_sec <= 0 OR ts_sec >= ?)))
 )`,
 		p.UncachedWritePerM, p.UncachedWritePerM, p.InPerM,
 		p.LongCtxThreshold, p.LongCtxThreshold, longInMult, p.MidCtxThreshold, p.MidCtxThreshold, p.MidCtxMult,
@@ -2600,7 +2607,8 @@ FROM (
 		p.LongCtxThreshold, p.LongCtxThreshold, longInMult, p.MidCtxThreshold, p.MidCtxThreshold, p.MidCtxMult,
 		p.OutPerM,
 		p.LongCtxThreshold, p.LongCtxThreshold, longOutMult, p.MidCtxThreshold, p.MidCtxThreshold, p.MidCtxMult,
-		modelEnum, modelID, exclFlag,
+		modelEnum, modelID, servedModel, exclFlag,
+		eraMode, eraMode, effUnix, eraMode, effUnix,
 	).Scan(&costUsd, &savedUsd)
 	return costUsd, savedUsd
 }
@@ -2626,10 +2634,11 @@ GROUP BY lower(session_id), model_enum, model_id, served_model, is_dsh_bridge, s
 	}
 
 	type modelPricingKey struct {
-		enum int
-		id   string
+		enum   int
+		id     string
+		served string
 	}
-	nonLinearModels := make(map[modelPricingKey]ModelPricing)
+	nonLinearModels := make(map[modelPricingKey]*ModelInfo)
 
 	var roll UsageAllTimeRollup
 	for rows.Next() {
@@ -2663,8 +2672,9 @@ GROUP BY lower(session_id), model_enum, model_id, served_model, is_dsh_bridge, s
 			}
 			p := model.Pricing
 			hasCr := hasCrInt != 0
-			if p.LongCtxThreshold > 0 || p.MidCtxThreshold > 0 || p.UncachedWritePerM > p.InPerM || p.CachedPerM > p.InPerM {
-				nonLinearModels[modelPricingKey{enum: modelEnum, id: modelID}] = p
+			hasPriorEra := model.PriorPricing != nil && model.PricingEffectiveUnix > 0
+			if hasPriorEra || p.LongCtxThreshold > 0 || p.MidCtxThreshold > 0 || p.UncachedWritePerM > p.InPerM || p.CachedPerM > p.InPerM {
+				nonLinearModels[modelPricingKey{enum: modelEnum, id: modelID, served: servedModel}] = model
 			} else {
 				c, s := priceUsageLinearBucket(p, rIn, rCr, outT, hasCr)
 				roll.CostUsd += c
@@ -2674,10 +2684,17 @@ GROUP BY lower(session_id), model_enum, model_id, served_model, is_dsh_bridge, s
 	}
 	_ = rows.Close()
 
-	for mk, p := range nonLinearModels {
-		c, s := queryExactModelPricingWithDB(rDB, mk.enum, mk.id, p, excludeApp)
-		roll.CostUsd += c
-		roll.SavedUsd += s
+	for mk, model := range nonLinearModels {
+		if model.PriorPricing != nil && model.PricingEffectiveUnix > 0 {
+			cPrev, sPrev := queryExactModelPricingEraWithDB(rDB, mk.enum, mk.id, mk.served, *model.PriorPricing, excludeApp, -1, model.PricingEffectiveUnix)
+			cCur, sCur := queryExactModelPricingEraWithDB(rDB, mk.enum, mk.id, mk.served, model.Pricing, excludeApp, 1, model.PricingEffectiveUnix)
+			roll.CostUsd += cPrev + cCur
+			roll.SavedUsd += sPrev + sCur
+		} else {
+			c, s := queryExactModelPricingWithDB(rDB, mk.enum, mk.id, mk.served, model.Pricing, excludeApp)
+			roll.CostUsd += c
+			roll.SavedUsd += s
+		}
 	}
 	roll.CostUsd = roundTo(roll.CostUsd, 4)
 	roll.SavedUsd = roundTo(roll.SavedUsd, 4)

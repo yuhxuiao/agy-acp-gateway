@@ -10,6 +10,8 @@ type ModelInfo = protocol.ModelInfo
 type ModelSelection = protocol.ModelSelection
 type PricedUsage = protocol.PricedUsage
 
+const CarbonStandardPricingEffectiveUnix = protocol.CarbonStandardPricingEffectiveUnix
+
 var (
 	AgyModels      = protocol.AgyModels
 	RetiredModels  = protocol.RetiredModels
@@ -59,6 +61,10 @@ func clientThinkingTier(body map[string]any) string { return protocol.ClientThin
 
 func PriceUsage(m *ModelInfo, inTok, crTok, outTok, thTok, cwTok int) PricedUsage {
 	return protocol.PriceUsage(m, inTok, crTok, outTok, thTok, cwTok)
+}
+
+func PriceUsageAt(m *ModelInfo, tsSec int64, inTok, crTok, outTok, thTok, cwTok int) PricedUsage {
+	return protocol.PriceUsageAt(m, tsSec, inTok, crTok, outTok, thTok, cwTok)
 }
 
 func ListModelsForAPI() []map[string]any { return protocol.ListModelsForAPI() }
