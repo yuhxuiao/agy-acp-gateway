@@ -936,3 +936,44 @@ func (gs *GatewayServer) prepareAgentModeSwitch() {
 		})
 	}
 }
+
+// preparePoisonedEngineRecycle hibernates every idle warm worker (keeping resume state) when the
+// live primary engine generation was marked poisoned for recycle, so StopIfPoisoned does not wedge
+// for IdleWorkerTtl (180s) or indefinitely behind warm-idle sibling sessions.
+// Must always be called outside e.modeStopMu and gs.workerAdmitMu.
+func (gs *GatewayServer) preparePoisonedEngineRecycle(exclude *AcpProjectSession) int {
+	if gs == nil {
+		return 0
+	}
+	se, ok := gs.engine().(*SharedAcpEngine)
+	if !ok || se == nil || !se.RecyclePending() {
+		return 0
+	}
+	gs.mu.RLock()
+	var idle []*AcpProjectSession
+	for _, s := range gs.sessions {
+		if s == nil || s == exclude {
+			continue
+		}
+		s.mu.Lock()
+		live := s.SessionID != ""
+		s.mu.Unlock()
+		if live && s.IsAvailableForNewTurn() {
+			idle = append(idle, s)
+		}
+	}
+	gs.mu.RUnlock()
+	hibernated := 0
+	for _, s := range idle {
+		if s.HibernateWorker("acp_poison_recycle", false) {
+			hibernated++
+		}
+	}
+	if hibernated > 0 {
+		LogEvent("ENGINE_POISON_RECYCLE_DRAIN", "Hibernated idle warm workers for poisoned ACP engine recycle", map[string]any{
+			"hibernated": hibernated,
+			"engineGen":  se.CurrentGen(),
+		})
+	}
+	return hibernated
+}

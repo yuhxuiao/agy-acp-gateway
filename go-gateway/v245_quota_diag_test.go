@@ -74,7 +74,7 @@ func TestV245_QuotaDiag_ProdAcc4WeeklyCapShrinkSameStart(t *testing.T) {
 	reset5h := t0.Add(3 * time.Hour)
 	resetWeekly := t0.Add(7*24*time.Hour - 2*time.Hour)
 
-	// Today's exact prod-1p acc4: 11.49% 5h / 4.10% weekly, $20.95 expected ($20.45 local + $0.50 monitor).
+	// Representative Ultra 20x acc4: 11.49% 5h / 4.10% weekly, $20.95 expected ($20.45 local + $0.50 monitor).
 	q := makeDiagQuotaSnapshot(t0, 200, 800, 0.1149, 0.0410, reset5h, resetWeekly, 20.45, 0.50, 20.45, 0.50)
 	attachQuotaBurnAnomalies(&q, "acc4", "1.5.20", t0)
 
@@ -135,7 +135,7 @@ func TestV245_QuotaDiag_ProdAcc4WeeklyCapShrinkSameStart(t *testing.T) {
 	}
 }
 
-func TestV245_QuotaDiag_ProdPixiulaobanDeltaWeeklyShrinkMidWeek(t *testing.T) {
+func TestV245_QuotaDiag_Ultra20xDeltaWeeklyShrinkMidWeek(t *testing.T) {
 	resetQuotaDeltaTrackerForTest()
 	burnAnomalyLogMu.Lock()
 	burnAnomalyLogLast = map[string]time.Time{}
@@ -148,7 +148,7 @@ func TestV245_QuotaDiag_ProdPixiulaobanDeltaWeeklyShrinkMidWeek(t *testing.T) {
 
 	// Reading 1 (baseline): 9.29% 5h / 3.62% weekly; prior days had normal ~$800 cap so cumulative weekly spend looks normal (~$28.00).
 	q1 := makeDiagQuotaSnapshot(t0, 200, 800, 0.0929, 0.0362, reset5h, resetWeekly, 18.58, 0.0, 28.00, 0.0)
-	attachQuotaBurnAnomalies(&q1, "pixiulaoban-20x", "1.5.20", t0)
+	attachQuotaBurnAnomalies(&q1, "ultra20x-acc", "1.5.20", t0)
 	if q1.Deduction.DeltaRatio5hToWeekly != nil {
 		t.Fatalf("expected nil delta on initial baseline reading, got %v", *q1.Deduction.DeltaRatio5hToWeekly)
 	}
@@ -156,16 +156,17 @@ func TestV245_QuotaDiag_ProdPixiulaobanDeltaWeeklyShrinkMidWeek(t *testing.T) {
 		t.Fatalf("expected no anomaly yet on baseline reading before delta arrives, got %+v", q1.Deduction.BurnAnomalyWeekly)
 	}
 
-	// Reading 2 (+11 min): exact prod-1p pixiulaoban-20x delta: Δ5h=0.3384%, Δ7d=0.1685%, Δexpected=$0.748.
+	// Reading 2 (+11 min): mid-week shrink delta above the v2.4.7 active-session hold noise floor
+	// (Δ5h=4.50%, Δ7d=2.24%, Δexpected=$9.95 -> deltaRatio=2.01x, deltaCap5h~$221, deltaCapWeekly~$444).
 	t1 := t0.Add(11 * time.Minute)
 	q2 := makeDiagQuotaSnapshot(
 		t1, 200, 800,
-		0.0929+0.003384, 0.0362+0.001685,
+		0.0929+0.0450, 0.0362+0.0224,
 		reset5h, resetWeekly,
-		18.58+0.748, 0.0,
-		28.00+0.748, 0.0,
+		18.58+9.95, 0.0,
+		28.00+9.95, 0.0,
 	)
-	attachQuotaBurnAnomalies(&q2, "pixiulaoban-20x", "1.5.20", t1)
+	attachQuotaBurnAnomalies(&q2, "ultra20x-acc", "1.5.20", t1)
 
 	d := q2.Deduction
 	if d.DeltaRatio5hToWeekly == nil {
@@ -175,11 +176,11 @@ func TestV245_QuotaDiag_ProdPixiulaobanDeltaWeeklyShrinkMidWeek(t *testing.T) {
 	if d.DeltaImpliedCap5hUsd == nil {
 		t.Fatal("expected DeltaImpliedCap5hUsd to be populated")
 	}
-	assertNear(t, "DeltaImpliedCap5hUsd", *d.DeltaImpliedCap5hUsd, 221.0, 1.5)
+	assertNear(t, "DeltaImpliedCap5hUsd", *d.DeltaImpliedCap5hUsd, 221.1, 1.5)
 	if d.DeltaImpliedCapWeeklyUsd == nil {
 		t.Fatal("expected DeltaImpliedCapWeeklyUsd to be populated")
 	}
-	assertNear(t, "DeltaImpliedCapWeeklyUsd", *d.DeltaImpliedCapWeeklyUsd, 443.9, 1.5)
+	assertNear(t, "DeltaImpliedCapWeeklyUsd", *d.DeltaImpliedCapWeeklyUsd, 444.2, 1.5)
 
 	aw := d.BurnAnomalyWeekly
 	if aw == nil {
@@ -192,13 +193,13 @@ func TestV245_QuotaDiag_ProdPixiulaobanDeltaWeeklyShrinkMidWeek(t *testing.T) {
 	if aw.Severity != "critical" {
 		t.Fatalf("expected Severity=critical for deltaRatio=2.01 (<2.20), got %q", aw.Severity)
 	}
-	assertNear(t, "aw.ImpliedCapUsd", aw.ImpliedCapUsd, 443.9, 1.5)
+	assertNear(t, "aw.ImpliedCapUsd", aw.ImpliedCapUsd, 444.2, 1.5)
 	assertNear(t, "aw.DeltaWindowRatio", aw.DeltaWindowRatio, 2.01, 0.02)
 	if !strings.Contains(aw.Detail, "疑似上游缩减周限") || !strings.Contains(aw.Detail, "2.01x") {
 		t.Fatalf("unexpected Detail: %q", aw.Detail)
 	}
 
-	collected := collectQuotaBurnAnomalies("pixiulaoban-20x", "Pixiulaoban 20x", q2)
+	collected := collectQuotaBurnAnomalies("ultra20x-acc", "Ultra 20x", q2)
 	if len(collected) != 1 || collected[0]["deltaWindowRatio"] == nil {
 		t.Fatalf("expected deltaWindowRatio in collected payload, got %+v", collected)
 	}
@@ -207,12 +208,12 @@ func TestV245_QuotaDiag_ProdPixiulaobanDeltaWeeklyShrinkMidWeek(t *testing.T) {
 	t2 := t0.Add(12 * time.Minute)
 	q3 := makeDiagQuotaSnapshot(
 		t2, 200, 800,
-		0.0929+0.003384, 0.0362+0.001685,
+		0.0929+0.0450, 0.0362+0.0224,
 		reset5h, resetWeekly,
-		18.58+0.748, 0.0,
-		28.00+0.748, 0.0,
+		18.58+9.95, 0.0,
+		28.00+9.95, 0.0,
 	)
-	attachQuotaBurnAnomalies(&q3, "pixiulaoban-20x", "1.5.20", t2)
+	attachQuotaBurnAnomalies(&q3, "ultra20x-acc", "1.5.20", t2)
 	if q3.Deduction.DeltaRatio5hToWeekly == nil || q3.Deduction.BurnAnomalyWeekly == nil || q3.Deduction.BurnAnomalyWeekly.Kind != "weekly_cap_shrink" {
 		t.Fatalf("expected stable delta detection on repeated poll, got delta=%v aw=%+v", q3.Deduction.DeltaRatio5hToWeekly, q3.Deduction.BurnAnomalyWeekly)
 	}
@@ -226,7 +227,7 @@ func TestV245_QuotaDiag_ProdPixiulaobanDeltaWeeklyShrinkMidWeek(t *testing.T) {
 		4.0, 0.0,
 		32.0, 0.0,
 	)
-	attachQuotaBurnAnomalies(&q4, "pixiulaoban-20x", "1.5.20", t3)
+	attachQuotaBurnAnomalies(&q4, "ultra20x-acc", "1.5.20", t3)
 	if q4.Deduction.DeltaRatio5hToWeekly != nil {
 		t.Fatalf("expected delta reset after 5h window rollover, got %v", *q4.Deduction.DeltaRatio5hToWeekly)
 	}
@@ -385,7 +386,7 @@ func TestV245_QuotaDiag_CloneSnapshotAndBoundedDeltaMap(t *testing.T) {
 	// Verify cloneQuotaSnapshot deep-copies all new pointer fields.
 	q1 := makeDiagQuotaSnapshot(t0, 200, 800, 0.0929, 0.0362, reset5h, resetWeekly, 18.58, 0.0, 28.00, 0.0)
 	attachQuotaBurnAnomalies(&q1, "clone_acc", "1.5.20", t0)
-	q2 := makeDiagQuotaSnapshot(t0.Add(11*time.Minute), 200, 800, 0.0929+0.003384, 0.0362+0.001685, reset5h, resetWeekly, 18.58+0.748, 0.0, 28.00+0.748, 0.0)
+	q2 := makeDiagQuotaSnapshot(t0.Add(11*time.Minute), 200, 800, 0.0929+0.0450, 0.0362+0.0224, reset5h, resetWeekly, 18.58+9.95, 0.0, 28.00+9.95, 0.0)
 	attachQuotaBurnAnomalies(&q2, "clone_acc", "1.5.20", t0.Add(11*time.Minute))
 
 	cloned := cloneQuotaSnapshot(q2)

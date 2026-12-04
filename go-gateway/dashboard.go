@@ -131,6 +131,16 @@ type QuotaDeduction struct {
 	Bottleneck                     string            `json:"bottleneck,omitempty"`
 	RemEffectiveTokensAt99PctCache *int64            `json:"remEffectiveTokensAt99PctCache"`
 	RemEffectiveTokensAt0PctCache  *int64            `json:"remEffectiveTokensAt0PctCache"`
+
+	// Quota-aligned spend cut off at quota.UpdatedAt (+small completion skew) so ImpliedCap*Usd,
+	// evaluateQuotaDelta, and burn anomaly ratios compare numerator & denominator at the same
+	// snapshot timestamp while LocalTotal*Usd / MonitorEst*Usd remain live up to now for UI display.
+	localTotal5hAtQuotaUsd     float64 `json:"-"`
+	localTotalWeeklyAtQuotaUsd float64 `json:"-"`
+	hasLocalAtQuota            bool    `json:"-"`
+	monitorEst5hAtQuotaUsd     float64 `json:"-"`
+	monitorEstWeeklyAtQuotaUsd float64 `json:"-"`
+	hasMonitorAtQuota          bool    `json:"-"`
 }
 
 // Pool quota states shown by the dashboard.
@@ -1554,9 +1564,168 @@ func findBucket(g *QuotaGroup, window string) *QuotaBucket {
 }
 
 const (
-	quotaWindowStartSkewSec = 15
-	maxStepDurationSkewSec  = 300
+	quotaWindowStartSkewSec       = 15
+	quotaStepUpperSkewSec         = 5
+	maxStepDurationSkewSec        = 300
+	windowStartRoundingSec        = 300
+	quotaWindowBoundaryMaxEntries = 256
 )
+
+type quotaWindowBoundaryState struct {
+	activeResetUnix  int64
+	clampedStartUnix int64
+	hardFloorUnix    int64
+	prevResetUnix    int64
+	lastIdleReadUnix int64
+	updatedAt        time.Time
+}
+
+var (
+	quotaWindowBoundaryMu sync.Mutex
+	quotaWindowBoundaries = map[string]quotaWindowBoundaryState{}
+)
+
+func resetQuotaWindowBoundaryTrackerForTest() {
+	quotaWindowBoundaryMu.Lock()
+	quotaWindowBoundaries = map[string]quotaWindowBoundaryState{}
+	quotaWindowBoundaryMu.Unlock()
+}
+
+func absInt64(v int64) int64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+func clampWindowStartForRounding(startSec, readUnix int64, idle bool) int64 {
+	if !idle && readUnix > 0 && startSec > readUnix && startSec-readUnix <= windowStartRoundingSec {
+		return startSec - windowStartRoundingSec
+	}
+	return startSec
+}
+
+// resolveEffectiveWindowStart computes the effective window start and hard lower boundary for a
+// quota bucket, persisting any upward-rounding clamp across subsequent /usage polls (where
+// readUnix advances past rawStartSec while ResetTime stays fixed) and bounding below at the
+// ended window's resetTime / last idle read so back-to-back rollovers never leak prior steps.
+func resolveEffectiveWindowStart(accountID, group, window string, b *QuotaBucket, nowSec, lengthSec, readUnix int64, idle bool) (effectiveStart int64, hardFloor int64) {
+	rawStartSec := windowStartUnix(b, nowSec, lengthSec)
+	if b == nil || b.ResetTime == "" {
+		return rawStartSec, 0
+	}
+	rt, err := time.Parse(time.RFC3339, b.ResetTime)
+	if err != nil {
+		return rawStartSec, 0
+	}
+	resetUnix := rt.Unix()
+	key := normalizeQuotaDeltaKey(accountID) + "|" + group + "|" + window
+
+	quotaWindowBoundaryMu.Lock()
+	defer quotaWindowBoundaryMu.Unlock()
+
+	st, hasSt := quotaWindowBoundaries[key]
+	if !hasSt && len(quotaWindowBoundaries) >= quotaWindowBoundaryMaxEntries {
+		oldestKey := ""
+		var oldestAt time.Time
+		for k, v := range quotaWindowBoundaries {
+			if oldestKey == "" || v.updatedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.updatedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(quotaWindowBoundaries, oldestKey)
+		}
+	}
+
+	if idle {
+		if hasSt && st.activeResetUnix > 0 {
+			if readUnix > 0 && st.activeResetUnix <= readUnix {
+				st.prevResetUnix = st.activeResetUnix
+				st.activeResetUnix = 0
+				st.clampedStartUnix = 0
+				st.hardFloorUnix = 0
+			} else if readUnix > 0 && st.activeResetUnix-readUnix > lengthSec+windowStartRoundingSec {
+				st = quotaWindowBoundaryState{}
+			}
+		}
+		if readUnix > 0 && (st.lastIdleReadUnix == 0 || readUnix >= st.lastIdleReadUnix || st.lastIdleReadUnix-readUnix > lengthSec) {
+			st.lastIdleReadUnix = readUnix
+		}
+		st.updatedAt = time.Now()
+		quotaWindowBoundaries[key] = st
+		return rawStartSec, 0
+	}
+
+	if hasSt && st.activeResetUnix > 0 && absInt64(st.activeResetUnix-resetUnix) <= 120 {
+		if st.clampedStartUnix > 0 {
+			return st.clampedStartUnix, st.hardFloorUnix
+		}
+	}
+
+	if hasSt && st.activeResetUnix > 0 {
+		if resetUnix > st.activeResetUnix+120 {
+			st.prevResetUnix = st.activeResetUnix
+		} else if resetUnix < st.activeResetUnix-120 {
+			st = quotaWindowBoundaryState{}
+		}
+	}
+
+	var priorFloor int64
+	if st.prevResetUnix > 0 && st.prevResetUnix <= rawStartSec && rawStartSec-st.prevResetUnix <= windowStartRoundingSec {
+		priorFloor = st.prevResetUnix
+	}
+	if st.lastIdleReadUnix > 0 && st.lastIdleReadUnix <= rawStartSec && rawStartSec-st.lastIdleReadUnix <= windowStartRoundingSec {
+		if st.lastIdleReadUnix > priorFloor {
+			priorFloor = st.lastIdleReadUnix
+		}
+	}
+
+	effectiveStart = rawStartSec
+	hardFloor = priorFloor
+	if readUnix > 0 && rawStartSec > readUnix && rawStartSec-readUnix <= windowStartRoundingSec {
+		candidate := rawStartSec - windowStartRoundingSec
+		if priorFloor > candidate {
+			candidate = priorFloor
+		}
+		effectiveStart = candidate
+	} else if priorFloor > 0 && priorFloor < rawStartSec {
+		// Even when the first /usage refresh after window opening happens after rawStartSec
+		// (e.g. 3m cache TTL), no step completing after priorFloor can belong to the ended window.
+		effectiveStart = priorFloor
+	}
+
+	st.activeResetUnix = resetUnix
+	st.clampedStartUnix = effectiveStart
+	st.hardFloorUnix = hardFloor
+	st.updatedAt = time.Now()
+	quotaWindowBoundaries[key] = st
+	return effectiveStart, hardFloor
+}
+
+func stepEndSec(s ParsedModelStep) int64 {
+	endSec := s.TsSec
+	if s.ElapsedMs > 0 {
+		durMs := int64(s.ElapsedMs)
+		if durMs > maxStepDurationSkewSec*1000 {
+			durMs = maxStepDurationSkewSec * 1000
+		}
+		endSec += (durMs + 999) / 1000
+	}
+	return endSec
+}
+
+func quotaBucketExpired(b *QuotaBucket, now time.Time) bool {
+	if b == nil || b.ResetTime == "" || now.IsZero() {
+		return false
+	}
+	rt, err := time.Parse(time.RFC3339, b.ResetTime)
+	if err != nil {
+		return false
+	}
+	return now.Unix() >= rt.Unix()
+}
 
 func windowStartUnix(b *QuotaBucket, nowSec, lengthSec int64) int64 {
 	if b != nil && b.ResetTime != "" {
@@ -1588,25 +1757,26 @@ func hasValidBucketResetTime(b *QuotaBucket) bool {
 }
 
 func inOfficialWindow(s ParsedModelStep, b *QuotaBucket, startSec int64, idle bool, readUnix int64) bool {
-	return inOfficialWindowFast(s, hasValidBucketResetTime(b), startSec, idle, readUnix)
+	validReset := hasValidBucketResetTime(b)
+	effectiveStart := startSec
+	if validReset {
+		effectiveStart = clampWindowStartForRounding(startSec, readUnix, idle)
+	}
+	return inOfficialWindowFast(s, validReset, effectiveStart, 0, idle, readUnix)
 }
 
-func inOfficialWindowFast(s ParsedModelStep, hasValidReset bool, startSec int64, idle bool, readUnix int64) bool {
+func inOfficialWindowFast(s ParsedModelStep, hasValidReset bool, effectiveStart, hardFloor int64, idle bool, readUnix int64) bool {
 	if idle {
 		return readUnix > 0 && s.TsSec > readUnix
 	}
 	if hasValidReset {
-		endSec := s.TsSec
-		if s.ElapsedMs > 0 {
-			durMs := int64(s.ElapsedMs)
-			if durMs > maxStepDurationSkewSec*1000 {
-				durMs = maxStepDurationSkewSec * 1000
-			}
-			endSec += (durMs + 999) / 1000
+		minEndSec := effectiveStart - quotaWindowStartSkewSec
+		if hardFloor > minEndSec {
+			minEndSec = hardFloor
 		}
-		return endSec >= startSec-quotaWindowStartSkewSec
+		return stepEndSec(s) >= minEndSec
 	}
-	return s.TsSec >= startSec
+	return s.TsSec >= effectiveStart
 }
 
 func effectivePoolRem(rem5h, remWeekly *float64) (*float64, string) {
@@ -1901,10 +2071,11 @@ func buildQuotaViewAnnotated(quota QuotaSnapshot, annotatedAll []annotatedStep, 
 	if rt, err := time.Parse(time.RFC3339, quota.UpdatedAt); err == nil {
 		readUnix = rt.Unix()
 	}
-	start5hSec := windowStartUnix(b5h, nowSec, 5*3600)
-	startWeeklySec := windowStartUnix(bWeekly, nowSec, 7*86400)
+	acctScope := currentProcessAccountID()
 	idle5h := quotaWindowIdle(b5h, quota.UpdatedAt, 5*time.Hour)
 	idleWeekly := quotaWindowIdle(bWeekly, quota.UpdatedAt, 7*24*time.Hour)
+	start5hSec, hardFloor5h := resolveEffectiveWindowStart(acctScope, "gemini", "5h", b5h, nowSec, 5*3600, readUnix, idle5h)
+	startWeeklySec, hardFloorWeekly := resolveEffectiveWindowStart(acctScope, "gemini", "weekly", bWeekly, nowSec, 7*86400, readUnix, idleWeekly)
 
 	thirdGroup := findGroup(quota.Groups, reThirdPartyGroup)
 	tpState := classifyPoolQuota(quota, thirdGroup, now)
@@ -1913,10 +2084,10 @@ func buildQuotaViewAnnotated(quota QuotaSnapshot, annotatedAll []annotatedStep, 
 	if tpKnown {
 		tp5h, tpWk = findBucket(thirdGroup, "5h"), findBucket(thirdGroup, "weekly")
 	}
-	tpStart5h := windowStartUnix(tp5h, nowSec, 5*3600)
-	tpStartWk := windowStartUnix(tpWk, nowSec, 7*86400)
 	tpIdle5h := quotaWindowIdle(tp5h, quota.UpdatedAt, 5*time.Hour)
 	tpIdleWk := quotaWindowIdle(tpWk, quota.UpdatedAt, 7*24*time.Hour)
+	tpStart5h, tpHardFloor5h := resolveEffectiveWindowStart(acctScope, "3p", "5h", tp5h, nowSec, 5*3600, readUnix, tpIdle5h)
+	tpStartWk, tpHardFloorWk := resolveEffectiveWindowStart(acctScope, "3p", "weekly", tpWk, nowSec, 7*86400, readUnix, tpIdleWk)
 
 	validGem5h := hasValidBucketResetTime(b5h)
 	validGemWk := hasValidBucketResetTime(bWeekly)
@@ -1925,25 +2096,32 @@ func buildQuotaViewAnnotated(quota QuotaSnapshot, annotatedAll []annotatedStep, 
 
 	var steps5h, stepsWeekly, gemSteps5h, gemStepsWeekly, tpSteps5h, tpStepsWk []annotatedStep
 	var stepsRolling5h, stepsRolling7d, steps24h []annotatedStep
+	var gem5hAtQuotaCost, gemWeeklyAtQuotaCost float64
 	for _, item := range annotatedAll {
 		s := item.step
 		if s.QuotaGroup == "3p" {
-			if tpKnown && inOfficialWindowFast(s, validTp5h, tpStart5h, tpIdle5h, readUnix) {
+			if tpKnown && inOfficialWindowFast(s, validTp5h, tpStart5h, tpHardFloor5h, tpIdle5h, readUnix) {
 				tpSteps5h = append(tpSteps5h, item)
 				steps5h = append(steps5h, item)
 			}
-			if tpKnown && inOfficialWindowFast(s, validTpWk, tpStartWk, tpIdleWk, readUnix) {
+			if tpKnown && inOfficialWindowFast(s, validTpWk, tpStartWk, tpHardFloorWk, tpIdleWk, readUnix) {
 				tpStepsWk = append(tpStepsWk, item)
 				stepsWeekly = append(stepsWeekly, item)
 			}
 		} else {
-			if gemKnown && inOfficialWindowFast(s, validGem5h, start5hSec, idle5h, readUnix) {
+			if gemKnown && inOfficialWindowFast(s, validGem5h, start5hSec, hardFloor5h, idle5h, readUnix) {
 				gemSteps5h = append(gemSteps5h, item)
 				steps5h = append(steps5h, item)
+				if readUnix <= 0 || stepEndSec(s) <= readUnix+quotaStepUpperSkewSec {
+					gem5hAtQuotaCost += s.CostUsd
+				}
 			}
-			if gemKnown && inOfficialWindowFast(s, validGemWk, startWeeklySec, idleWeekly, readUnix) {
+			if gemKnown && inOfficialWindowFast(s, validGemWk, startWeeklySec, hardFloorWeekly, idleWeekly, readUnix) {
 				gemStepsWeekly = append(gemStepsWeekly, item)
 				stepsWeekly = append(stepsWeekly, item)
+				if readUnix <= 0 || stepEndSec(s) <= readUnix+quotaStepUpperSkewSec {
+					gemWeeklyAtQuotaCost += s.CostUsd
+				}
 			}
 		}
 		if s.TsSec >= nowSec-5*3600 {
@@ -2062,6 +2240,9 @@ func buildQuotaViewAnnotated(quota QuotaSnapshot, annotatedAll []annotatedStep, 
 		Bottleneck:                     gemBottle,
 		RemEffectiveTokensAt99PctCache: tokensPtr(gemEffRem, blended99),
 		RemEffectiveTokensAt0PctCache:  tokensPtr(gemEffRem, blended0),
+		localTotal5hAtQuotaUsd:         roundTo(gem5hAtQuotaCost, 2),
+		localTotalWeeklyAtQuotaUsd:     roundTo(gemWeeklyAtQuotaCost, 2),
+		hasLocalAtQuota:                readUnix > 0,
 	}
 
 	allTimeAgg := WindowAggregate{}
@@ -2814,6 +2995,26 @@ type quotaDeltaSample struct {
 	expected5h     float64
 	expectedWeekly float64
 	updatedAt      time.Time
+	quotaUpdatedAt time.Time
+	hasDelta       bool
+	lastRatio      float64
+	lastCap5h      float64
+	lastCapWeekly  float64
+	lastDu5h       float64
+	lastDuWk       float64
+	lastDe5h       float64
+	lastDeWk       float64
+}
+
+type quotaDeltaEval struct {
+	ratio        *float64
+	cap5h        *float64
+	capWeekly    *float64
+	du5h         float64
+	duWk         float64
+	de5h         float64
+	deWk         float64
+	hasRawDeltas bool
 }
 
 const (
@@ -2830,6 +3031,7 @@ func resetQuotaDeltaTrackerForTest() {
 	quotaDeltaMu.Lock()
 	quotaDeltaBaselines = map[string]quotaDeltaSample{}
 	quotaDeltaMu.Unlock()
+	resetQuotaWindowBoundaryTrackerForTest()
 }
 
 func normalizeQuotaDeltaKey(accountID string) string {
@@ -2884,12 +3086,39 @@ func clearQuotaDeltaBaseline(accountID string) {
 	quotaDeltaMu.Unlock()
 }
 
-func evaluateQuotaDelta(accountID, reset5h, resetWeekly string, used5h, usedWeekly, expected5h, expectedWeekly float64, now time.Time) (deltaRatio, deltaCap5h, deltaCapWeekly *float64) {
+func cachedQuotaDeltaResult(s quotaDeltaSample) quotaDeltaEval {
+	if !s.hasDelta {
+		return quotaDeltaEval{}
+	}
+	dr := s.lastRatio
+	ev := quotaDeltaEval{
+		ratio:        &dr,
+		du5h:         s.lastDu5h,
+		duWk:         s.lastDuWk,
+		de5h:         s.lastDe5h,
+		deWk:         s.lastDeWk,
+		hasRawDeltas: s.lastDu5h > 0 && s.lastDuWk > 0,
+	}
+	if s.lastCap5h > 0 {
+		dc5 := s.lastCap5h
+		ev.cap5h = &dc5
+	}
+	if s.lastCapWeekly > 0 {
+		dcW := s.lastCapWeekly
+		ev.capWeekly = &dcW
+	}
+	return ev
+}
+
+func evaluateQuotaDelta(accountID, reset5h, resetWeekly string, used5h, usedWeekly, expected5h, expectedWeekly float64, quotaUpdatedAt, now time.Time) quotaDeltaEval {
 	if reset5h == "" || resetWeekly == "" {
-		return nil, nil, nil
+		return quotaDeltaEval{}
 	}
 	if now.IsZero() {
 		now = time.Now()
+	}
+	if quotaUpdatedAt.IsZero() {
+		quotaUpdatedAt = now
 	}
 	key := normalizeQuotaDeltaKey(accountID)
 
@@ -2929,27 +3158,62 @@ func evaluateQuotaDelta(accountID, reset5h, resetWeekly string, used5h, usedWeek
 			expected5h:     expected5h,
 			expectedWeekly: expectedWeekly,
 			updatedAt:      now,
+			quotaUpdatedAt: quotaUpdatedAt,
 		}
-		return nil, nil, nil
+		return quotaDeltaEval{}
+	}
+
+	// Stale-quota guard: never recompute deltaCap5h/deltaCapWeekly from advancing local/monitor spend
+	// against an unrefreshed /usage snapshot; return cached last valid delta instead.
+	if !quotaUpdatedAt.After(base.quotaUpdatedAt) {
+		return cachedQuotaDeltaResult(base)
 	}
 
 	du5h := used5h - base.used5h
 	duWk := usedWeekly - base.usedWeekly
 	de5h := expected5h - base.expected5h
 	deWk := expectedWeekly - base.expectedWeekly
-	if du5h >= 0.003 && duWk >= 0.0015 {
+
+	var ev quotaDeltaEval
+	base.quotaUpdatedAt = quotaUpdatedAt
+	if du5h >= 0.04-1e-9 && duWk >= 0.015-1e-9 {
 		dr := roundTo(du5h/duWk, 2)
-		deltaRatio = &dr
-		if de5h >= 0.50 {
+		ev.ratio = &dr
+		ev.du5h = du5h
+		ev.duWk = duWk
+		ev.de5h = de5h
+		ev.deWk = deWk
+		ev.hasRawDeltas = true
+		base.hasDelta = true
+		base.lastRatio = dr
+		base.lastCap5h = 0
+		base.lastCapWeekly = 0
+		base.lastDu5h = du5h
+		base.lastDuWk = duWk
+		base.lastDe5h = de5h
+		base.lastDeWk = deWk
+		if de5h >= 2.0 {
 			dc5 := roundTo(de5h/du5h, 1)
-			deltaCap5h = &dc5
+			ev.cap5h = &dc5
+			base.lastCap5h = dc5
 		}
-		if deWk >= 0.50 {
+		if deWk >= 2.0 && (de5h < 2.0 || deWk <= math.Max(de5h*1.6, de5h+6.0)) {
 			dcW := roundTo(deWk/duWk, 1)
-			deltaCapWeekly = &dcW
+			ev.capWeekly = &dcW
+			base.lastCapWeekly = dcW
 		}
+	} else {
+		base.hasDelta = false
+		base.lastRatio = 0
+		base.lastCap5h = 0
+		base.lastCapWeekly = 0
+		base.lastDu5h = 0
+		base.lastDuWk = 0
+		base.lastDe5h = 0
+		base.lastDeWk = 0
 	}
-	return deltaRatio, deltaCap5h, deltaCapWeekly
+	quotaDeltaBaselines[key] = base
+	return ev
 }
 
 func logQuotaBurnAnomalyDebounced(accountID, window string, a *QuotaBurnAnomaly, now time.Time) {
@@ -3014,6 +3278,9 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 	if quota == nil || quota.Deduction == nil {
 		return
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
 	d := quota.Deduction
 	d.BurnAnomaly5h = nil
 	d.BurnAnomalyWeekly = nil
@@ -3040,8 +3307,17 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 	}
 	b5h := findBucket(geminiGroup, "5h")
 	bWeekly := findBucket(geminiGroup, "weekly")
-	idle5h := quotaWindowIdle(b5h, quota.UpdatedAt, 5*time.Hour) && d.LocalSteps5h == 0
-	idleWeekly := quotaWindowIdle(bWeekly, quota.UpdatedAt, 7*24*time.Hour) && d.LocalStepsWeekly == 0
+	rawIdle5h := quotaWindowIdle(b5h, quota.UpdatedAt, 5*time.Hour)
+	rawIdleWeekly := quotaWindowIdle(bWeekly, quota.UpdatedAt, 7*24*time.Hour)
+	expired5h := quotaBucketExpired(b5h, now)
+	expiredWeekly := quotaBucketExpired(bWeekly, now)
+
+	quotaUpdatedAt := now
+	if quota.UpdatedAt != "" {
+		if parsed, err := time.Parse(time.RFC3339, quota.UpdatedAt); err == nil {
+			quotaUpdatedAt = parsed
+		}
+	}
 
 	var usedFrac5h, usedFracWeekly float64
 	var reset5h, resetWeekly string
@@ -3054,26 +3330,42 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 		resetWeekly = bWeekly.ResetTime
 	}
 
-	expected5h := d.LocalTotal5hUsd + d.MonitorEst5hUsd
-	expectedWeekly := d.LocalTotalWeeklyUsd + d.MonitorEstWeeklyUsd
+	local5hForDiag := d.LocalTotal5hUsd
+	localWeeklyForDiag := d.LocalTotalWeeklyUsd
+	if d.hasLocalAtQuota {
+		local5hForDiag = d.localTotal5hAtQuotaUsd
+		localWeeklyForDiag = d.localTotalWeeklyAtQuotaUsd
+	}
+	mon5hForDiag := d.MonitorEst5hUsd
+	monWeeklyForDiag := d.MonitorEstWeeklyUsd
+	if d.hasMonitorAtQuota {
+		mon5hForDiag = d.monitorEst5hAtQuotaUsd
+		monWeeklyForDiag = d.monitorEstWeeklyAtQuotaUsd
+	}
+	expected5h := local5hForDiag + mon5hForDiag
+	expectedWeekly := localWeeklyForDiag + monWeeklyForDiag
 
-	if b5h != nil && !idle5h && usedFrac5h >= 0.01 && expected5h >= 2.0 {
+	if b5h != nil && !rawIdle5h && !expired5h && usedFrac5h >= 0.01 && expected5h >= 2.0 {
 		v := roundTo(expected5h/usedFrac5h, 1)
 		d.ImpliedCap5hUsd = &v
 	}
-	if bWeekly != nil && !idleWeekly && usedFracWeekly >= 0.01 && expectedWeekly >= 2.0 {
+	if bWeekly != nil && !rawIdleWeekly && !expiredWeekly && usedFracWeekly >= 0.01 && expectedWeekly >= 2.0 {
 		v := roundTo(expectedWeekly/usedFracWeekly, 1)
 		d.ImpliedCapWeeklyUsd = &v
 	}
-	if b5h != nil && bWeekly != nil && !idle5h && !idleWeekly && usedFrac5h >= 0.005 && usedFracWeekly >= 0.005 {
+	if b5h != nil && bWeekly != nil && !rawIdle5h && !rawIdleWeekly && !expired5h && !expiredWeekly && usedFrac5h >= 0.005 && usedFracWeekly >= 0.005 {
 		v := roundTo(usedFrac5h/usedFracWeekly, 2)
 		d.WindowRatio5hToWeekly = &v
 	}
-	if b5h != nil && bWeekly != nil && !idle5h && !idleWeekly {
-		d.DeltaRatio5hToWeekly, d.DeltaImpliedCap5hUsd, d.DeltaImpliedCapWeeklyUsd = evaluateQuotaDelta(
-			accountID, reset5h, resetWeekly, usedFrac5h, usedFracWeekly, expected5h, expectedWeekly, now,
+	var deltaEval quotaDeltaEval
+	if b5h != nil && bWeekly != nil && !rawIdle5h && !rawIdleWeekly && !expired5h && !expiredWeekly {
+		deltaEval = evaluateQuotaDelta(
+			accountID, reset5h, resetWeekly, usedFrac5h, usedFracWeekly, expected5h, expectedWeekly, quotaUpdatedAt, now,
 		)
-	} else if idle5h || idleWeekly {
+		d.DeltaRatio5hToWeekly = deltaEval.ratio
+		d.DeltaImpliedCap5hUsd = deltaEval.cap5h
+		d.DeltaImpliedCapWeeklyUsd = deltaEval.capWeekly
+	} else if rawIdle5h || rawIdleWeekly || expired5h || expiredWeekly {
 		clearQuotaDeltaBaseline(accountID)
 	}
 
@@ -3083,18 +3375,18 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 
 	a5 := detectQuotaBurnAnomaly(
 		d.PoolUsed5hUsd,
-		d.LocalTotal5hUsd,
-		d.MonitorEst5hUsd,
+		local5hForDiag,
+		mon5hForDiag,
 		cap5h,
-		idle5h,
+		rawIdle5h || expired5h,
 		agyVersion,
 	)
 	aw := detectQuotaBurnAnomaly(
 		d.PoolUsedWeeklyUsd,
-		d.LocalTotalWeeklyUsd,
-		d.MonitorEstWeeklyUsd,
+		localWeeklyForDiag,
+		monWeeklyForDiag,
 		capWeekly,
-		idleWeekly,
+		rawIdleWeekly || expiredWeekly,
 		agyVersion,
 	)
 
@@ -3131,7 +3423,7 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 		aw.ExpectedRatio = expectedRatio
 	}
 
-	if a5 == nil && aw == nil && cap5h > 0 && capWeekly > 0 && !idle5h && !idleWeekly && b5h != nil && bWeekly != nil {
+	if a5 == nil && aw == nil && cap5h > 0 && capWeekly > 0 && !rawIdle5h && !rawIdleWeekly && !expired5h && !expiredWeekly && b5h != nil && bWeekly != nil {
 		used5hUsd := 0.0
 		if d.PoolUsed5hUsd != nil {
 			used5hUsd = roundTo(*d.PoolUsed5hUsd, 2)
@@ -3146,6 +3438,7 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 		}
 
 		minExp5h := math.Max(2.00, cap5h*0.02)
+		minExpWeekly := math.Max(4.00, capWeekly*0.01)
 		minExcess5h := roundTo(math.Max(2.00, cap5h*0.015), 2)
 		minExcessWeekly := roundTo(math.Max(2.00, capWeekly*0.015), 2)
 
@@ -3171,13 +3464,78 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 			if d.ImpliedCapWeeklyUsd != nil {
 				cumImpliedWeekly = *d.ImpliedCapWeeklyUsd
 			}
-			triggerSameStart := sameWindowStart && usedFrac5h >= 0.02 && usedFracWeekly >= 0.01 && winRatio > 0 && winRatio < expectedRatio*0.75
-			triggerDelta := d.DeltaRatio5hToWeekly != nil && *d.DeltaRatio5hToWeekly < expectedRatio*0.75
-			triggerCumImplied := expectedWeekly >= math.Max(4.0, capWeekly*0.01) &&
+			triggerSameStart := sameWindowStart &&
+				usedFrac5h >= 0.02 &&
+				usedFracWeekly >= 0.01 &&
+				winRatio > 0 &&
+				winRatio < expectedRatio*0.75
+			if triggerSameStart && expectedWeekly >= minExpWeekly {
+				if ratioWeekly < 1.20 && !(cumImpliedWeekly > 0 && cumImpliedWeekly < capWeekly*0.85) {
+					triggerSameStart = false
+				}
+			}
+			deltaShrinkEvidence := (d.DeltaImpliedCapWeeklyUsd != nil && *d.DeltaImpliedCapWeeklyUsd < capWeekly*0.82) ||
+				(cumImpliedWeekly > 0 && cumImpliedWeekly < capWeekly*0.82) ||
+				(expectedWeekly >= minExpWeekly && ratioWeekly >= 1.25)
+			triggerDelta := d.DeltaRatio5hToWeekly != nil &&
+				*d.DeltaRatio5hToWeekly < expectedRatio*0.75 &&
+				deltaShrinkEvidence
+			triggerCumImplied := expectedWeekly >= minExpWeekly &&
 				usedFracWeekly >= 0.015 &&
 				cumImpliedWeekly > 0 &&
 				cumImpliedWeekly < capWeekly*0.72 &&
 				(ratioWeekly/math.Max(ratio5h, 1.0)) >= 1.35
+
+			// Discount upstream's fraction-symmetric active-session hold (up to +1.2% simultaneously
+			// applied to both 5h and weekly buckets) across the low-utilization band where a +1% hold
+			// compresses 5h/weekly ratios on healthy 4:1 / 3.5:1 accounts.
+			const maxSymmetricHoldFrac = 0.012
+			const holdVulnerableWeeklyMax = 0.037
+			if triggerDelta && deltaEval.hasRawDeltas && deltaEval.duWk < holdVulnerableWeeklyMax {
+				holdDelta := 0.0
+				if deltaEval.de5h >= 0 {
+					excess5h := deltaEval.du5h - deltaEval.de5h/cap5h
+					if excess5h > 0 {
+						holdDelta = math.Min(maxSymmetricHoldFrac, excess5h)
+					}
+				}
+				if holdDelta > 0 {
+					adjDu5h := deltaEval.du5h - holdDelta
+					adjDuWk := deltaEval.duWk - holdDelta
+					if adjDuWk < 0.012 || adjDu5h <= 0 {
+						triggerDelta = false
+					} else if adjDu5h/adjDuWk >= expectedRatio*0.75 {
+						triggerDelta = false
+					} else if deltaEval.deWk >= 2.0 && deltaEval.deWk/adjDuWk >= capWeekly*0.85 {
+						triggerDelta = false
+					}
+				}
+			}
+			if (triggerSameStart || triggerCumImplied) && usedFracWeekly < holdVulnerableWeeklyMax {
+				holdCum := 0.0
+				if expected5h >= 0 {
+					excess5h := usedFrac5h - expected5h/cap5h
+					if excess5h > 0 {
+						holdCum = math.Min(maxSymmetricHoldFrac, excess5h)
+					}
+				}
+				if holdCum > 0 {
+					adjU5h := usedFrac5h - holdCum
+					adjUWk := usedFracWeekly - holdCum
+					if triggerSameStart {
+						if adjUWk < 0.012 || adjU5h <= 0 ||
+							adjU5h/adjUWk >= expectedRatio*0.75 ||
+							(expectedWeekly >= minExpWeekly && expectedWeekly/adjUWk >= capWeekly*0.85) {
+							triggerSameStart = false
+						}
+					}
+					if triggerCumImplied {
+						if adjUWk < 0.012 || expectedWeekly/adjUWk >= capWeekly*0.72 {
+							triggerCumImplied = false
+						}
+					}
+				}
+			}
 
 			if triggerSameStart || triggerDelta || triggerCumImplied {
 				activeRatio := 0.0
@@ -3197,7 +3555,14 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 						bestImpliedWeekly = *d.DeltaImpliedCapWeeklyUsd
 					}
 				} else {
-					if triggerDelta && d.DeltaImpliedCapWeeklyUsd != nil {
+					substantialCumWeekly := usedFracWeekly >= 0.05 && expectedWeekly >= 15.0 && d.ImpliedCapWeeklyUsd != nil
+					if substantialCumWeekly {
+						if triggerDelta && d.DeltaImpliedCapWeeklyUsd != nil && *d.DeltaImpliedCapWeeklyUsd < capWeekly*0.82 {
+							bestImpliedWeekly = *d.DeltaImpliedCapWeeklyUsd
+						} else {
+							bestImpliedWeekly = *d.ImpliedCapWeeklyUsd
+						}
+					} else if triggerDelta && d.DeltaImpliedCapWeeklyUsd != nil && *d.DeltaImpliedCapWeeklyUsd < capWeekly*0.82 {
 						bestImpliedWeekly = *d.DeltaImpliedCapWeeklyUsd
 					} else if d.ImpliedCapWeeklyUsd != nil {
 						bestImpliedWeekly = *d.ImpliedCapWeeklyUsd
@@ -3213,60 +3578,64 @@ func attachQuotaBurnAnomalies(quota *QuotaSnapshot, accountID, agyVersion string
 					bestImpliedWeekly = roundTo(base5h*activeRatio, 1)
 				}
 
-				sev := "warn"
-				if (bestImpliedWeekly > 0 && bestImpliedWeekly < capWeekly*0.55) ||
-					(activeRatio > 0 && activeRatio < expectedRatio*0.55) {
-					sev = "critical"
-				}
-
-				awRatio := 0.0
-				if ratioWeekly > 0 {
-					awRatio = roundTo(ratioWeekly, 2)
-				}
-				if bestImpliedWeekly > 0 && capWeekly > 0 {
-					impliedRatio := roundTo(capWeekly/bestImpliedWeekly, 2)
-					if awRatio < 1.2 || (!sameWindowStart && triggerDelta && impliedRatio > awRatio) {
-						awRatio = impliedRatio
+				// Hard direction gate: never fire weekly_cap_shrink unless implied weekly cap is
+				// genuinely below 85% of nominal capWeekly (prevents contradictory Detail/ImpliedCapUsd).
+				if !(bestImpliedWeekly > 0 && bestImpliedWeekly >= capWeekly*0.85) {
+					sev := "warn"
+					if (bestImpliedWeekly > 0 && bestImpliedWeekly < capWeekly*0.55) ||
+						(activeRatio > 0 && activeRatio < expectedRatio*0.55) {
+						sev = "critical"
 					}
-				} else if activeRatio > 0 && awRatio < 1.2 {
-					awRatio = roundTo(expectedRatio/activeRatio, 2)
-				}
 
-				var parts []string
-				if d.ImpliedCap5hUsd != nil {
-					parts = append(parts, fmt.Sprintf("5h 正常(推算 ~$%.0f)", *d.ImpliedCap5hUsd))
-				} else {
-					parts = append(parts, "5h 正常")
-				}
-				if bestImpliedWeekly > 0 {
-					parts = append(parts, fmt.Sprintf("7d 推算 ~$%.0f / 名义 $%.0f", bestImpliedWeekly, capWeekly))
-				} else {
-					parts = append(parts, fmt.Sprintf("7d 扣额偏快(名义 $%.0f)", capWeekly))
-				}
-				switch {
-				case winRatio > 0 && deltaRatio > 0:
-					parts = append(parts, fmt.Sprintf("5h/7d=%.2fx / 增量 %.2fx vs 预期 %.1fx", winRatio, deltaRatio, expectedRatio))
-				case deltaRatio > 0:
-					parts = append(parts, fmt.Sprintf("增量 5h/7d=%.2fx vs 预期 %.1fx", deltaRatio, expectedRatio))
-				case winRatio > 0:
-					parts = append(parts, fmt.Sprintf("5h/7d=%.2fx vs 预期 %.1fx", winRatio, expectedRatio))
-				}
-				parts = append(parts, "疑似上游缩减周限")
-				detail := strings.Join(parts, "，") + verSuffix
+					awRatio := 0.0
+					if ratioWeekly > 0 {
+						awRatio = roundTo(ratioWeekly, 2)
+					}
+					if bestImpliedWeekly > 0 && capWeekly > 0 {
+						impliedRatio := roundTo(capWeekly/bestImpliedWeekly, 2)
+						if awRatio < 1.2 || (!sameWindowStart && triggerDelta && impliedRatio > awRatio) {
+							awRatio = impliedRatio
+						}
+					} else if activeRatio > 0 && awRatio < 1.2 {
+						awRatio = roundTo(expectedRatio/activeRatio, 2)
+					}
 
-				aw = &QuotaBurnAnomaly{
-					Kind:             "weekly_cap_shrink",
-					Severity:         sev,
-					PoolUsedUsd:      usedWeeklyUsd,
-					ExpectedUsd:      roundTo(expectedWeekly, 2),
-					Ratio:            awRatio,
-					ImpliedCapUsd:    bestImpliedWeekly,
-					NominalCapUsd:    capWeekly,
-					WindowRatio:      winRatio,
-					DeltaWindowRatio: deltaRatio,
-					ExpectedRatio:    expectedRatio,
-					AgyVersion:       agyVersion,
-					Detail:           detail,
+					var parts []string
+					if d.ImpliedCap5hUsd != nil {
+						parts = append(parts, fmt.Sprintf("5h 正常(推算 ~$%.0f)", *d.ImpliedCap5hUsd))
+					} else {
+						parts = append(parts, "5h 正常")
+					}
+					if bestImpliedWeekly > 0 {
+						parts = append(parts, fmt.Sprintf("7d 推算 ~$%.0f / 名义 $%.0f", bestImpliedWeekly, capWeekly))
+					} else {
+						parts = append(parts, fmt.Sprintf("7d 扣额偏快(名义 $%.0f)", capWeekly))
+					}
+					switch {
+					case winRatio > 0 && deltaRatio > 0:
+						parts = append(parts, fmt.Sprintf("5h/7d=%.2fx / 增量 %.2fx vs 预期 %.1fx", winRatio, deltaRatio, expectedRatio))
+					case deltaRatio > 0:
+						parts = append(parts, fmt.Sprintf("增量 5h/7d=%.2fx vs 预期 %.1fx", deltaRatio, expectedRatio))
+					case winRatio > 0:
+						parts = append(parts, fmt.Sprintf("5h/7d=%.2fx vs 预期 %.1fx", winRatio, expectedRatio))
+					}
+					parts = append(parts, "疑似上游缩减周限")
+					detail := strings.Join(parts, "，") + verSuffix
+
+					aw = &QuotaBurnAnomaly{
+						Kind:             "weekly_cap_shrink",
+						Severity:         sev,
+						PoolUsedUsd:      usedWeeklyUsd,
+						ExpectedUsd:      roundTo(expectedWeekly, 2),
+						Ratio:            awRatio,
+						ImpliedCapUsd:    bestImpliedWeekly,
+						NominalCapUsd:    capWeekly,
+						WindowRatio:      winRatio,
+						DeltaWindowRatio: deltaRatio,
+						ExpectedRatio:    expectedRatio,
+						AgyVersion:       agyVersion,
+						Detail:           detail,
+					}
 				}
 			}
 		}

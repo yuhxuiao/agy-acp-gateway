@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -889,6 +890,59 @@ func parseConfigOptionValues(rawRes json.RawMessage) map[string]string {
 	return out
 }
 
+// parseAdvertisedModelCount counts how many models session/new (or session/resume) advertised
+// in configOptions[id=="model"] (counting non-empty options entries, or 1 when currentValue is
+// non-empty) or legacy models.availableModels. Returns 0 when upstream returned no models
+// (e.g. an acp-worker booted during a transient upstream loadCodeAssist 503).
+func parseAdvertisedModelCount(rawRes json.RawMessage) int {
+	if len(rawRes) == 0 {
+		return 0
+	}
+	var parsed struct {
+		ConfigOptions []struct {
+			ID           string `json:"id"`
+			CurrentValue any    `json:"currentValue"`
+			Options      []struct {
+				Value any `json:"value"`
+			} `json:"options"`
+		} `json:"configOptions"`
+		Models *struct {
+			CurrentModelID  string `json:"currentModelId"`
+			AvailableModels []any  `json:"availableModels"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(rawRes, &parsed) != nil {
+		return 0
+	}
+	for _, opt := range parsed.ConfigOptions {
+		if opt.ID != "model" {
+			continue
+		}
+		n := 0
+		for _, item := range opt.Options {
+			if item.Value != nil && strings.TrimSpace(fmt.Sprint(item.Value)) != "" {
+				n++
+			}
+		}
+		if n > 0 {
+			return n
+		}
+		if opt.CurrentValue != nil && strings.TrimSpace(fmt.Sprint(opt.CurrentValue)) != "" {
+			return 1
+		}
+		return 0
+	}
+	if parsed.Models != nil {
+		if len(parsed.Models.AvailableModels) > 0 {
+			return len(parsed.Models.AvailableModels)
+		}
+		if strings.TrimSpace(parsed.Models.CurrentModelID) != "" {
+			return 1
+		}
+	}
+	return 0
+}
+
 func verifyConfigOptionAck(rawRes json.RawMessage, configID, expectedValue string) error {
 	var parsed struct {
 		ConfigOptions []struct {
@@ -925,6 +979,10 @@ func (s *AcpProjectSession) pinSessionConfig(sid string, m *ModelInfo, tier stri
 
 func (s *AcpProjectSession) pinSessionConfigWithInitial(sid string, m *ModelInfo, tier string, initialRaw json.RawMessage) (string, map[string]string, error) {
 	eng := s.engine()
+	var engGen uint64
+	if eng != nil {
+		engGen = eng.CurrentGen()
+	}
 	curOpts := parseConfigOptionValues(initialRaw)
 	if tier == "" {
 		tier = "medium"
@@ -932,6 +990,7 @@ func (s *AcpProjectSession) pinSessionConfigWithInitial(sid string, m *ModelInfo
 	setModel := curOpts == nil || curOpts["model"] != m.ID
 	var applied string
 	var err error
+	modelPinFailed := false
 	if setModel {
 		var ackRaw json.RawMessage
 		ackRaw, err = setAndVerifySessionConfigOptionWithRaw(eng, sid, "model", m.ID, configOptionTimeout)
@@ -939,6 +998,8 @@ func (s *AcpProjectSession) pinSessionConfigWithInitial(sid string, m *ModelInfo
 			// Always replace curOpts with post-model-switch options so stale pre-switch
 			// thought_level values can never cause skipping thought_level after switching models.
 			curOpts = parseConfigOptionValues(ackRaw)
+		} else {
+			modelPinFailed = true
 		}
 	}
 	if err == nil {
@@ -961,9 +1022,6 @@ func (s *AcpProjectSession) pinSessionConfigWithInitial(sid string, m *ModelInfo
 	if err == nil {
 		return applied, curOpts, nil
 	}
-	LogEvent("MODEL_PIN_FAILED", "closing ACP session whose model/tier could not be applied: "+m.ID+"/"+tier, map[string]any{
-		"convKey": s.ConvKey, "sessionId": sid, "model": m.ID, "thoughtLevel": tier, "error": err.Error(),
-	})
 	_ = eng.CloseSession(sid)
 	eng.UnregisterSession(sid)
 	s.mu.Lock()
@@ -972,6 +1030,39 @@ func (s *AcpProjectSession) pinSessionConfigWithInitial(sid string, m *ModelInfo
 		s.syncPhaseLocked()
 	}
 	s.mu.Unlock()
+	if modelPinFailed && parseAdvertisedModelCount(initialRaw) == 0 && isTransientColdStartModelPinErr("model", m.ID, err) {
+		stopped, pending := false, false
+		if se, ok := eng.(*SharedAcpEngine); ok && se != nil {
+			stopped, pending = se.MarkPoisonedForRecycle(engGen, s)
+		} else if eng != nil && eng.IsAlive() {
+			eng.StopEngine()
+			stopped = true
+		}
+		LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ACP engine advertised 0 models and rejected active model %s with -32602; recycling poisoned engine", m.ID), map[string]any{
+			"convKey":      s.ConvKey,
+			"sessionId":    sid,
+			"model":        m.ID,
+			"thoughtLevel": tier,
+			"engineGen":    engGen,
+			"stoppedNow":   stopped,
+			"pendingDrain": pending,
+			"error":        err.Error(),
+		})
+		msg := fmt.Sprintf("ACP engine booted with empty model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); recycling engine, retry shortly", m.ID)
+		return "", nil, &emptyModelCacheBootError{
+			ModelID: m.ID,
+			Tier:    tier,
+			Err:     err,
+			cause: &SoftError{
+				StatusCode: http.StatusServiceUnavailable,
+				ErrorType:  "api_error",
+				Message:    msg,
+			},
+		}
+	}
+	LogEvent("MODEL_PIN_FAILED", "closing ACP session whose model/tier could not be applied: "+m.ID+"/"+tier, map[string]any{
+		"convKey": s.ConvKey, "sessionId": sid, "model": m.ID, "thoughtLevel": tier, "error": err.Error(),
+	})
 	return "", nil, &ModelSwitchError{From: "upstream default", To: m.ID + "/" + tier, Err: err}
 }
 
@@ -1046,6 +1137,31 @@ func (e *ModelSwitchError) Error() string {
 }
 
 func (e *ModelSwitchError) Unwrap() error { return e.Err }
+
+// emptyModelCacheBootError indicates the ACP engine booted with zero advertised models (e.g.
+// after a transient loadCodeAssist 503 during fetchAvailableModels) and rejected an active
+// catalog model with -32602 Unknown model ID. It unwraps to a retryable HTTP 503 *SoftError
+// rather than *ModelSwitchError so callers and the pool scheduler treat it as retryable 503.
+type emptyModelCacheBootError struct {
+	ModelID string
+	Tier    string
+	Err     error
+	cause   *SoftError
+}
+
+func (e *emptyModelCacheBootError) Error() string {
+	if e != nil && e.cause != nil {
+		return e.cause.Error()
+	}
+	return "ACP engine booted with empty model catalog (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); retry shortly"
+}
+
+func (e *emptyModelCacheBootError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
 
 func tierRank(t string) int {
 	switch t {
@@ -1593,6 +1709,7 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 		return false
 	}
 	keepResumeState := (!force ||
+		reason == "acp_poison_recycle" ||
 		strings.HasPrefix(reason, "reap_orphan_parked") ||
 		reason == "parked_tier_degrade" ||
 		reason == "parked_image_handoff" ||
@@ -2395,12 +2512,19 @@ func (s *AcpProjectSession) HandleSessionTextChunk(updType, text string) {
 		canFastCancel := !turn.emittedText && len(turn.thoughtChks) == 0 && len(turn.toolCalls) == 0 && !turn.fastCancelledForBisect && !turn.resolved
 		if text != "" {
 			now := time.Now()
+			if !turn.lastTextAt.IsZero() && now.Before(turn.lastTextAt) {
+				now = turn.lastTextAt
+			}
+			if !turn.lastThoughtAt.IsZero() && !now.After(turn.lastThoughtAt) {
+				now = turn.lastThoughtAt.Add(time.Nanosecond)
+			}
 			if turn.firstChunk.IsZero() {
 				turn.firstChunk = now
 			}
 			if turn.firstTextAt.IsZero() {
 				turn.firstTextAt = now
 			}
+			turn.lastTextAt = now
 			turn.consecutiveHookDenials = 0
 			turn.textChunks = append(turn.textChunks, text)
 		}
@@ -2429,6 +2553,12 @@ func (s *AcpProjectSession) HandleSessionTextChunk(updType, text string) {
 	} else if updType == "agent_thought_chunk" {
 		turn.mu.Lock()
 		now := time.Now()
+		if !turn.lastThoughtAt.IsZero() && now.Before(turn.lastThoughtAt) {
+			now = turn.lastThoughtAt
+		}
+		if !turn.lastTextAt.IsZero() && !now.After(turn.lastTextAt) {
+			now = turn.lastTextAt.Add(time.Nanosecond)
+		}
 		if turn.firstChunk.IsZero() {
 			turn.firstChunk = now
 		}
@@ -2517,7 +2647,8 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 				return nil
 			}
 			var msErr *ModelSwitchError
-			if errors.As(err, &msErr) && !isSessionNotFoundRPCError(err) {
+			var emptyCacheErr *emptyModelCacheBootError
+			if (errors.As(err, &msErr) || errors.As(err, &emptyCacheErr)) && !isSessionNotFoundRPCError(err) {
 				s.mu.Lock()
 				if s.SessionID == "" {
 					s.HibernatedSessionID = hibSid

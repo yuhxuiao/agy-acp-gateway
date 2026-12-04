@@ -1377,6 +1377,7 @@ func (gs *GatewayServer) enforceWorkerCapWithLimit(exclude *AcpProjectSession, a
 func (gs *GatewayServer) reapIdleWorkers() {
 	gs.prepareBinarySwitch()
 	gs.prepareAgentModeSwitch()
+	gs.preparePoisonedEngineRecycle(nil)
 	now := time.Now()
 	eng := gs.engine()
 	anyBusy := eng.IsBooting()
@@ -1498,15 +1499,17 @@ func (gs *GatewayServer) reapIdleWorkers() {
 		shouldStop := false
 		var switching bool
 		var modeSwitching bool
+		var poisonRecycling bool
 		if !zeroLive {
 			gs.engineIdleSinceNs.Store(0)
 		} else {
 			switching = acpBinarySwitchPendingOn(eng)
 			if se, ok := eng.(*SharedAcpEngine); ok && se != nil {
 				modeSwitching = se.ModeSwitchPending() && !se.hasPendingRPCs() && !se.hasSessionListeners()
+				poisonRecycling = se.RecyclePending() && !se.hasPendingRPCs() && !se.hasSessionListeners()
 			}
 			grace := effectiveEngineIdleGrace()
-			if switching || modeSwitching || grace <= 0 {
+			if switching || modeSwitching || poisonRecycling || grace <= 0 {
 				shouldStop = true
 			} else {
 				nowNs := now.UnixNano()
@@ -1531,10 +1534,14 @@ func (gs *GatewayServer) reapIdleWorkers() {
 				})
 				publishEngineInfo()
 			}
+			if poisonRecycling {
+				LogEvent("ENGINE_POISON_RECYCLED", "Stopped drained poisoned ACP engine; next request starts fresh generation", nil)
+				publishEngineInfo()
+			}
 			if switching {
 				LogEvent("ACP_BINARY_SWITCHED", "Stopped the engine for a new agy binary; the next request starts it", eng.BinaryInfo())
 				publishEngineInfo()
-			} else if !modeSwitching {
+			} else if !modeSwitching && !poisonRecycling {
 				LogEvent("ACP_ENGINE_IDLE_STOP", "Stopped shared agy-acp-900k engine (0 active sessions, 0 MB Go child RAM)", nil)
 			}
 		}

@@ -962,6 +962,7 @@ type mediaRelayManager struct {
 	inFlight      int
 	transitioning bool
 	idleTimer     *time.Timer
+	poisonedGen   uint64
 }
 
 var GlobalMediaRelay = newMediaRelayManager()
@@ -972,6 +973,28 @@ func newMediaRelayManager() *mediaRelayManager {
 	}
 	m.cond = sync.NewCond(&m.mu)
 	return m
+}
+
+func (m *mediaRelayManager) poisonedLocked() bool {
+	if m == nil || m.eng == nil || m.poisonedGen == 0 {
+		return false
+	}
+	if !m.eng.IsAlive() || m.eng.CurrentGen() != m.poisonedGen {
+		m.poisonedGen = 0
+		return false
+	}
+	return true
+}
+
+func (m *mediaRelayManager) markPoisoned(gen uint64) {
+	if m == nil || m.eng == nil || gen == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.eng.IsAlive() && m.eng.CurrentGen() == gen {
+		m.poisonedGen = gen
+	}
+	m.mu.Unlock()
 }
 
 func (m *mediaRelayManager) binaryChangedLocked() bool {
@@ -1008,7 +1031,7 @@ func (m *mediaRelayManager) acquire() (*SharedAcpEngine, func(), error) {
 	}
 	m.mu.Lock()
 	for {
-		for m.transitioning {
+		for m.transitioning || (m.inFlight > 0 && m.poisonedLocked()) {
 			m.cond.Wait()
 		}
 		if err := circuitError(); err != nil {
@@ -1021,19 +1044,23 @@ func (m *mediaRelayManager) acquire() (*SharedAcpEngine, func(), error) {
 		}
 		binChanged := m.binaryChangedLocked()
 		modeChanged := !binChanged && m.modeChangedLocked()
-		if m.inFlight == 0 && (binChanged || modeChanged) {
+		poisoned := !binChanged && !modeChanged && m.poisonedLocked()
+		if m.inFlight == 0 && (binChanged || modeChanged || poisoned) {
 			m.transitioning = true
 			eng := m.eng
 			m.mu.Unlock()
 			if binChanged {
 				LogEvent("ACP_MEDIARELAY_BINARY_SWITCH", "Restarting ws-media engine for updated agy binary", nil)
-			} else {
+			} else if modeChanged {
 				LogEvent("ACP_MEDIARELAY_MODE_SWITCH", "Restarting ws-media engine for updated agent mode", map[string]any{
 					"agentMode": effectiveAgyAgentMode(),
 				})
+			} else {
+				LogEvent("ACP_MEDIARELAY_POISON_RECYCLE", "Restarting poisoned ws-media engine after empty model catalog boot", nil)
 			}
 			eng.StopEngine()
 			m.mu.Lock()
+			m.poisonedGen = 0
 			m.transitioning = false
 			m.cond.Broadcast()
 			continue
@@ -1060,7 +1087,8 @@ func (m *mediaRelayManager) release() {
 	if m.inFlight == 0 {
 		binChanged := !m.transitioning && m.binaryChangedLocked()
 		modeChanged := !m.transitioning && !binChanged && m.modeChangedLocked()
-		if binChanged || modeChanged {
+		poisoned := !m.transitioning && !binChanged && !modeChanged && m.poisonedLocked()
+		if binChanged || modeChanged || poisoned {
 			if m.idleTimer != nil {
 				m.idleTimer.Stop()
 				m.idleTimer = nil
@@ -1071,15 +1099,18 @@ func (m *mediaRelayManager) release() {
 			eng.StopEngine()
 			if binChanged {
 				LogEvent("ACP_MEDIARELAY_BINARY_SWITCH", "Stopped drained ws-media engine for new agy binary", nil)
-			} else {
+			} else if modeChanged {
 				if strings.TrimSpace(PureApiHome) != "" {
 					_, _ = ensureMediaRelayHomeForMode(PureApiHome, effectiveMediaRelayHomeMode())
 				}
 				LogEvent("ACP_MEDIARELAY_MODE_SWITCH", "Stopped drained ws-media engine for updated agent mode", map[string]any{
 					"agentMode": effectiveAgyAgentMode(),
 				})
+			} else {
+				LogEvent("ACP_MEDIARELAY_POISON_RECYCLE", "Stopped drained poisoned ws-media engine after empty model catalog boot", nil)
 			}
 			m.mu.Lock()
+			m.poisonedGen = 0
 			m.transitioning = false
 			m.cond.Broadcast()
 			m.mu.Unlock()
@@ -1100,6 +1131,7 @@ func (m *mediaRelayManager) release() {
 					_, _ = ensureMediaRelayHomeForMode(PureApiHome, effectiveMediaRelayHomeMode())
 				}
 				m.mu.Lock()
+				m.poisonedGen = 0
 				m.transitioning = false
 				m.cond.Broadcast()
 				m.mu.Unlock()
@@ -1110,6 +1142,7 @@ func (m *mediaRelayManager) release() {
 			}
 			m.idleTimer = time.AfterFunc(ttl, m.StopIfIdle)
 		}
+		m.cond.Broadcast()
 	}
 	m.mu.Unlock()
 }
@@ -2089,6 +2122,7 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 		return TurnResult{}, err
 	}
 	defer releaseEng()
+	engGen := eng.CurrentGen()
 
 	mediaMode := eng.ActiveAgentMode()
 	newParams := map[string]any{
@@ -2174,6 +2208,28 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 	if curOpts == nil || curOpts["model"] != sel.Model.ID {
 		ackRaw, errM := setAndVerifySessionConfigOptionWithRaw(eng, sid, "model", sel.Model.ID, configOptionTimeout)
 		if errM != nil {
+			if parseAdvertisedModelCount(rawNew) == 0 && isTransientColdStartModelPinErr("model", sel.Model.ID, errM) {
+				GlobalMediaRelay.markPoisoned(engGen)
+				LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ws-media ACP engine advertised 0 models and rejected active model %s with -32602; recycling poisoned auxiliary engine", sel.Model.ID), map[string]any{
+					"sessionId":    sid,
+					"model":        sel.Model.ID,
+					"thoughtLevel": appliedTier,
+					"engineGen":    engGen,
+					"auxiliary":    MediaRelayAgentName,
+					"error":        errM.Error(),
+				})
+				msg := fmt.Sprintf("ws-media ACP engine booted with empty model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); recycling engine, retry shortly", sel.Model.ID)
+				return TurnResult{}, &emptyModelCacheBootError{
+					ModelID: sel.Model.ID,
+					Tier:    appliedTier,
+					Err:     errM,
+					cause: &SoftError{
+						StatusCode: http.StatusServiceUnavailable,
+						ErrorType:  "api_error",
+						Message:    msg,
+					},
+				}
+			}
 			return TurnResult{}, &ModelSwitchError{From: "ws-media default", To: sel.Model.ID, Err: errM}
 		}
 		curOpts = parseConfigOptionValues(ackRaw)

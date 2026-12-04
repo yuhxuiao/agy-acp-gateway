@@ -2861,6 +2861,7 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 				firstThoughtAt := curTurn.firstThoughtAt
 				lastThoughtAt := curTurn.lastThoughtAt
 				firstTextAt := curTurn.firstTextAt
+				lastTextAt := curTurn.lastTextAt
 				hasToolCalls := len(curTurn.toolCalls) > 0
 				curTurn.mu.Unlock()
 				if resolved {
@@ -2878,8 +2879,16 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 						wakeCap:   wakeCap,
 					}
 				}
-				if !firstThoughtAt.IsZero() && firstTextAt.IsZero() && !hasToolCalls {
-					thoughtSince := lastThoughtAt
+				latestThoughtAt := lastThoughtAt
+				if firstThoughtAt.After(latestThoughtAt) {
+					latestThoughtAt = firstThoughtAt
+				}
+				latestTextAt := lastTextAt
+				if firstTextAt.After(latestTextAt) {
+					latestTextAt = firstTextAt
+				}
+				if !latestThoughtAt.IsZero() && (latestTextAt.IsZero() || latestThoughtAt.After(latestTextAt)) && !hasToolCalls {
+					thoughtSince := latestThoughtAt
 					if thoughtSince.Before(firstAt) {
 						thoughtSince = firstAt
 					}
@@ -2891,8 +2900,8 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 					}
 				}
 				streamSince := firstAt
-				if firstTextAt.After(streamSince) {
-					streamSince = firstTextAt
+				if latestTextAt.After(streamSince) {
+					streamSince = latestTextAt
 				}
 				return promptIdlePhase{
 					timeout:   streamIdleTO,
@@ -3936,13 +3945,13 @@ func (s *AcpProjectSession) applyParkedResumeModelSelection(sel *ModelSelection)
 }
 
 func triggerPendingAgentModeDrain(s *AcpProjectSession) {
-	if GlobalEngine == nil || !GlobalEngine.ModeSwitchPending() {
+	if GlobalEngine == nil || (!GlobalEngine.ModeSwitchPending() && !GlobalEngine.RecyclePending()) {
 		return
 	}
 	go func() {
 		if s != nil {
 			// RunTurn's caller (gateway_pool.go) releases turnClaimed right after RunTurn returns;
-			// wait briefly for that defer so prepareAgentModeSwitch sees IsAvailableForNewTurn()==true.
+			// wait briefly for that defer so prepareAgentModeSwitch / StopIfPoisoned sees idle state.
 			deadline := time.Now().Add(50 * time.Millisecond)
 			for {
 				s.mu.Lock()
@@ -3954,10 +3963,18 @@ func triggerPendingAgentModeDrain(s *AcpProjectSession) {
 				time.Sleep(1 * time.Millisecond)
 			}
 		}
-		if gs := activeGatewayPool.Load(); gs != nil {
-			gs.prepareAgentModeSwitch()
+		if GlobalEngine.ModeSwitchPending() {
+			if gs := activeGatewayPool.Load(); gs != nil {
+				gs.prepareAgentModeSwitch()
+			}
+			_, _ = GlobalEngine.StopIfAgentModeChanged()
 		}
-		_, _ = GlobalEngine.StopIfAgentModeChanged()
+		if GlobalEngine.RecyclePending() {
+			if gs := activeGatewayPool.Load(); gs != nil {
+				gs.preparePoisonedEngineRecycle(nil)
+			}
+			_, _ = GlobalEngine.StopIfPoisoned()
+		}
 	}()
 }
 
@@ -4732,6 +4749,23 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 			gs.prepareAgentModeSwitch()
 		}
 		_, _ = se.stopIfAgentModeChangedExcluding(s)
+	}
+	if se, ok := s.engine().(*SharedAcpEngine); ok && se != nil && se.RecyclePending() {
+		s.mu.Lock()
+		canHibernateForPoison := s.SessionID != "" && !s.PromptInFlight && len(s.ParkedCalls) == 0 && len(s.RelayedCalls) == 0
+		prevPoisonSid := s.SessionID
+		s.mu.Unlock()
+		if canHibernateForPoison && s.HibernateWorker("acp_poison_recycle", true) {
+			LogEvent("ENGINE_POISON_RECYCLE_SESSION_HIBERNATE", "Hibernated non-parked warm session at turn start to drain poisoned ACP engine recycle", map[string]any{
+				"convKey":   s.ConvKey,
+				"sessionId": prevPoisonSid,
+				"engineGen": se.CurrentGen(),
+			})
+		}
+		if gs := activeGatewayPool.Load(); gs != nil && gs.engine() == se {
+			gs.preparePoisonedEngineRecycle(s)
+		}
+		_, _ = se.stopIfPoisonedExcluding(s)
 	}
 	trsCheck := extractToolResultsFromMessages(messages)
 	// Decide rollover before booting/resuming or touching the model:

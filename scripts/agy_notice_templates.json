@@ -8,6 +8,8 @@
   "ERROR\"`: Execution terminated due to an error.",
   "Our servers are experiencing high traffic right now, please try again in a minute.",
   "Step was interrupted due to server shutdown",
+  "Step was interrupted due to server shutdown.",
+  "Temporary network error while exchanging authorization code. Please try again.",
   "The stream was interrupted.",
   "The stream was interrupted. Please continue the task you were working on.",
   "There was a network issue connecting to the server, please try again.",

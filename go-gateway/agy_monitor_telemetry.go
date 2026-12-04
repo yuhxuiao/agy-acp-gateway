@@ -59,12 +59,15 @@ const (
 )
 
 type agyMonitorRetainedSummary struct {
-	logDir    string
-	updatedAt time.Time
-	has5h     bool
-	sum5h     agyMonitorWindowSummary
-	hasWeekly bool
-	sumWeekly agyMonitorWindowSummary
+	logDir       string
+	updatedAt    time.Time
+	has5h        bool
+	sum5h        agyMonitorWindowSummary
+	sum5hAtQuota agyMonitorWindowSummary
+	hasWeekly    bool
+	sumWeekly    agyMonitorWindowSummary
+	sumWkAtQuota agyMonitorWindowSummary
+	hasAtQuota   bool
 }
 
 var (
@@ -642,28 +645,39 @@ func collectAgyMonitorEventsNonBlocking(logDir string, now time.Time, loc *time.
 	return cached
 }
 
-func summarizeAgyMonitorEvents(events []agyMonitorEvent, hasValidReset bool, startSec int64, idle bool, readUnix int64) agyMonitorWindowSummary {
-	var sum agyMonitorWindowSummary
+func summarizeAgyMonitorEvents(events []agyMonitorEvent, hasValidReset bool, effectiveStart, hardFloor int64, idle bool, readUnix int64) (live agyMonitorWindowSummary, atQuota agyMonitorWindowSummary) {
+	minTs := effectiveStart - quotaWindowStartSkewSec
+	if hardFloor > minTs {
+		minTs = hardFloor
+	}
 	for _, ev := range events {
 		inWin := false
 		if idle {
 			inWin = readUnix > 0 && ev.TsSec > readUnix
 		} else if hasValidReset {
-			inWin = ev.TsSec >= startSec-quotaWindowStartSkewSec
+			inWin = ev.TsSec >= minTs
 		} else {
-			inWin = ev.TsSec >= startSec
+			inWin = ev.TsSec >= effectiveStart
 		}
 		if !inWin {
 			continue
 		}
-		sum.Calls++
+		live.Calls++
 		if ev.Escalated {
-			sum.Escalated++
+			live.Escalated++
 		}
-		sum.EstUsd += ev.CostUsd
+		live.EstUsd += ev.CostUsd
+		if readUnix <= 0 || ev.TsSec <= readUnix+quotaStepUpperSkewSec {
+			atQuota.Calls++
+			if ev.Escalated {
+				atQuota.Escalated++
+			}
+			atQuota.EstUsd += ev.CostUsd
+		}
 	}
-	sum.EstUsd = roundTo(sum.EstUsd, 2)
-	return sum
+	live.EstUsd = roundTo(live.EstUsd, 2)
+	atQuota.EstUsd = roundTo(atQuota.EstUsd, 2)
+	return live, atQuota
 }
 
 // evaluateStickyEscalationFromEvents checks parsed monitor telemetry events for >=3
@@ -741,18 +755,27 @@ func attachAgyMonitorQuotaDeduction(quota *QuotaSnapshot, logDir string, now tim
 					quota.Deduction.MonitorCalls5h = ret.sum5h.Calls
 					quota.Deduction.MonitorEscalated5h = ret.sum5h.Escalated
 					quota.Deduction.MonitorEst5hUsd = ret.sum5h.EstUsd
+					if ret.hasAtQuota {
+						quota.Deduction.monitorEst5hAtQuotaUsd = ret.sum5hAtQuota.EstUsd
+						quota.Deduction.hasMonitorAtQuota = true
+					}
 				}
 				if bWeekly != nil && ret.hasWeekly {
 					quota.Deduction.MonitorCallsWeekly = ret.sumWeekly.Calls
 					quota.Deduction.MonitorEscalatedWeekly = ret.sumWeekly.Escalated
 					quota.Deduction.MonitorEstWeeklyUsd = ret.sumWeekly.EstUsd
+					if ret.hasAtQuota {
+						quota.Deduction.monitorEstWeeklyAtQuotaUsd = ret.sumWkAtQuota.EstUsd
+						quota.Deduction.hasMonitorAtQuota = true
+					}
 				}
 			}
 		}
 		return
 	}
+	acctScope := currentProcessAccountID()
 	if isChildAccountWorker() || !isMonitorTripWatcherRunning() {
-		evaluateStickyEscalationFromEvents(currentProcessAccountID(), events, now)
+		evaluateStickyEscalationFromEvents(acctScope, events, now)
 	}
 
 	nowSec := now.Unix()
@@ -761,29 +784,40 @@ func attachAgyMonitorQuotaDeduction(quota *QuotaSnapshot, logDir string, now tim
 		readUnix = rt.Unix()
 	}
 	ret := agyMonitorRetainedSummary{
-		logDir:    logDir,
-		updatedAt: now,
+		logDir:     logDir,
+		updatedAt:  now,
+		hasAtQuota: readUnix > 0,
 	}
 	if b5h != nil {
-		start5hSec := windowStartUnix(b5h, nowSec, 5*3600)
 		idle5h := quotaWindowIdle(b5h, quota.UpdatedAt, 5*time.Hour)
-		s5 := summarizeAgyMonitorEvents(events, hasValidBucketResetTime(b5h), start5hSec, idle5h, readUnix)
+		start5hSec, hardFloor5h := resolveEffectiveWindowStart(acctScope, "gemini", "5h", b5h, nowSec, 5*3600, readUnix, idle5h)
+		s5, s5AtQuota := summarizeAgyMonitorEvents(events, hasValidBucketResetTime(b5h), start5hSec, hardFloor5h, idle5h, readUnix)
 		quota.Deduction.MonitorCalls5h = s5.Calls
 		quota.Deduction.MonitorEscalated5h = s5.Escalated
 		quota.Deduction.MonitorEst5hUsd = s5.EstUsd
+		if readUnix > 0 {
+			quota.Deduction.monitorEst5hAtQuotaUsd = s5AtQuota.EstUsd
+			quota.Deduction.hasMonitorAtQuota = true
+		}
 		ret.has5h = true
 		ret.sum5h = s5
-		SyncMonitorBudgetFromQuota(currentProcessAccountID(), quota, now)
+		ret.sum5hAtQuota = s5AtQuota
+		SyncMonitorBudgetFromQuota(acctScope, quota, now)
 	}
 	if bWeekly != nil {
-		startWeeklySec := windowStartUnix(bWeekly, nowSec, 7*86400)
 		idleWeekly := quotaWindowIdle(bWeekly, quota.UpdatedAt, 7*24*time.Hour)
-		sw := summarizeAgyMonitorEvents(events, hasValidBucketResetTime(bWeekly), startWeeklySec, idleWeekly, readUnix)
+		startWeeklySec, hardFloorWeekly := resolveEffectiveWindowStart(acctScope, "gemini", "weekly", bWeekly, nowSec, 7*86400, readUnix, idleWeekly)
+		sw, swAtQuota := summarizeAgyMonitorEvents(events, hasValidBucketResetTime(bWeekly), startWeeklySec, hardFloorWeekly, idleWeekly, readUnix)
 		quota.Deduction.MonitorCallsWeekly = sw.Calls
 		quota.Deduction.MonitorEscalatedWeekly = sw.Escalated
 		quota.Deduction.MonitorEstWeeklyUsd = sw.EstUsd
+		if readUnix > 0 {
+			quota.Deduction.monitorEstWeeklyAtQuotaUsd = swAtQuota.EstUsd
+			quota.Deduction.hasMonitorAtQuota = true
+		}
 		ret.hasWeekly = true
 		ret.sumWeekly = sw
+		ret.sumWkAtQuota = swAtQuota
 	}
 	agyMonitorCacheMu.Lock()
 	agyMonitorSummaryCache = ret

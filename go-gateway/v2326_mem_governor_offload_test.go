@@ -1027,7 +1027,9 @@ func TestV2326_P1_1_GlobalAdmitFIFOFairnessImageGenGuardAndChildTimeoutFallback(
 	p2, _ := strconv.Atoi(u2.Port())
 
 	amChild := NewAccountManager()
-	amChild.setPrimaryGatewayForTest(NewGatewayServerWithDeps(newV2322CloseTrackEngine(nil), &StateStore{}))
+	gsChild := NewGatewayServerWithDeps(newV2322CloseTrackEngine(nil), &StateStore{})
+	defer gsChild.Close()
+	amChild.setPrimaryGatewayForTest(gsChild)
 	amChild.workers = map[string]*accountWorkerProc{
 		"child-snap": {dashPort: p1},
 	}

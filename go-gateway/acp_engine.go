@@ -312,6 +312,7 @@ type SharedAcpEngine struct {
 	stdinCloser       io.Closer
 	stdinMu           sync.Mutex
 	gen               atomic.Uint64
+	poisonedGen       atomic.Uint64
 	nextID            atomic.Int64
 	pending           sync.Map // int64 -> chan rpcResult
 	sessionListeners  sync.Map // sessionId -> acp.SessionListener
@@ -554,6 +555,134 @@ func (e *SharedAcpEngine) WaitModeSwitchIdle() {
 	}
 	e.modeStopMu.Lock()
 	e.modeStopMu.Unlock()
+}
+
+// RecyclePending reports whether the live primary engine generation was flagged for recycle
+// (e.g. after booting with zero advertised models during a transient upstream loadCodeAssist 503).
+func (e *SharedAcpEngine) RecyclePending() bool {
+	if e == nil || e.auxiliary {
+		return false
+	}
+	pg := e.poisonedGen.Load()
+	if pg == 0 || pg != e.gen.Load() {
+		return false
+	}
+	e.mu.Lock()
+	alive := e.cmd != nil && e.cmd.Process != nil
+	e.mu.Unlock()
+	return alive
+}
+
+func gatewayHasOtherActiveSessionsForRecycle(gs *GatewayServer, exclude *AcpProjectSession) bool {
+	if gs == nil {
+		return false
+	}
+	if gs.activeProbeWorkers.Load() > 0 {
+		return true
+	}
+	gs.mu.RLock()
+	defer gs.mu.RUnlock()
+	for _, s := range gs.sessions {
+		if s == exclude {
+			// The failing caller has already closed/unregistered its failed sid and is returning an
+			// error; ignore its transient spawning/IsBusy/turnClaimed flags so an otherwise idle
+			// poisoned engine recycles immediately.
+			s.mu.Lock()
+			busy := s.SessionID != "" || s.PromptInFlight
+			s.mu.Unlock()
+			if busy {
+				return true
+			}
+			continue
+		}
+		s.mu.Lock()
+		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight
+		s.mu.Unlock()
+		if busy {
+			return true
+		}
+	}
+	return false
+}
+
+// StopIfPoisoned stops the primary engine if its current generation was flagged for recycle
+// and no active session listeners, pending RPCs, in-flight prompts, or busy/spawning sessions
+// remain on it; otherwise returns pending=true so it stops automatically once active work drains.
+func (e *SharedAcpEngine) StopIfPoisoned() (stopped bool, pending bool) {
+	return e.stopIfPoisonedExcluding(nil)
+}
+
+func (e *SharedAcpEngine) stopIfPoisonedExcluding(exclude *AcpProjectSession) (stopped bool, pending bool) {
+	if e == nil || e.auxiliary {
+		return false, false
+	}
+	e.modeStopMu.Lock()
+	defer e.modeStopMu.Unlock()
+	pg := e.poisonedGen.Load()
+	if pg == 0 || pg != e.gen.Load() {
+		return false, false
+	}
+	e.mu.Lock()
+	alive := e.cmd != nil && e.cmd.Process != nil
+	booting := e.booting
+	stopping := e.stopping
+	e.mu.Unlock()
+	if !alive {
+		e.poisonedGen.CompareAndSwap(pg, 0)
+		return false, false
+	}
+	if booting || stopping || e.hasSessionListeners() || e.hasPendingRPCs() || promptsInFlightCount() > 0 {
+		return false, true
+	}
+	if gs := activeGatewayPool.Load(); gs != nil && gs.engine() == e {
+		gs.workerAdmitMu.Lock()
+		if !e.RecyclePending() {
+			gs.workerAdmitMu.Unlock()
+			return false, false
+		}
+		if e.IsBooting() || e.hasSessionListeners() || e.hasPendingRPCs() || promptsInFlightCount() > 0 || gatewayHasOtherActiveSessionsForRecycle(gs, exclude) {
+			gs.workerAdmitMu.Unlock()
+			return false, true
+		}
+		e.StopEngine()
+		gs.workerAdmitMu.Unlock()
+	} else {
+		e.StopEngine()
+	}
+	publishEngineInfo()
+	return true, false
+}
+
+// MarkPoisonedForRecycle flags the specified engine generation (or the current generation when
+// gen == 0) for safe recycle and attempts an immediate idle stop, ignoring exclude's transient
+// spawn flags.
+func (e *SharedAcpEngine) MarkPoisonedForRecycle(gen uint64, exclude *AcpProjectSession) (stopped bool, pending bool) {
+	if e == nil || e.auxiliary {
+		return false, false
+	}
+	curGen := e.gen.Load()
+	if curGen == 0 {
+		return false, false
+	}
+	if gen == 0 {
+		gen = curGen
+	}
+	if gen != curGen {
+		return false, false
+	}
+	e.poisonedGen.Store(gen)
+	if gs := activeGatewayPool.Load(); gs != nil && gs.engine() == e {
+		gs.preparePoisonedEngineRecycle(exclude)
+	}
+	stopped, pending = e.stopIfPoisonedExcluding(exclude)
+	if !stopped && !pending {
+		// preparePoisonedEngineRecycle's UnregisterSession drain goroutine (or a concurrent drainer)
+		// may have already stopped this poisoned generation.
+		if !e.IsAlive() || e.gen.Load() != gen {
+			return true, false
+		}
+	}
+	return stopped, pending
 }
 
 func (e *SharedAcpEngine) IsBooting() bool {
@@ -808,6 +937,7 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	}
 
 	myGen := e.gen.Add(1)
+	e.poisonedGen.Store(0)
 	e.mu.Lock()
 	e.cmd = cmd
 	e.startedBin = resolvedBin
@@ -887,6 +1017,7 @@ func (e *SharedAcpEngine) StopEngine() {
 	e.stoppingAgentMode = prevMode
 	cmd, done, stdinCloser := e.cmd, e.exitDone, e.stdinCloser
 	e.cmd, e.startedBin, e.startedHome, e.startedAgentMode, e.stdin, e.stdinCloser, e.replyCh = nil, "", "", "", nil, nil, nil
+	e.poisonedGen.Store(0)
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
@@ -1389,10 +1520,16 @@ func (e *SharedAcpEngine) UnregisterSession(sid string) {
 		return
 	}
 	e.sessionListeners.Delete(sid)
-	if !e.auxiliary && !e.hasSessionListeners() && !e.hasPendingRPCs() && promptsInFlightCount() == 0 && e.ModeSwitchPending() {
-		go func() {
-			_, _ = e.StopIfAgentModeChanged()
-		}()
+	if !e.auxiliary && !e.hasSessionListeners() && !e.hasPendingRPCs() && promptsInFlightCount() == 0 {
+		if e.ModeSwitchPending() {
+			go func() {
+				_, _ = e.StopIfAgentModeChanged()
+			}()
+		} else if e.RecyclePending() {
+			go func() {
+				_, _ = e.StopIfPoisoned()
+			}()
+		}
 	}
 }
 
@@ -1878,6 +2015,7 @@ type activeTurnState struct {
 	firstThoughtAt         time.Time
 	lastThoughtAt          time.Time
 	firstTextAt            time.Time
+	lastTextAt             time.Time
 	textChunks             []string
 	thoughtChks            []string
 	noticeHold             string // text that may still be (part of) an agy status line

@@ -174,6 +174,7 @@ type imageGenManager struct {
 	engineStartedAt   time.Time
 	consecutiveErrors int
 	engineGen         uint64
+	poisonedGen       uint64
 }
 
 var GlobalImageGen = newImageGenManager()
@@ -242,7 +243,24 @@ func (m *imageGenManager) binaryChangedLocked(resolvedBin string) bool {
 	return false
 }
 
+func (m *imageGenManager) markPoisoned(gen uint64) {
+	if m == nil || m.eng == nil || gen == 0 {
+		return
+	}
+	m.mu.Lock()
+	if m.eng.IsAlive() && m.eng.CurrentGen() == gen {
+		m.poisonedGen = gen
+	}
+	m.mu.Unlock()
+}
+
 func (m *imageGenManager) shouldRecycleLocked() (bool, string) {
+	if m.poisonedGen != 0 {
+		if m.eng != nil && m.eng.IsAlive() && m.eng.CurrentGen() == m.poisonedGen {
+			return true, "empty_model_cache_poison"
+		}
+		m.poisonedGen = 0
+	}
 	if imageGenMaxGenerations > 0 && m.genCount >= imageGenMaxGenerations {
 		return true, "gen_count"
 	}
@@ -345,6 +363,7 @@ func (m *imageGenManager) stopEngineLocked(logCat, logMsg string, logMeta map[st
 	m.engineStartedAt = time.Time{}
 	m.consecutiveErrors = 0
 	m.engineGen = 0
+	m.poisonedGen = 0
 	m.transitioning = false
 	m.broadcastLocked()
 	m.mu.Unlock()
@@ -713,6 +732,15 @@ type imageGenError struct {
 func (e *imageGenError) Error() string { return e.Message }
 
 func classifyImageGenError(rpcErr error, toolErrors []string, agentText string) *imageGenError {
+	var emptyCacheErr *emptyModelCacheBootError
+	if rpcErr != nil && errors.As(rpcErr, &emptyCacheErr) && emptyCacheErr != nil {
+		return &imageGenError{
+			StatusCode: http.StatusServiceUnavailable,
+			ErrType:    "api_error",
+			ErrCode:    "engine_empty_model_cache_recycle",
+			Message:    redactSecretsInString(emptyCacheErr.Error()),
+		}
+	}
 	var se *SoftError
 	if rpcErr != nil && errors.As(rpcErr, &se) && se != nil && se.ErrorType == "tos_circuit_breaker" {
 		msg := strings.TrimSpace(redactSecretsInString(se.Message))
@@ -1165,6 +1193,7 @@ func (m *imageGenManager) generateOne(ctx context.Context, prompt, imageName, as
 	defer func() {
 		release(genOK)
 	}()
+	engGen := eng.CurrentGen()
 
 	rawNew, err := eng.RPC("session/new", map[string]any{
 		"cwd":        DefaultCwd,
@@ -1209,6 +1238,28 @@ func (m *imageGenManager) generateOne(ctx context.Context, prompt, imageName, as
 	if curOpts == nil || curOpts["model"] != imageGenOuterModel {
 		ackRaw, errM := setAndVerifySessionConfigOptionWithRaw(eng, sid, "model", imageGenOuterModel, configOptionTimeout)
 		if errM != nil {
+			if parseAdvertisedModelCount(rawNew) == 0 && isTransientColdStartModelPinErr("model", imageGenOuterModel, errM) {
+				m.markPoisoned(engGen)
+				LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ws-imagegen ACP engine advertised 0 models and rejected active model %s with -32602; recycling poisoned auxiliary engine", imageGenOuterModel), map[string]any{
+					"sessionId":    sid,
+					"model":        imageGenOuterModel,
+					"thoughtLevel": imageGenOuterTier,
+					"engineGen":    engGen,
+					"auxiliary":    ImageGenAgentName,
+					"error":        errM.Error(),
+				})
+				msg := fmt.Sprintf("ws-imagegen ACP engine booted with empty model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); recycling engine, retry shortly", imageGenOuterModel)
+				return generatedImageResult{}, classifyImageGenError(&emptyModelCacheBootError{
+					ModelID: imageGenOuterModel,
+					Tier:    imageGenOuterTier,
+					Err:     errM,
+					cause: &SoftError{
+						StatusCode: http.StatusServiceUnavailable,
+						ErrorType:  "api_error",
+						Message:    msg,
+					},
+				}, nil, "")
+			}
 			return generatedImageResult{}, classifyImageGenError(errM, nil, "")
 		}
 		curOpts = parseConfigOptionValues(ackRaw)
