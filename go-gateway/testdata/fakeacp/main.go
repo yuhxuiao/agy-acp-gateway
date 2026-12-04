@@ -1322,6 +1322,92 @@ func main() {
 					case <-time.After(300 * time.Millisecond):
 					}
 				}
+				if strings.Contains(txt, "[FAKE_PREAMBLE_SLOW_TOOL_300MS]") && tNum == 1 {
+					curModel, curTier := sessModelAndTier(sess)
+					convDir := resolveFakeConvDir(os.Args[1:])
+					sendUpdate(sess.ID, map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"content":       map[string]any{"type": "text", "text": "Planning large file writes..."},
+					})
+					sendUpdate(sess.ID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "I will now write the requested files.\n"},
+					})
+					if !sleepCancellable(300*time.Millisecond, cCh) {
+						send(rpcMsg{
+							JSONRPC: "2.0",
+							ID:      reqID,
+							Result:  map[string]any{"stopReason": "cancelled"},
+						})
+						return
+					}
+					mcpName := findMcpTool(sess, "Write")
+					toolArgs := map[string]any{"path": "out.txt", "content": "hello from slow tool"}
+					if !strings.HasPrefix(mcpName, "ws_Write_") && !strings.HasPrefix(mcpName, "dsh_Write_") {
+						mcpName = findMcpTool(sess, "Bash")
+						toolArgs = map[string]any{"command": "echo PREAMBLE_SLOW_TOOL_OK"}
+					}
+					bridgePrefix := "mcp_ws-bridge_"
+					if strings.HasPrefix(mcpName, "dsh_") {
+						bridgePrefix = "mcp_dsh-bridge_"
+					}
+					argsBytes, _ := json.Marshal(toolArgs)
+					gen1 := resolveTurnTelemetry(curModel, curTier, txt, 240, 2048, 40, 12)
+					gen1.ThoughtText = "Planning large file writes..."
+					gen1.ReplyText = "I will now write the requested files.\n"
+					gen1.ToolCalls = []fakeToolProposal{{
+						ID:          "call_preamble_slow_1",
+						RawToolName: bridgePrefix + mcpName,
+						ArgsJSON:    string(argsBytes),
+					}}
+					_ = appendSessionGeneration(convDir, sess.ID, gen1)
+					emitUsageUpdate(sess.ID, curModel, gen1.InTok, gen1.CrTok)
+
+					res := callMcp(sess, "tools/call", map[string]any{
+						"name":      mcpName,
+						"arguments": toolArgs,
+					})
+					var toolOut string
+					var isErr bool
+					if res != nil {
+						isErr, _ = res["isError"].(bool)
+						if arr, ok := res["content"].([]any); ok && len(arr) > 0 {
+							if cm, ok := arr[0].(map[string]any); ok {
+								toolOut, _ = cm["text"].(string)
+							}
+						}
+					}
+					if isErr && (strings.Contains(strings.ToLower(toolOut), "cancelled") || strings.Contains(strings.ToLower(toolOut), "hibernated")) {
+						send(rpcMsg{
+							JSONRPC: "2.0",
+							ID:      reqID,
+							Result:  map[string]any{"stopReason": "cancelled"},
+						})
+						return
+					}
+					finalReply := "PREAMBLE_TOOL_DONE:" + toolOut
+					sendUpdate(sess.ID, map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": finalReply},
+					})
+					gen2 := resolveTurnTelemetry(curModel, curTier, txt, 320, 4096, 24, 0)
+					gen2.ReplyText = finalReply
+					_ = appendSessionGeneration(convDir, sess.ID, gen2)
+					emitUsageUpdate(sess.ID, curModel, gen2.InTok, gen2.CrTok)
+					send(rpcMsg{
+						JSONRPC: "2.0",
+						ID:      reqID,
+						Result: map[string]any{
+							"stopReason": "end_turn",
+							"usage": map[string]any{
+								"inputTokens":      gen2.InTok,
+								"outputTokens":     gen2.OutTok,
+								"cachedReadTokens": gen2.CrTok,
+							},
+						},
+					})
+					return
+				}
 				if strings.Contains(txt, "[FAKE_TOOL_CALL]") && tNum == 1 {
 					curModel, curTier := sessModelAndTier(sess)
 					convDir := resolveFakeConvDir(os.Args[1:])

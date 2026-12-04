@@ -1822,9 +1822,10 @@ var (
 	// #1762), thought-only silence (default 480s so silent large functionCall JSON generation does not
 	// false-positive stream_idle), and post-chunk stream idle (default 180s to catch mid-stream/post-reply
 	// SSE hangs #1914/#1916). Parked tool waits stay governed by PromptIdleTimeout / parked TTL.
-	PromptFirstChunkTimeout  = bootSnap.PromptFirstChunkTimeout
-	PromptThoughtIdleTimeout = bootSnap.PromptThoughtIdleTimeout
-	PromptStreamIdleTimeout  = bootSnap.PromptStreamIdleTimeout
+	PromptFirstChunkTimeout     = bootSnap.PromptFirstChunkTimeout
+	PromptThoughtIdleTimeout    = bootSnap.PromptThoughtIdleTimeout
+	PromptStreamIdleTimeout     = bootSnap.PromptStreamIdleTimeout
+	PromptToolStreamIdleTimeout = bootSnap.PromptToolStreamIdleTimeout
 	// P3-7: Abort runaway carriage-return ('\r') delta loops (#1849) past 4096 consecutive bytes.
 	RunawayCRMaxConsecutive = parseNonNegIntEnv("AGY_RUNAWAY_CR_MAX_CONSECUTIVE", 4096)
 	// P3-2 (#1882/#1877): Fast-abort blind unexpected EOF / keep-alive retry loops on first-turn/probe.
@@ -1861,6 +1862,20 @@ func effectivePromptPhaseTimeouts(idleTO time.Duration) (firstChunkTO, thoughtId
 		thoughtIdleTO = idleTO
 	}
 	return firstChunkTO, thoughtIdleTO, streamIdleTO
+}
+
+func effectivePromptToolStreamIdleTimeout(idleTO, thoughtIdleTO, streamIdleTO time.Duration) time.Duration {
+	toolStreamIdleTO := PromptToolStreamIdleTimeout
+	if toolStreamIdleTO <= 0 {
+		toolStreamIdleTO = thoughtIdleTO
+		if streamIdleTO > toolStreamIdleTO {
+			toolStreamIdleTO = streamIdleTO
+		}
+	}
+	if idleTO > 0 && toolStreamIdleTO > idleTO {
+		toolStreamIdleTO = idleTO
+	}
+	return toolStreamIdleTO
 }
 
 func effectiveRunawayCRMaxConsecutive() int {
@@ -2724,6 +2739,8 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 	allowEOFFast := isProbe || (contDepth == 0 && s.MessageCount == 0)
 	codec := s.Codec
 	turn := newActiveTurnStateWithCodec(onDelta, releaseSem, codec)
+	meta := turnDetachMetaFromContext(ctx)
+	turn.suppressToolStreamIdle = contDepth > 0 || isStandaloneCompactionFromContext(ctx) || (meta != nil && (meta.isCompactionReq || meta.isStandaloneCompaction))
 	s.attachTurnHardeningHooks(turn, sid)
 	if isProbe || allowFast || allowEOFFast {
 		turn.onRetryNotice = func(attempt int, detail string) {
@@ -2830,7 +2847,13 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 			maxDur = idleTO
 		}
 		firstChunkTO, thoughtIdleTO, streamIdleTO := effectivePromptPhaseTimeouts(idleTO)
-		wakeCap := min(streamIdleTO, firstChunkTO, thoughtIdleTO)
+		toolStreamIdleTO := effectivePromptToolStreamIdleTimeout(idleTO, thoughtIdleTO, streamIdleTO)
+		wakeCap := time.Duration(0)
+		for _, d := range []time.Duration{streamIdleTO, firstChunkTO, thoughtIdleTO, toolStreamIdleTO} {
+			if d > 0 && (wakeCap <= 0 || d < wakeCap) {
+				wakeCap = d
+			}
+		}
 		outboundPromptBlocks := promptBlocks
 		if s.activeEngineAgentMode() == AgentModeDefault {
 			outboundPromptBlocks = escapeAcpPromptBlocksForDefaultAgent(promptBlocks)
@@ -2846,6 +2869,7 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 				s.mu.Lock()
 				curTurn := s.activeTurn
 				hasParked := len(s.ParkedCalls) > 0 || len(s.RelayedCalls) > 0
+				hasSessionTools := len(s.ToolsCatalog) > 0 && s.activeTurnToolChoice.Mode != "none"
 				s.mu.Unlock()
 				if hasParked || curTurn == nil {
 					return promptIdlePhase{
@@ -2863,6 +2887,7 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 				firstTextAt := curTurn.firstTextAt
 				lastTextAt := curTurn.lastTextAt
 				hasToolCalls := len(curTurn.toolCalls) > 0
+				suppressToolIdle := curTurn.suppressToolStreamIdle || curTurn.consecutiveHookDenials > 0
 				curTurn.mu.Unlock()
 				if resolved {
 					return promptIdlePhase{
@@ -2902,6 +2927,14 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 				streamSince := firstAt
 				if latestTextAt.After(streamSince) {
 					streamSince = latestTextAt
+				}
+				if hasSessionTools && !suppressToolIdle && !hasToolCalls {
+					return promptIdlePhase{
+						timeout:   toolStreamIdleTO,
+						phaseName: "tool_stream_idle",
+						since:     streamSince,
+						wakeCap:   wakeCap,
+					}
 				}
 				return promptIdlePhase{
 					timeout:   streamIdleTO,
@@ -3666,6 +3699,7 @@ func (s *AcpProjectSession) resumeParkedTurnInternal(ctx context.Context, matche
 		}
 	}
 	turn := newActiveTurnStateWithCodec(onDelta, releaseSem, codec)
+	turn.suppressToolStreamIdle = isCompactionReq || isStandaloneCompactionFromContext(ctx) || (meta != nil && (meta.isCompactionReq || meta.isStandaloneCompaction))
 	s.attachTurnHardeningHooks(turn, sid)
 	turn.setStartAllStepIdx(s.readMaxSessionAllStepIdx(sid))
 	var lateCalls []ToolCallItem
@@ -5739,7 +5773,7 @@ func (s *AcpProjectSession) consumeToolCatalogLocked(newCat []ToolDef) (notice s
 		}
 	}
 	refOld := s.ToolsCatalog
-	if len(refOld) == 0 {
+	if refOld == nil {
 		refOld = s.InitialToolsCatalog
 	}
 	notice, added, removed, changed = buildToolDeltaNotice(refOld, aligned, s.DeclaredMcpTools)

@@ -36,6 +36,8 @@ type Snapshot struct {
 	PromptFirstChunkTimeout      time.Duration
 	PromptThoughtIdleTimeout     time.Duration
 	PromptStreamIdleTimeout      time.Duration
+	PromptToolStreamIdleTimeout  time.Duration
+	PromptToolStreamIdleEnvSet   bool
 	IdleWorkerTtl                time.Duration
 	ParkedTtl                    time.Duration
 	ParkedTtlEnvSet              bool
@@ -420,6 +422,10 @@ func LoadFromEnv() *Snapshot {
 	}
 	thoughtIdleSec := EnvInt("AGY_PROMPT_THOUGHT_IDLE_TIMEOUT_SEC", defaultThoughtSec)
 	streamIdleSec := EnvInt("AGY_PROMPT_STREAM_IDLE_TIMEOUT_SEC", 180)
+	toolStreamIdleSec, toolStreamIdleSet := envIntWithSet("AGY_PROMPT_TOOL_STREAM_IDLE_TIMEOUT_SEC", 0)
+	if toolStreamIdleSec < 0 {
+		toolStreamIdleSec = 0
+	}
 	childGwMemEnvSet := strings.TrimSpace(os.Getenv("AGY_CHILD_GATEWAY_GOMEMLIMIT")) != ""
 	const (
 		defaultMediaRelayMaxBytes = 20 * 1024 * 1024
@@ -467,6 +473,8 @@ func LoadFromEnv() *Snapshot {
 		PromptFirstChunkTimeout:      time.Duration(firstChunkSec) * time.Second,
 		PromptThoughtIdleTimeout:     time.Duration(thoughtIdleSec) * time.Second,
 		PromptStreamIdleTimeout:      time.Duration(streamIdleSec) * time.Second,
+		PromptToolStreamIdleTimeout:  time.Duration(toolStreamIdleSec) * time.Second,
+		PromptToolStreamIdleEnvSet:   toolStreamIdleSet && toolStreamIdleSec > 0,
 		IdleWorkerTtl:                time.Duration(EnvInt("AGY_IDLE_WORKER_TTL_SEC", 180)) * time.Second,
 		ParkedTtl:                    parkedDur,
 		ParkedTtlEnvSet:              parkedSec > 0,

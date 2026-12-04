@@ -2047,6 +2047,7 @@ type activeTurnState struct {
 	consecutiveHookDenials int             // consecutive PreToolUse hook denials in this turn
 	hookLoopAborted        bool            // true once BUILTIN_TOOL_LOOP_ABORTED fired on this turn
 	seenHookDeniedCallIDs  map[string]bool // deduplicates multiple tool_call_update frames per denied call
+	suppressToolStreamIdle bool            // true on compaction/AUTO_CONTINUE turns that must stay on stream_idle
 	onFailedCancel         func(visibleTextLen int)
 	failedCancelOnce       sync.Once
 	midLine                bool // the streamed text currently ends inside a line

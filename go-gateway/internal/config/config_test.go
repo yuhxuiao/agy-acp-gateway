@@ -115,3 +115,47 @@ func TestPromptSplitAndThoughtIdleTimeoutDefaultsAndOverrides(t *testing.T) {
 			explicitSnap.PromptFirstChunkTimeout, explicitSnap.PromptThoughtIdleTimeout, explicitSnap.PromptStreamIdleTimeout)
 	}
 }
+
+func TestPromptToolStreamIdleTimeoutSentinelAndParsing(t *testing.T) {
+	t.Cleanup(func() { Reload() })
+
+	// Default unset: 0 sentinel so runtime dynamically inherits effective thoughtIdleTO.
+	t.Setenv("AGY_PROMPT_TOOL_STREAM_IDLE_TIMEOUT_SEC", "")
+	defSnap := Reload()
+	if defSnap.PromptToolStreamIdleTimeout != 0 || defSnap.PromptToolStreamIdleEnvSet {
+		t.Fatalf("expected unset sentinel (0, false), got dur=%v envSet=%v",
+			defSnap.PromptToolStreamIdleTimeout, defSnap.PromptToolStreamIdleEnvSet)
+	}
+
+	// Explicit positive override.
+	t.Setenv("AGY_PROMPT_TOOL_STREAM_IDLE_TIMEOUT_SEC", "420")
+	posSnap := Reload()
+	if posSnap.PromptToolStreamIdleTimeout != 420*time.Second || !posSnap.PromptToolStreamIdleEnvSet {
+		t.Fatalf("expected (420s, true), got dur=%v envSet=%v",
+			posSnap.PromptToolStreamIdleTimeout, posSnap.PromptToolStreamIdleEnvSet)
+	}
+
+	// Explicit 0 stays unset sentinel.
+	t.Setenv("AGY_PROMPT_TOOL_STREAM_IDLE_TIMEOUT_SEC", "0")
+	zeroSnap := Reload()
+	if zeroSnap.PromptToolStreamIdleTimeout != 0 || zeroSnap.PromptToolStreamIdleEnvSet {
+		t.Fatalf("expected 0 sentinel (0, false), got dur=%v envSet=%v",
+			zeroSnap.PromptToolStreamIdleTimeout, zeroSnap.PromptToolStreamIdleEnvSet)
+	}
+
+	// Negative value clamps to 0 sentinel.
+	t.Setenv("AGY_PROMPT_TOOL_STREAM_IDLE_TIMEOUT_SEC", "-60")
+	negSnap := Reload()
+	if negSnap.PromptToolStreamIdleTimeout != 0 || negSnap.PromptToolStreamIdleEnvSet {
+		t.Fatalf("expected negative clamped to (0, false), got dur=%v envSet=%v",
+			negSnap.PromptToolStreamIdleTimeout, negSnap.PromptToolStreamIdleEnvSet)
+	}
+
+	// Non-numeric falls back to 0 sentinel.
+	t.Setenv("AGY_PROMPT_TOOL_STREAM_IDLE_TIMEOUT_SEC", "invalid")
+	badSnap := Reload()
+	if badSnap.PromptToolStreamIdleTimeout != 0 || badSnap.PromptToolStreamIdleEnvSet {
+		t.Fatalf("expected invalid parsed as (0, false), got dur=%v envSet=%v",
+			badSnap.PromptToolStreamIdleTimeout, badSnap.PromptToolStreamIdleEnvSet)
+	}
+}

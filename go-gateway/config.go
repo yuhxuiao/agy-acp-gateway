@@ -557,6 +557,7 @@ func initConfig() {
 	PromptFirstChunkTimeout = s.PromptFirstChunkTimeout
 	PromptThoughtIdleTimeout = s.PromptThoughtIdleTimeout
 	PromptStreamIdleTimeout = s.PromptStreamIdleTimeout
+	PromptToolStreamIdleTimeout = s.PromptToolStreamIdleTimeout
 	IdleWorkerTtl = s.IdleWorkerTtl
 	ParkedTtl = s.ParkedTtl
 	MaxToolRelays = s.MaxToolRelays
