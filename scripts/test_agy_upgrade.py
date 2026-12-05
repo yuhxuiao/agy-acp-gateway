@@ -1200,6 +1200,8 @@ class UpgradeGateTests(unittest.TestCase):
             omit_symlink_call=False,
             unrecognized_order=False,
             with_elf_headers=False,
+            use_impl_sym=False,
+            drop_check_target_call=False,
         ):
             ro_off = 0x200
             ro_va = 0x400200 if with_elf_headers else (text_va - text_off + ro_off)
@@ -1222,12 +1224,14 @@ class UpgradeGateTests(unittest.TestCase):
                 buf[off:off + len(raw_bytes)] = raw_bytes
             lit_vas = {k: ro_va + (off - ro_off) for k, off in lits.items()}
 
+            check_sym = g5.SYM_CHECK_SINGLE_TARGET_ONCE_IMPL if use_impl_sym else g5.SYM_CHECK_SINGLE_TARGET_ONCE
             sym_order = [
                 g5.SYM_PERMISSION_GRANTS_FOR,
                 g5.SYM_POPULATE_PERMISSION_CONFIG,
                 g5.SYM_APPLY_SETTINGS,
                 g5.SYM_SETTINGS_PERMISSION_GRANTS,
-                g5.SYM_CHECK_SINGLE_TARGET_ONCE,
+                g5.SYM_CHECK_SINGLE_TARGET,
+                check_sym,
                 g5.SYM_LOOKUP_EFFECTIVE_GRANT,
                 g5.SYM_GET_HARDCODED_GRANTS,
                 g5.SYM_NEW_PM_WITH_CONV_GRANTS,
@@ -1300,7 +1304,9 @@ class UpgradeGateTests(unittest.TestCase):
             if not drop_provider_call:
                 emit_call(g5.SYM_SETTINGS_PERMISSION_GRANTS, 32, g5.SYM_PERMISSION_GRANTS_FOR)
 
-            # 3. checkSingleTargetOnce order
+            # 3. Single-target checker order (checkSingleTargetOnce or checkSingleTarget -> checkSingleTargetOnceImpl)
+            if use_impl_sym and not drop_check_target_call:
+                emit_call(g5.SYM_CHECK_SINGLE_TARGET, 12, check_sym)
             if not unrecognized_order:
                 if mode == "direct_hardcoded":
                     first, second = (
@@ -1308,8 +1314,8 @@ class UpgradeGateTests(unittest.TestCase):
                         if flip_order
                         else (g5.SYM_LOOKUP_EFFECTIVE_GRANT, g5.SYM_GET_HARDCODED_GRANTS)
                     )
-                    emit_call(g5.SYM_CHECK_SINGLE_TARGET_ONCE, 12, first)
-                    emit_call(g5.SYM_CHECK_SINGLE_TARGET_ONCE, 40, second)
+                    emit_call(check_sym, 12, first)
+                    emit_call(check_sym, 40, second)
                 else:
                     emit_call(g5.SYM_LOOKUP_EFFECTIVE_GRANT, 8, g5.SYM_STORE_LOOKUP_EFFECTIVE)
                     emit_call(g5.SYM_NEW_PM_WITH_CONV_GRANTS, 8, g5.SYM_GET_HARDCODED_GRANTS)
@@ -1320,11 +1326,11 @@ class UpgradeGateTests(unittest.TestCase):
                         else (g5.SYM_LOOKUP_EFFECTIVE_GRANT, g5.SYM_STORE_LOOKUP_DEFAULT)
                     )
                     if flip_is_file_allowed:
-                        emit_call(g5.SYM_CHECK_SINGLE_TARGET_ONCE, 4, g5.SYM_IS_FILE_PATH_ALLOWED)
-                    emit_call(g5.SYM_CHECK_SINGLE_TARGET_ONCE, 16, first)
-                    emit_call(g5.SYM_CHECK_SINGLE_TARGET_ONCE, 44, second)
+                        emit_call(check_sym, 4, g5.SYM_IS_FILE_PATH_ALLOWED)
+                    emit_call(check_sym, 16, first)
+                    emit_call(check_sym, 44, second)
                     if not flip_is_file_allowed:
-                        emit_call(g5.SYM_CHECK_SINGLE_TARGET_ONCE, 64, g5.SYM_IS_FILE_PATH_ALLOWED)
+                        emit_call(check_sym, 64, g5.SYM_IS_FILE_PATH_ALLOWED)
 
             # 4. ReadFileTool.RequiredPermissions
             if not stub_read_file_perms:
@@ -1356,22 +1362,40 @@ class UpgradeGateTests(unittest.TestCase):
             )
             return buf, fake_up
 
-        # 1. Positive matrix: x86-64 & arm64 x (direct_hardcoded & grant_store_defaults) + real ELF64 segment mapping
+        # 1. Positive matrix: x86-64 & arm64 x (direct_hardcoded & grant_store_defaults) x (once & onceImpl) + real ELF64 segment mapping
         for arch_name in ("x86-64", "arm64"):
             for mode in ("direct_hardcoded", "grant_store_defaults"):
-                with self.subTest(arch=arch_name, mode=mode):
-                    buf, fake_up = make_synthetic_g5(arch_name, mode=mode, with_elf_headers=(mode == "grant_store_defaults"))
-                    res = g5.inspect_binary_data(buf, up=fake_up)
-                    self.assertTrue(res["ok"], f"expected ok=True, got errors={res['errors']}")
-                    self.assertEqual(res["errors"], [])
-                    self.assertEqual(res["arch"], arch_name)
-                    self.assertEqual(res["checks"]["check_single_target_order"]["mode"], mode)
+                for use_impl_sym in (False, True):
+                    with self.subTest(arch=arch_name, mode=mode, use_impl_sym=use_impl_sym):
+                        buf, fake_up = make_synthetic_g5(
+                            arch_name,
+                            mode=mode,
+                            with_elf_headers=(mode == "grant_store_defaults"),
+                            use_impl_sym=use_impl_sym,
+                        )
+                        res = g5.inspect_binary_data(buf, up=fake_up)
+                        self.assertTrue(res["ok"], f"expected ok=True, got errors={res['errors']}")
+                        self.assertEqual(res["errors"], [])
+                        self.assertEqual(res["arch"], arch_name)
+                        chk = res["checks"]["check_single_target_order"]
+                        self.assertEqual(chk["mode"], mode)
+                        self.assertEqual(
+                            chk["check_symbol"],
+                            g5.SYM_CHECK_SINGLE_TARGET_ONCE_IMPL if use_impl_sym else g5.SYM_CHECK_SINGLE_TARGET_ONCE,
+                        )
+                        if use_impl_sym:
+                            self.assertTrue(chk.get("check_caller_offsets"))
 
         # 2. Negative tests: every regression MUST fail closed!
         neg_cases = [
             ("missing_permission_grants_for", {"drop_sym": g5.SYM_PERMISSION_GRANTS_FOR}, "permission_grants_for"),
             ("missing_apply_settings", {"drop_sym": g5.SYM_APPLY_SETTINGS}, "apply_settings_strict"),
             ("missing_check_single_target", {"drop_sym": g5.SYM_CHECK_SINGLE_TARGET_ONCE}, "check_single_target_order"),
+            ("missing_check_single_target_impl", {"use_impl_sym": True, "drop_sym": g5.SYM_CHECK_SINGLE_TARGET_ONCE_IMPL}, "check_single_target_order"),
+            ("impl_missing_caller_sym", {"use_impl_sym": True, "drop_sym": g5.SYM_CHECK_SINGLE_TARGET}, "check_single_target_order"),
+            ("impl_unwired_caller", {"use_impl_sym": True, "drop_check_target_call": True}, "check_single_target_order"),
+            ("impl_flipped_order_store", {"use_impl_sym": True, "mode": "grant_store_defaults", "flip_order": True}, "check_single_target_order"),
+            ("impl_flipped_is_file_allowed", {"use_impl_sym": True, "mode": "grant_store_defaults", "flip_is_file_allowed": True}, "check_single_target_order"),
             ("missing_lookup_effective", {"drop_sym": g5.SYM_LOOKUP_EFFECTIVE_GRANT}, "check_single_target_order"),
             ("missing_read_file_perms", {"drop_sym": g5.SYM_READ_FILE_REQUIRED_PERMS}, "read_file_required_permissions"),
             ("missing_resolve_tool_perm", {"drop_sym": g5.SYM_RESOLVE_TOOL_PERMISSION}, "acp_permission_prompt_path"),

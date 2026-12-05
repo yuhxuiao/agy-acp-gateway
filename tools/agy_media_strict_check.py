@@ -20,10 +20,12 @@ Verified invariants (fail-closed):
      - `server.(*settingsProvider).PermissionGrants` exists, handles `"strict"`,
        and directly calls `backend.PermissionGrantsFor`.
   3. `check_single_target_order`:
-     - `permissions.(*permissionManager).checkSingleTargetOnce`,
+     - `permissions.(*permissionManager).checkSingleTargetOnce` (agy <= 1.5.23)
+       OR `permissions.(*permissionManager).checkSingleTargetOnceImpl` wired from
+       `permissions.(*permissionManager).checkSingleTarget` (agy >= 1.5.24),
        `permissions.(*permissionManager).lookupEffectiveGrant`, and
        `permissions.getHardcodedGrants` all exist.
-     - Inside `checkSingleTargetOnce`, EVERY direct call to
+     - Inside the resolved single-target checker, EVERY direct call to
        `lookupEffectiveGrant` occurs at a strictly lower address (BEFORE) any
        fallback grant lookup:
          * `agy <= 1.5.16` (`direct_hardcoded`): direct call to
@@ -32,11 +34,10 @@ Verified invariants (fail-closed):
            `permissions.NewPermissionManagerWithConversationGrants` calls
            `permissions.getHardcodedGrants` before `permissions.NewPermissionGrantStore`,
            `lookupEffectiveGrant` calls `permissions.(*PermissionGrantStore).LookupEffective`,
-           and `checkSingleTargetOnce` calls `lookupEffectiveGrant` strictly
+           and the checker calls `lookupEffectiveGrant` strictly
            before `permissions.(*PermissionGrantStore).LookupDefault`.
        Additionally, if `permissions.(*permissionManager).isFilePathAllowed` is
-       called inside `checkSingleTargetOnce`, `lookupEffectiveGrant` must also
-       precede it.
+       called inside the checker, `lookupEffectiveGrant` must also precede it.
   4. `read_file_required_permissions`:
      - `tools.(*ReadFileTool).RequiredPermissions` exists (non-stub), references
        `"read_file"`, and enforces symlink resolution via `fs.ResolveSymlink`
@@ -66,13 +67,15 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = os.path.normpath(os.path.join(HERE, "..", "third_party", "agy-context-unlock", "agy-patch.py"))
 
-SPEC_VERSION = 1
+SPEC_VERSION = 2
 
 SYM_PERMISSION_GRANTS_FOR = "backend.PermissionGrantsFor"
 SYM_POPULATE_PERMISSION_CONFIG = "backend.(*ServerBackend).populatePermissionConfig"
 SYM_APPLY_SETTINGS = "server.(*Server).applySettings"
 SYM_SETTINGS_PERMISSION_GRANTS = "server.(*settingsProvider).PermissionGrants"
+SYM_CHECK_SINGLE_TARGET = "permissions.(*permissionManager).checkSingleTarget"
 SYM_CHECK_SINGLE_TARGET_ONCE = "permissions.(*permissionManager).checkSingleTargetOnce"
+SYM_CHECK_SINGLE_TARGET_ONCE_IMPL = "permissions.(*permissionManager).checkSingleTargetOnceImpl"
 SYM_LOOKUP_EFFECTIVE_GRANT = "permissions.(*permissionManager).lookupEffectiveGrant"
 SYM_GET_HARDCODED_GRANTS = "permissions.getHardcodedGrants"
 SYM_NEW_PM_WITH_CONV_GRANTS = "permissions.NewPermissionManagerWithConversationGrants"
@@ -468,29 +471,51 @@ def inspect_binary_data(data, up=None):
                 },
             )
 
-    # 3. checkSingleTargetOnce evaluates lookupEffectiveGrant strictly BEFORE hardcoded/default allow grants.
+    # 3. Single-target checker evaluates lookupEffectiveGrant strictly BEFORE hardcoded/default allow grants.
+    #    agy <= 1.5.23: permissions.(*permissionManager).checkSingleTargetOnce
+    #    agy >= 1.5.24: permissions.(*permissionManager).checkSingleTarget -> checkSingleTargetOnceImpl
+    check_sym = None
+    check_caller_offs = []
+    if SYM_CHECK_SINGLE_TARGET_ONCE in funcs:
+        check_sym = SYM_CHECK_SINGLE_TARGET_ONCE
+    elif SYM_CHECK_SINGLE_TARGET_ONCE_IMPL in funcs:
+        check_sym = SYM_CHECK_SINGLE_TARGET_ONCE_IMPL
+
     missing_order_syms = [
-        s for s in (SYM_CHECK_SINGLE_TARGET_ONCE, SYM_LOOKUP_EFFECTIVE_GRANT, SYM_GET_HARDCODED_GRANTS)
+        s for s in (SYM_LOOKUP_EFFECTIVE_GRANT, SYM_GET_HARDCODED_GRANTS)
         if s not in funcs
     ]
+    if check_sym is None:
+        missing_order_syms.insert(0, f"{SYM_CHECK_SINGLE_TARGET_ONCE} (or {SYM_CHECK_SINGLE_TARGET_ONCE_IMPL})")
+    elif check_sym == SYM_CHECK_SINGLE_TARGET_ONCE_IMPL and SYM_CHECK_SINGLE_TARGET not in funcs:
+        missing_order_syms.insert(0, SYM_CHECK_SINGLE_TARGET)
+
     if missing_order_syms:
         fail("check_single_target_order", f"missing symbol(s): {', '.join(missing_order_syms)}")
     else:
-        chk_eo, _ = funcs[SYM_CHECK_SINGLE_TARGET_ONCE]
+        if check_sym == SYM_CHECK_SINGLE_TARGET_ONCE_IMPL:
+            check_caller_offs = calls(SYM_CHECK_SINGLE_TARGET, SYM_CHECK_SINGLE_TARGET_ONCE_IMPL)
+        chk_eo, _ = funcs[check_sym]
         chk_va = text_va + chk_eo
-        eff_offs = calls(SYM_CHECK_SINGLE_TARGET_ONCE, SYM_LOOKUP_EFFECTIVE_GRANT)
-        hc_offs = calls(SYM_CHECK_SINGLE_TARGET_ONCE, SYM_GET_HARDCODED_GRANTS)
-        def_offs = calls(SYM_CHECK_SINGLE_TARGET_ONCE, SYM_STORE_LOOKUP_DEFAULT)
-        fpa_offs = calls(SYM_CHECK_SINGLE_TARGET_ONCE, SYM_IS_FILE_PATH_ALLOWED)
+        eff_offs = calls(check_sym, SYM_LOOKUP_EFFECTIVE_GRANT)
+        hc_offs = calls(check_sym, SYM_GET_HARDCODED_GRANTS)
+        def_offs = calls(check_sym, SYM_STORE_LOOKUP_DEFAULT)
+        fpa_offs = calls(check_sym, SYM_IS_FILE_PATH_ALLOWED)
 
-        if not eff_offs:
+        if check_sym == SYM_CHECK_SINGLE_TARGET_ONCE_IMPL and not check_caller_offs:
             fail(
                 "check_single_target_order",
-                f"{SYM_CHECK_SINGLE_TARGET_ONCE} does not call {SYM_LOOKUP_EFFECTIVE_GRANT}",
-                {"va": hex(chk_va)},
+                f"{SYM_CHECK_SINGLE_TARGET} does not call {SYM_CHECK_SINGLE_TARGET_ONCE_IMPL}",
+                {"check_symbol": check_sym, "va": hex(chk_va)},
+            )
+        elif not eff_offs:
+            fail(
+                "check_single_target_order",
+                f"{check_sym} does not call {SYM_LOOKUP_EFFECTIVE_GRANT}",
+                {"check_symbol": check_sym, "va": hex(chk_va)},
             )
         elif hc_offs:
-            # Architecture A (agy <= 1.5.16): direct lookupEffectiveGrant < getHardcodedGrants inside checkSingleTargetOnce
+            # Architecture A (agy <= 1.5.16): direct lookupEffectiveGrant < getHardcodedGrants inside checker
             if max(eff_offs) >= min(hc_offs):
                 fail(
                     "check_single_target_order",
@@ -498,6 +523,7 @@ def inspect_binary_data(data, up=None):
                     f"is NOT before getHardcodedGrants ({hex(chk_va + min(hc_offs))})",
                     {
                         "mode": "direct_hardcoded",
+                        "check_symbol": check_sym,
                         "lookup_effective_vas": [hex(chk_va + o) for o in eff_offs],
                         "hardcoded_grants_vas": [hex(chk_va + o) for o in hc_offs],
                     },
@@ -507,30 +533,34 @@ def inspect_binary_data(data, up=None):
                     "check_single_target_order",
                     f"call order regression: lookupEffectiveGrant ({hex(chk_va + max(eff_offs))}) "
                     f"is NOT before LookupDefault ({hex(chk_va + min(def_offs))})",
-                    {"mode": "direct_hardcoded"},
+                    {"mode": "direct_hardcoded", "check_symbol": check_sym},
                 )
             elif fpa_offs and max(eff_offs) >= min(fpa_offs):
                 fail(
                     "check_single_target_order",
                     f"call order regression: lookupEffectiveGrant ({hex(chk_va + max(eff_offs))}) "
                     f"is NOT before isFilePathAllowed ({hex(chk_va + min(fpa_offs))})",
-                    {"mode": "direct_hardcoded"},
+                    {"mode": "direct_hardcoded", "check_symbol": check_sym},
                 )
             else:
+                extra = {
+                    "mode": "direct_hardcoded",
+                    "check_symbol": check_sym,
+                    "check_va": hex(chk_va),
+                    "lookup_effective_vas": [hex(chk_va + o) for o in eff_offs],
+                    "hardcoded_grants_vas": [hex(chk_va + o) for o in hc_offs],
+                    "is_file_path_allowed_vas": [hex(chk_va + o) for o in fpa_offs],
+                }
+                if check_caller_offs:
+                    extra["check_caller_offsets"] = [hex(o) for o in check_caller_offs]
                 ok(
                     "check_single_target_order",
                     f"lookupEffectiveGrant ({hex(chk_va + eff_offs[0])}) precedes getHardcodedGrants ({hex(chk_va + hc_offs[0])})",
-                    {
-                        "mode": "direct_hardcoded",
-                        "check_va": hex(chk_va),
-                        "lookup_effective_vas": [hex(chk_va + o) for o in eff_offs],
-                        "hardcoded_grants_vas": [hex(chk_va + o) for o in hc_offs],
-                        "is_file_path_allowed_vas": [hex(chk_va + o) for o in fpa_offs],
-                    },
+                    extra,
                 )
         elif def_offs:
             # Architecture B (agy >= 1.5.18): getHardcodedGrants loaded into PermissionGrantStore defaults;
-            # checkSingleTargetOnce calls lookupEffectiveGrant (-> LookupEffective) BEFORE LookupDefault.
+            # single-target checker calls lookupEffectiveGrant (-> LookupEffective) BEFORE LookupDefault.
             store_eff_calls = calls(SYM_LOOKUP_EFFECTIVE_GRANT, SYM_STORE_LOOKUP_EFFECTIVE)
             init_hc_calls = calls(SYM_NEW_PM_WITH_CONV_GRANTS, SYM_GET_HARDCODED_GRANTS)
             init_store_calls = calls(SYM_NEW_PM_WITH_CONV_GRANTS, SYM_NEW_GRANT_STORE)
@@ -538,13 +568,13 @@ def inspect_binary_data(data, up=None):
                 fail(
                     "check_single_target_order",
                     f"{SYM_LOOKUP_EFFECTIVE_GRANT} does not call {SYM_STORE_LOOKUP_EFFECTIVE}",
-                    {"mode": "grant_store_defaults"},
+                    {"mode": "grant_store_defaults", "check_symbol": check_sym},
                 )
             elif not init_hc_calls or not init_store_calls or max(init_hc_calls) >= min(init_store_calls):
                 fail(
                     "check_single_target_order",
                     f"{SYM_NEW_PM_WITH_CONV_GRANTS} does not pass {SYM_GET_HARDCODED_GRANTS} into {SYM_NEW_GRANT_STORE}",
-                    {"mode": "grant_store_defaults"},
+                    {"mode": "grant_store_defaults", "check_symbol": check_sym},
                 )
             elif max(eff_offs) >= min(def_offs):
                 fail(
@@ -553,6 +583,7 @@ def inspect_binary_data(data, up=None):
                     f"is NOT before LookupDefault ({hex(chk_va + min(def_offs))})",
                     {
                         "mode": "grant_store_defaults",
+                        "check_symbol": check_sym,
                         "lookup_effective_vas": [hex(chk_va + o) for o in eff_offs],
                         "lookup_default_vas": [hex(chk_va + o) for o in def_offs],
                     },
@@ -564,29 +595,34 @@ def inspect_binary_data(data, up=None):
                     f"is NOT before isFilePathAllowed ({hex(chk_va + min(fpa_offs))})",
                     {
                         "mode": "grant_store_defaults",
+                        "check_symbol": check_sym,
                         "lookup_effective_vas": [hex(chk_va + o) for o in eff_offs],
                         "is_file_path_allowed_vas": [hex(chk_va + o) for o in fpa_offs],
                     },
                 )
             else:
+                extra = {
+                    "mode": "grant_store_defaults",
+                    "check_symbol": check_sym,
+                    "check_va": hex(chk_va),
+                    "lookup_effective_vas": [hex(chk_va + o) for o in eff_offs],
+                    "lookup_default_vas": [hex(chk_va + o) for o in def_offs],
+                    "is_file_path_allowed_vas": [hex(chk_va + o) for o in fpa_offs],
+                }
+                if check_caller_offs:
+                    extra["check_caller_offsets"] = [hex(o) for o in check_caller_offs]
                 ok(
                     "check_single_target_order",
                     f"lookupEffectiveGrant ({hex(chk_va + eff_offs[0])}) precedes LookupDefault ({hex(chk_va + def_offs[0])})"
                     + (f" and isFilePathAllowed ({hex(chk_va + fpa_offs[0])})" if fpa_offs else ""),
-                    {
-                        "mode": "grant_store_defaults",
-                        "check_va": hex(chk_va),
-                        "lookup_effective_vas": [hex(chk_va + o) for o in eff_offs],
-                        "lookup_default_vas": [hex(chk_va + o) for o in def_offs],
-                        "is_file_path_allowed_vas": [hex(chk_va + o) for o in fpa_offs],
-                    },
+                    extra,
                 )
         else:
             fail(
                 "check_single_target_order",
-                f"{SYM_CHECK_SINGLE_TARGET_ONCE} calls neither {SYM_GET_HARDCODED_GRANTS} nor {SYM_STORE_LOOKUP_DEFAULT}; "
+                f"{check_sym} calls neither {SYM_GET_HARDCODED_GRANTS} nor {SYM_STORE_LOOKUP_DEFAULT}; "
                 f"unrecognized permission precedence layout",
-                {"va": hex(chk_va)},
+                {"check_symbol": check_sym, "va": hex(chk_va)},
             )
 
     # 4. ReadFileTool implements RequiredPermissions referencing "read_file" with symlink resolution.
