@@ -221,6 +221,19 @@ func TestW1_02_PrimaryDisabledShortCircuitAndSteadyStateSuspension(t *testing.T)
 	if shouldRunStartupUsageSync() {
 		t.Fatal("expected shouldRunStartupUsageSync() == false when primaryAccountDisabled() is true")
 	}
+	// Verify disabled-primary dashboard skeleton preserves QuotaSnapshot pool state contract
+	// ("geminiPool" and "thirdPartyPool" serialized in JSON for release probes & UI consumers).
+	skel := buildDisabledPrimaryDashboardSkeleton()
+	skelJSON, err := json.Marshal(skel)
+	if err != nil {
+		t.Fatalf("marshal disabled primary skeleton: %v", err)
+	}
+	if !strings.Contains(string(skelJSON), `"geminiPool"`) || !strings.Contains(string(skelJSON), `"thirdPartyPool"`) {
+		t.Fatalf("expected disabled primary dashboard skeleton JSON to contain geminiPool and thirdPartyPool, got: %s", string(skelJSON))
+	}
+	if qSnap, ok := skel["quota"].(QuotaSnapshot); !ok || qSnap.GeminiPool == nil || qSnap.GeminiPool.State != QuotaStateNotEnabled || qSnap.ThirdPartyPool == nil || qSnap.ThirdPartyPool.State != QuotaStateNotEnabled || qSnap.ThirdPartyPool.Available {
+		t.Fatalf("unexpected disabled primary quota pool states: %+v", skel["quota"])
+	}
 
 	// Re-enabling primary restores startup usage sync.
 	GlobalAccountManager.accounts[0].Enabled = true

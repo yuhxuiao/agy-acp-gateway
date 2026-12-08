@@ -465,11 +465,25 @@ func ResetOfficialQuotaBackoff() {
 const manualQuotaRefreshDebounce = 15 * time.Second
 
 func disabledPrimaryQuotaSnapshot() QuotaSnapshot {
+	nowStr := time.Now().UTC().Format(time.RFC3339)
 	return QuotaSnapshot{
 		Status:    QuotaStateNotEnabled,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		UpdatedAt: nowStr,
 		Error:     "账号已停用",
-		Groups:    []QuotaGroup{},
+		GeminiPool: &PoolQuotaState{
+			State:     QuotaStateNotEnabled,
+			UpdatedAt: nowStr,
+			Error:     "账号已停用",
+		},
+		Groups: []QuotaGroup{},
+		ThirdPartyPool: &ThirdPartyPool{
+			Available:    false,
+			State:        QuotaStateNotEnabled,
+			UpdatedAt:    nowStr,
+			Error:        "账号已停用",
+			Window5h:     PoolWindow{Models: []ModelAggregate{}},
+			WindowWeekly: PoolWindow{Models: []ModelAggregate{}},
+		},
 	}
 }
 
