@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -44,12 +45,24 @@ type validatedInlineImageMeta struct {
 	normalizedB64 string // non-empty only when image bytes were normalized (e.g. grayscale APP14 strip)
 }
 
+type validatedInlineCacheEntry struct {
+	key  [32]byte
+	meta validatedInlineImageMeta
+	elem *list.Element
+}
+
 var (
-	validatedInlineCacheMu sync.RWMutex
-	validatedInlineCache   = make(map[[32]byte]validatedInlineImageMeta)
+	validatedInlineCacheMu    sync.RWMutex
+	validatedInlineCache      = make(map[[32]byte]*validatedInlineCacheEntry)
+	validatedInlineCacheOrder = list.New() // oldest at Front(), newest at Back()
+	validatedInlineCacheBytes int
 )
 
-const maxValidatedInlineCacheEntries = 512
+const (
+	maxValidatedInlineCacheEntries         = 512
+	maxValidatedInlineCacheNormalizedBytes = 16 * 1024 * 1024 // 16 MiB total retained normalizedB64
+	maxValidatedInlineNormalizedEntryBytes = 2 * 1024 * 1024  // 2 MiB per-entry normalizedB64 retention cap
+)
 
 func hashStringSHA256(s string) [32]byte {
 	h := sha256.New()
@@ -72,7 +85,11 @@ func lookupValidatedHistoricalImage(rawB64, fieldPath string) (map[string]any, b
 	}
 	key := hashStringSHA256(clean)
 	validatedInlineCacheMu.RLock()
-	meta, ok := validatedInlineCache[key]
+	entry, ok := validatedInlineCache[key]
+	var meta validatedInlineImageMeta
+	if ok {
+		meta = entry.meta
+	}
 	validatedInlineCacheMu.RUnlock()
 	if !ok {
 		return nil, false, nil
@@ -94,22 +111,75 @@ func lookupValidatedHistoricalImage(rawB64, fieldPath string) (map[string]any, b
 	}, true, nil
 }
 
+func evictValidatedInlineCacheEntryLocked(e *validatedInlineCacheEntry) {
+	if e == nil {
+		return
+	}
+	if e.elem != nil {
+		validatedInlineCacheOrder.Remove(e.elem)
+		e.elem = nil
+	}
+	delete(validatedInlineCache, e.key)
+	validatedInlineCacheBytes -= len(e.meta.normalizedB64)
+	if validatedInlineCacheBytes < 0 {
+		validatedInlineCacheBytes = 0
+	}
+}
+
 func recordValidatedInlineImage(cleanB64 string, meta validatedInlineImageMeta) {
 	if cleanB64 == "" || meta.mime == "" || meta.decodedBytes <= 0 || meta.digest == "" {
 		return
 	}
+	// Do not retain >2 MiB normalized payloads in the in-memory cache; unmodified entries
+	// (normalizedB64 == "") retain 0 bytes and still cache validation metadata normally.
+	if len(meta.normalizedB64) > maxValidatedInlineNormalizedEntryBytes {
+		return
+	}
 	key := hashStringSHA256(cleanB64)
 	validatedInlineCacheMu.Lock()
-	if len(validatedInlineCache) >= maxValidatedInlineCacheEntries {
-		for k := range validatedInlineCache {
-			delete(validatedInlineCache, k)
-			if len(validatedInlineCache) < maxValidatedInlineCacheEntries*3/4 {
+	defer validatedInlineCacheMu.Unlock()
+
+	if existing, ok := validatedInlineCache[key]; ok {
+		validatedInlineCacheBytes -= len(existing.meta.normalizedB64)
+		existing.meta = meta
+		validatedInlineCacheBytes += len(meta.normalizedB64)
+		if existing.elem != nil {
+			validatedInlineCacheOrder.MoveToBack(existing.elem)
+		}
+	} else {
+		entry := &validatedInlineCacheEntry{
+			key:  key,
+			meta: meta,
+		}
+		entry.elem = validatedInlineCacheOrder.PushBack(entry)
+		validatedInlineCache[key] = entry
+		validatedInlineCacheBytes += len(meta.normalizedB64)
+	}
+
+	// Enforce 16 MiB byte cap by evicting oldest normalized-payload entries first.
+	for validatedInlineCacheBytes > maxValidatedInlineCacheNormalizedBytes {
+		var victim *validatedInlineCacheEntry
+		for el := validatedInlineCacheOrder.Front(); el != nil; el = el.Next() {
+			cand := el.Value.(*validatedInlineCacheEntry)
+			if len(cand.meta.normalizedB64) > 0 {
+				victim = cand
 				break
 			}
 		}
+		if victim == nil {
+			break
+		}
+		evictValidatedInlineCacheEntryLocked(victim)
 	}
-	validatedInlineCache[key] = meta
-	validatedInlineCacheMu.Unlock()
+
+	// Enforce max entry count cap by evicting oldest entries.
+	for len(validatedInlineCache) > maxValidatedInlineCacheEntries {
+		front := validatedInlineCacheOrder.Front()
+		if front == nil {
+			break
+		}
+		evictValidatedInlineCacheEntryLocked(front.Value.(*validatedInlineCacheEntry))
+	}
 }
 
 // MultimodalValidationError represents a client-facing 400/413 multimodal input error
@@ -200,6 +270,31 @@ func cleanBase64Whitespace(s string) string {
 	return b.String()
 }
 
+// isCanonicalStdBase64Tail verifies in O(1) whether clean (already stripped of ASCII whitespace
+// and successfully decoded by base64.StdEncoding.DecodeString) equals base64.StdEncoding.EncodeToString(decoded).
+// Because StdEncoding is a bijection on every full 4-char -> 3-byte quantum and rejects embedded
+// '=' or non-alphabet bytes, only the length and final 4-char quantum (non-zero unused padding bits)
+// can differ from canonical encoding.
+func isCanonicalStdBase64Tail(clean string, decoded []byte) bool {
+	if len(decoded) == 0 || len(clean) < 4 || len(clean)%4 != 0 {
+		return false
+	}
+	if len(clean) != base64.StdEncoding.EncodedLen(len(decoded)) {
+		return false
+	}
+	rem := len(decoded) % 3
+	if rem == 0 {
+		rem = 3
+	}
+	var tailBuf [4]byte
+	base64.StdEncoding.Encode(tailBuf[:], decoded[len(decoded)-rem:])
+	n := len(clean)
+	return tailBuf[0] == clean[n-4] &&
+		tailBuf[1] == clean[n-3] &&
+		tailBuf[2] == clean[n-2] &&
+		tailBuf[3] == clean[n-1]
+}
+
 func decodeBoundedBase64(rawB64 string, maxBytes, overLimitStatus int, fieldPath, kind string) ([]byte, string, error) {
 	clean := cleanBase64Whitespace(rawB64)
 	if clean == "" {
@@ -212,8 +307,10 @@ func decodeBoundedBase64(rawB64 string, maxBytes, overLimitStatus int, fieldPath
 			return nil, "", newMMError(overLimitStatus, fieldPath, fmt.Sprintf("%s exceeds maximum decoded size of %d bytes", kind, maxBytes))
 		}
 	}
+	usedStd := true
 	decoded, err := base64.StdEncoding.DecodeString(clean)
 	if err != nil && !strings.ContainsRune(clean, '=') {
+		usedStd = false
 		decoded, err = base64.RawStdEncoding.DecodeString(clean)
 	}
 	if err != nil {
@@ -225,12 +322,10 @@ func decodeBoundedBase64(rawB64 string, maxBytes, overLimitStatus int, fieldPath
 	if maxBytes > 0 && len(decoded) > maxBytes {
 		return nil, "", newMMError(overLimitStatus, fieldPath, fmt.Sprintf("%s decoded size (%d bytes) exceeds %d byte limit", kind, len(decoded), maxBytes))
 	}
-	cleanOut := base64.StdEncoding.EncodeToString(decoded)
-	if cleanOut == clean {
-		// Reuse caller's already-canonical base64 string without retaining the newly allocated copy.
-		cleanOut = clean
+	if usedStd && isCanonicalStdBase64Tail(clean, decoded) {
+		return decoded, clean, nil
 	}
-	return decoded, cleanOut, nil
+	return decoded, base64.StdEncoding.EncodeToString(decoded), nil
 }
 
 func inlineImageDigest(mime string, raw []byte) string {

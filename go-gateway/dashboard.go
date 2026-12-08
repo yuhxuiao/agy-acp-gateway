@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -174,6 +175,7 @@ type ExtraPoolQuota struct {
 type QuotaSnapshot struct {
 	Status             string          `json:"status"` // ok | stale (cached reading after a failed refresh) | error
 	UpdatedAt          string          `json:"updatedAt"`
+	Refreshing         bool            `json:"refreshing,omitempty"`
 	PlanTier           string          `json:"planTier,omitempty"`           // "pro" | "ultra"
 	PlanLabel          string          `json:"planLabel,omitempty"`          // "AI Pro" | "Ultra 20x"
 	SummaryDescription string          `json:"summaryDescription,omitempty"` // command.data.description from /usage
@@ -363,7 +365,7 @@ func getKnownGatewaySids() map[string]bool {
 	storeReady := GlobalStore.IsReady()
 	if storeReady {
 		dbPath := GlobalStore.DBPath()
-		curVer := GlobalStore.Version()
+		curVer := GlobalStore.SidSetVersion()
 
 		gwSidMu.RLock()
 		if dbPath == knownGwSidsDBPath && curVer == knownGwSidsVer {
@@ -460,7 +462,21 @@ func ResetOfficialQuotaBackoff() {
 	quotaMu.Unlock()
 }
 
+const manualQuotaRefreshDebounce = 15 * time.Second
+
+func disabledPrimaryQuotaSnapshot() QuotaSnapshot {
+	return QuotaSnapshot{
+		Status:    QuotaStateNotEnabled,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		Error:     "账号已停用",
+		Groups:    []QuotaGroup{},
+	}
+}
+
 func FetchOfficialQuota(force bool) QuotaSnapshot {
+	if primaryAccountDisabled() {
+		return disabledPrimaryQuotaSnapshot()
+	}
 	quotaMu.Lock()
 	hasCache := cachedQuota != nil
 	var snap QuotaSnapshot
@@ -472,50 +488,74 @@ func FetchOfficialQuota(force bool) QuotaSnapshot {
 	if hasErr {
 		errSnap = *lastQuotaErr
 	}
-	age := time.Since(cachedQuotaAt)
+	now := time.Now()
+	age := now.Sub(cachedQuotaAt)
 	attemptAge := age
 	hasFailedSinceCache := !lastQuotaAttemptAt.IsZero() && (cachedQuotaAt.IsZero() || lastQuotaAttemptAt.After(cachedQuotaAt))
 	if hasFailedSinceCache {
-		attemptAge = time.Since(lastQuotaAttemptAt)
+		attemptAge = now.Sub(lastQuotaAttemptAt)
 	}
 	backoffSteps := quotaBackoffSteps
 	if hasCache && !hasFailedSinceCache && snap.Status == "ok" && !quotaHasExpiredReset(snap, cachedQuotaAt) {
 		backoffSteps = 0
 		quotaBackoffSteps = 0
 	}
-	if force {
-		quotaBackoffSteps = 0
-	}
 	quotaMu.Unlock()
 
-	// Non-blocking stale-while-revalidate for dashboard polling:
-	// Never block GET /api/dashboard on the 5-22s /usage subprocess when force=false.
-	if !force {
-		cooldown := quotaAttemptCooldown(backoffSteps)
-		if hasCache {
-			lastTurn := lastGatewayTurn.Load()
-			resetPassed := age >= 30*time.Second && quotaHasExpiredReset(snap, time.Now())
-			needBg := attemptAge >= cooldown && (age >= 15*time.Minute || (age >= 3*time.Minute && lastTurn > cachedQuotaAt.Unix()) || resetPassed)
-			if needBg {
-				startBackgroundQuotaRefresh()
-			}
+	// Manual refresh (?refresh=1): decouple HTTP response from synchronous CLI execution.
+	// Apply a 15s freshness debounce for already-fresh "ok" readings; otherwise reset backoff,
+	// trigger non-blocking background refresh, and return immediately with refreshing=true.
+	if force {
+		if hasCache && snap.Status == "ok" && age < manualQuotaRefreshDebounce && !hasFailedSinceCache && !quotaHasExpiredReset(snap, now) {
+			snap.Refreshing = quotaRefreshing.Load()
 			return snap
 		}
-		// Cold start or previous error without cached reading: trigger background refresh (with backoff cooldown) and return immediately.
-		needBg := !hasErr || attemptAge >= cooldown
-		if needBg {
-			startBackgroundQuotaRefresh()
+		ResetOfficialQuotaBackoff()
+		startBackgroundQuotaRefresh()
+		if hasCache {
+			snap.Refreshing = true
+			return snap
 		}
 		if hasErr {
+			errSnap.Refreshing = true
 			return errSnap
 		}
 		return QuotaSnapshot{
-			Status:    QuotaStateLoading,
-			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-			Groups:    []QuotaGroup{},
+			Status:     QuotaStateLoading,
+			UpdatedAt:  now.UTC().Format(time.RFC3339),
+			Refreshing: true,
+			Groups:     []QuotaGroup{},
 		}
 	}
-	return fetchOfficialQuotaSync()
+
+	// Non-blocking stale-while-revalidate for dashboard polling:
+	// Never block GET /api/dashboard on the 5-22s /usage subprocess when force=false.
+	cooldown := quotaAttemptCooldown(backoffSteps)
+	if hasCache {
+		lastTurn := lastGatewayTurn.Load()
+		resetPassed := age >= 30*time.Second && quotaHasExpiredReset(snap, now)
+		needBg := attemptAge >= cooldown && (age >= 15*time.Minute || (age >= 10*time.Minute && lastTurn > cachedQuotaAt.Unix()) || resetPassed)
+		if needBg {
+			startBackgroundQuotaRefresh()
+		}
+		snap.Refreshing = quotaRefreshing.Load()
+		return snap
+	}
+	// Cold start or previous error without cached reading: trigger background refresh (with backoff cooldown) and return immediately.
+	needBg := !hasErr || attemptAge >= cooldown
+	if needBg {
+		startBackgroundQuotaRefresh()
+	}
+	if hasErr {
+		errSnap.Refreshing = quotaRefreshing.Load()
+		return errSnap
+	}
+	return QuotaSnapshot{
+		Status:     QuotaStateLoading,
+		UpdatedAt:  now.UTC().Format(time.RFC3339),
+		Refreshing: quotaRefreshing.Load(),
+		Groups:     []QuotaGroup{},
+	}
 }
 
 // resolveIsolatedAgyHome returns a per-profile HOME directory whose .gemini resolves to pureDir
@@ -581,7 +621,7 @@ func quotaCmdEnv(baseEnv []string) []string {
 	env := make([]string, 0, len(baseEnv)+14)
 	hasSSH := false
 	for _, kv := range baseEnv {
-		if isStrippedLeafAgySubprocessEnv(kv) {
+		if isStrippedLeafAgySubprocessEnv(kv) || strings.HasPrefix(kv, "AGY_AUX_CLI_LOCK_FILE=") {
 			continue
 		}
 		if quotaHome != "" && strings.HasPrefix(kv, "HOME=") {
@@ -601,8 +641,8 @@ func quotaCmdEnv(baseEnv []string) []string {
 		}
 	}
 	env = append(env,
-		"GOGC=30",
-		"GOMEMLIMIT=120MiB",
+		"GOGC=100",
+		"GOMEMLIMIT=192MiB",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		"HTTP_PROXY="+proxy,
@@ -617,7 +657,122 @@ func quotaCmdEnv(baseEnv []string) []string {
 	return env
 }
 
+var (
+	auxCLINumCPUFn                = runtime.NumCPU
+	auxCLILocalSem                = make(chan struct{}, 1)
+	auxCLIQueueTimeoutBackground  = 60 * time.Second
+	auxCLIQueueTimeoutInteractive = 35 * time.Second
+)
+
+const auxCLILockEnvKey = "AGY_AUX_CLI_LOCK_FILE"
+
+func auxCLILockFilePath() string {
+	if p := strings.TrimSpace(gwcfg.Current().AuxCLILockFile); p != "" {
+		return p
+	}
+	if isChildAccountWorker() {
+		if db := strings.TrimSpace(GatewayStateDB); db != "" {
+			accDir := filepath.Dir(db)
+			accountsParent := filepath.Dir(accDir)
+			if filepath.Base(accountsParent) == "accounts" {
+				return filepath.Join(filepath.Dir(accountsParent), ".agy-aux-cli.lock")
+			}
+		}
+	}
+	if GlobalAccountManager != nil {
+		GlobalAccountManager.mu.RLock()
+		baseDir := strings.TrimSpace(GlobalAccountManager.baseDataDir)
+		GlobalAccountManager.mu.RUnlock()
+		if baseDir != "" {
+			return filepath.Join(baseDir, ".agy-aux-cli.lock")
+		}
+	}
+	if db := strings.TrimSpace(GatewayStateDB); db != "" {
+		return filepath.Join(filepath.Dir(db), ".agy-aux-cli.lock")
+	}
+	return filepath.Join(os.TempDir(), fmt.Sprintf("agy-aux-cli-%d.lock", os.Getuid()))
+}
+
+// acquireAuxCLISlot serializes auxiliary `agy` CLI subprocesses (`/usage`, `/credits`, `models`)
+// to 1 host-wide concurrent execution on <=2 vCPU hosts via an in-process semaphore plus a
+// cross-process flock in the shared state directory so primary and child workers never thrash
+// a single physical core.
+func acquireAuxCLISlot(ctx context.Context) (func(), error) {
+	if auxCLINumCPUFn() > 2 {
+		return func() {}, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case auxCLILocalSem <- struct{}{}:
+	case <-ctx.Done():
+		return func() {}, ctx.Err()
+	}
+
+	var lockFile *os.File
+	lockPath := auxCLILockFilePath()
+	if lockPath != "" {
+		_ = os.MkdirAll(filepath.Dir(lockPath), 0o700)
+		if f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+			locked := false
+			for {
+				if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+					locked = true
+					break
+				}
+				if ctx.Err() != nil {
+					_ = f.Close()
+					<-auxCLILocalSem
+					return func() {}, ctx.Err()
+				}
+				timer := time.NewTimer(25 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					_ = f.Close()
+					<-auxCLILocalSem
+					return func() {}, ctx.Err()
+				case <-timer.C:
+				}
+			}
+			if locked {
+				lockFile = f
+			}
+		}
+	}
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if lockFile != nil {
+				_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+				_ = lockFile.Close()
+			}
+			<-auxCLILocalSem
+		})
+	}, nil
+}
+
+// acquireAuxCLISlotBounded waits for the host-wide aux CLI semaphore under a dedicated
+// queue-wait budget derived from parent (respecting any tighter caller deadline/cancellation)
+// so queue wait never consumes the subsequent single-subprocess exec timeout.
+func acquireAuxCLISlotBounded(parent context.Context, queueTimeout time.Duration) (func(), error) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if queueTimeout <= 0 {
+		queueTimeout = 60 * time.Second
+	}
+	qCtx, qCancel := context.WithTimeout(parent, queueTimeout)
+	defer qCancel()
+	return acquireAuxCLISlot(qCtx)
+}
+
 func startBackgroundQuotaRefresh() {
+	if primaryAccountDisabled() {
+		return
+	}
 	if !quotaRefreshing.CompareAndSwap(false, true) {
 		return
 	}
@@ -834,10 +989,55 @@ func quotaAppDataArgs(pureHome string) []string {
 	return []string{"--gemini_dir", absHome, "--app_data_dir", UsageAppDataDirName}
 }
 
+var creditsRefreshing atomic.Bool
+
+func startBackgroundCreditsTierRefresh(binPath string, cmdEnv []string, pureHome string) {
+	if !creditsRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	envCopy := append([]string(nil), cmdEnv...)
+	go func(bin string, env []string, home string) {
+		defer creditsRefreshing.Store(false)
+		detected := resolveAuthoritativePlanTierFromCredits(bin, env, home)
+		if detected == "" || authoritativeAccountPlanTierOverride() != "" {
+			return
+		}
+		quotaMu.Lock()
+		changed := false
+		if cachedQuota != nil && cachedQuota.PlanTier != detected {
+			cachedQuota.PlanTier = detected
+			cachedQuota.PlanLabel = planLabelForTier(detected)
+			changed = true
+		}
+		quotaMu.Unlock()
+		if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
+			if prim, ok := GlobalAccountManager.GetPrimaryAccount(); ok {
+				GlobalAccountManager.SetAccountPlanTierHint(prim.ID, detected)
+			}
+		}
+		if changed {
+			dashStepsCacheMu.Lock()
+			dashViewGen = 0
+			dashViewQuotaKey = ""
+			dashStepsCacheMu.Unlock()
+		}
+	}(binPath, envCopy, pureHome)
+}
+
 func resolveAuthoritativePlanTierFromCredits(binPath string, cmdEnv []string, pureHome string) string {
 	if tier, fresh := cachedCreditsPlanTier(pureHome, binPath); fresh {
 		return tier
 	}
+	queueTimeout := auxCLIQueueTimeoutBackground
+	if queueTimeout <= 0 {
+		queueTimeout = 60 * time.Second
+	}
+	release, semErr := acquireAuxCLISlotBounded(context.Background(), queueTimeout)
+	if semErr != nil {
+		return ""
+	}
+	defer release()
+
 	timeout := creditsProbeTimeout
 	if timeout <= 0 {
 		timeout = 8 * time.Second
@@ -853,6 +1053,7 @@ func resolveAuthoritativePlanTierFromCredits(binPath string, cmdEnv []string, pu
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
 	err := cmd.Run()
+	release()
 
 	detected := ""
 	outBytes := stdoutW.Bytes()
@@ -909,10 +1110,14 @@ func authoritativeAccountPlanTierOverride() string {
 }
 
 func authoritativeAccountPlanTierHint() string {
+	return authoritativeAccountPlanTierHintFor(PureApiHome, quotaAgyBin())
+}
+
+func authoritativeAccountPlanTierHintFor(pureHome, binPath string) string {
 	if ov := authoritativeAccountPlanTierOverride(); ov != "" {
 		return ov
 	}
-	if tier, fresh := cachedCreditsPlanTier(PureApiHome, quotaAgyBin()); fresh && tier != "" {
+	if tier, fresh := cachedCreditsPlanTier(pureHome, binPath); fresh && tier != "" {
 		return tier
 	}
 	if envTier := normalizePlanTierHint(gwcfg.Current().AccountPlanTierHint); envTier != "" {
@@ -964,13 +1169,43 @@ func fetchOfficialQuotaDoWith(binPath string, cmdEnv []string) QuotaSnapshot {
 }
 
 func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome string) QuotaSnapshot {
+	queueTimeout := auxCLIQueueTimeoutBackground
+	if queueTimeout <= 0 {
+		queueTimeout = 60 * time.Second
+	}
+	release, semErr := acquireAuxCLISlotBounded(context.Background(), queueTimeout)
+	if semErr != nil {
+		// Local aux CLI lock contention: do NOT misclassify as upstream /usage timeout
+		// (check auth/proxy), do NOT trigger RecordQuotaSyncOutcome auth failover, and
+		// do NOT increment quotaBackoffSteps aggressively.
+		errMsg := fmt.Sprintf("local aux CLI queue busy (%s): %v", queueTimeout.Round(time.Second), semErr)
+		quotaMu.Lock()
+		defer quotaMu.Unlock()
+		nowErr := time.Now()
+		lastQuotaAttemptAt = nowErr
+		if cachedQuota != nil {
+			return cloneQuotaSnapshot(*cachedQuota)
+		}
+		nowErrISO := nowErr.UTC().Format(time.RFC3339)
+		errSnap := QuotaSnapshot{
+			Status:      "error",
+			UpdatedAt:   nowErrISO,
+			LastErrorAt: nowErrISO,
+			Error:       errMsg,
+			Groups:      []QuotaGroup{},
+		}
+		lastQuotaErr = &errSnap
+		return errSnap
+	}
+	defer release()
+
 	startQuota := time.Now()
 	timeout := officialQuotaTimeout
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
 	probeBudget := func() time.Duration {
-		// Fit comfortably inside peerFetchRefreshTimeout (18s) even after a slow /usage invocation.
+		// Fit comfortably inside peerQuotaLiteRefreshTimeout even after a slow /usage invocation.
 		rem := 17*time.Second - time.Since(startQuota)
 		if rem < 2*time.Second {
 			rem = 2 * time.Second
@@ -982,15 +1217,16 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	stdoutW := &authPromptAbortWriter{cancel: cancel}
+	stderrW := &authPromptAbortWriter{cancel: cancel}
 	args := append([]string{"-p", "/usage", "--output-format", "json"}, quotaAppDataArgs(pureHome)...)
 	cmd := exec.CommandContext(ctx, binPath, args...)
 	cmd.Env = cmdEnv
 	configureQuotaSubprocess(cmd)
-	stdoutW := &authPromptAbortWriter{cancel: cancel}
-	stderrW := &authPromptAbortWriter{cancel: cancel}
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
 	err := cmd.Run()
+	release()
 	out := stdoutW.Bytes()
 	if err != nil || len(out) == 0 {
 		errMsg := "Empty /usage output"
@@ -1149,6 +1385,7 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 		SummaryDescription: strings.TrimSpace(raw.Command.Data.Description),
 		Groups:             groups,
 	}
+	needBgCredits := false
 	if len(groups) > 0 {
 		if ov := authoritativeAccountPlanTierOverride(); ov != "" {
 			snap.PlanTier = ov
@@ -1159,14 +1396,16 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 				snap.PlanTier = tier
 				snap.PlanLabel = label
 			} else {
-				// Authoritative /credits (cached 6h per process) takes precedence over a
-				// potentially stale persisted AGY_ACCOUNT_PLAN_TIER_HINT so plan upgrades/
-				// downgrades or earlier heuristic misclassifications self-heal immediately.
-				hint := resolveAuthoritativePlanTierFromCredits(binPath, cmdEnv, pureHome)
-				if hint == "" {
-					hint = authoritativeAccountPlanTierHint()
-				}
-				if hint != "" {
+				// Fast-path: check authoritativeAccountPlanTierHint() BEFORE spawning /credits.
+				// When an authoritative hint exists, apply it immediately and refresh /credits
+				// asynchronously in the background if the /credits cache is missing or stale.
+				if hint := authoritativeAccountPlanTierHintFor(pureHome, binPath); hint != "" {
+					snap.PlanTier = hint
+					snap.PlanLabel = planLabelForTier(hint)
+					if _, fresh := cachedCreditsPlanTier(pureHome, binPath); !fresh {
+						needBgCredits = true
+					}
+				} else if hint := resolveAuthoritativePlanTierFromCredits(binPath, cmdEnv, pureHome); hint != "" {
 					snap.PlanTier = hint
 					snap.PlanLabel = planLabelForTier(hint)
 				}
@@ -1186,7 +1425,8 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 		}
 	}
 	quotaMu.Lock()
-	cachedQuota = &snap
+	snapCopy := cloneQuotaSnapshot(snap)
+	cachedQuota = &snapCopy
 	cachedQuotaAt = now
 	lastQuotaErr = nil
 	lastQuotaAttemptAt = now
@@ -1196,6 +1436,9 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 		quotaBackoffSteps = 0
 	}
 	quotaMu.Unlock()
+	if needBgCredits {
+		startBackgroundCreditsTierRefresh(binPath, cmdEnv, pureHome)
+	}
 	return snap
 }
 
@@ -2382,7 +2625,7 @@ var (
 	dashCacheLastAccess     time.Time
 	dashCacheIdleTTL        = 5 * time.Minute
 	dashCacheIdleTTLDefault = 5 * time.Minute
-	dashCacheChildIdleTTL   = 30 * time.Second
+	dashCacheChildIdleTTL   = 300 * time.Second
 	dashCachedAnnotated     []annotatedStep
 	dashCachedAllTime       WindowAggregate
 	dashCachedRecent        []map[string]any
@@ -2407,7 +2650,7 @@ func effectiveDashCacheIdleTTLLocked() time.Duration {
 
 // EvictStaleDashboardCache drops cached dashboard step slices, view snapshots, and raw 8-day
 // agy monitor events when no dashboard request has arrived for dashCacheIdleTTL (5m on primary,
-// 30s on child account workers), returning idle heap to ~0 and rebuilding transparently on demand.
+// 300s on child account workers), returning idle heap to ~0 and rebuilding transparently on demand.
 func EvictStaleDashboardCache(now time.Time) bool {
 	if now.IsZero() {
 		now = time.Now()
@@ -2439,6 +2682,7 @@ func EvictStaleDashboardCache(now time.Time) bool {
 type QuotaLiteResponse struct {
 	Status      string          `json:"status"`
 	UpdatedAt   string          `json:"updatedAt"`
+	Refreshing  bool            `json:"refreshing,omitempty"`
 	PlanTier    string          `json:"planTier,omitempty"`
 	Error       string          `json:"error,omitempty"`
 	LastErrorAt string          `json:"lastErrorAt,omitempty"`
@@ -2455,7 +2699,13 @@ func BuildQuotaLitePayload(force bool) QuotaLiteResponse {
 			Groups:    []QuotaGroup{},
 		}
 	}
-	q := FetchOfficialQuota(force)
+	var q QuotaSnapshot
+	if force {
+		ResetOfficialQuotaBackoff()
+		q = fetchOfficialQuotaSync()
+	} else {
+		q = FetchOfficialQuota(false)
+	}
 	groups := q.Groups
 	if groups == nil {
 		groups = []QuotaGroup{}
@@ -2463,6 +2713,7 @@ func BuildQuotaLitePayload(force bool) QuotaLiteResponse {
 	return QuotaLiteResponse{
 		Status:      q.Status,
 		UpdatedAt:   q.UpdatedAt,
+		Refreshing:  q.Refreshing,
 		PlanTier:    q.PlanTier,
 		Error:       q.Error,
 		LastErrorAt: q.LastErrorAt,
@@ -2579,7 +2830,21 @@ func cloneQuotaSnapshot(q QuotaSnapshot) QuotaSnapshot {
 	}
 	if q.ArgonPool != nil {
 		cp := *q.ArgonPool
+		cp.RemainingFraction = cloneFloat64Ptr(q.ArgonPool.RemainingFraction)
+		cp.UsedFraction = cloneFloat64Ptr(q.ArgonPool.UsedFraction)
 		out.ArgonPool = &cp
+	}
+	if q.Groups != nil {
+		groupsCopy := make([]QuotaGroup, len(q.Groups))
+		for i, g := range q.Groups {
+			gc := g
+			if g.Buckets != nil {
+				gc.Buckets = make([]QuotaBucket, len(g.Buckets))
+				copy(gc.Buckets, g.Buckets)
+			}
+			groupsCopy[i] = gc
+		}
+		out.Groups = groupsCopy
 	}
 	if q.Deduction != nil {
 		cp := *q.Deduction
@@ -2606,6 +2871,11 @@ func cloneQuotaSnapshot(q QuotaSnapshot) QuotaSnapshot {
 	}
 	if q.ThirdPartyPool != nil {
 		cp := *q.ThirdPartyPool
+		cp.PoolUsed5hUsd = cloneFloat64Ptr(q.ThirdPartyPool.PoolUsed5hUsd)
+		cp.PoolRem5hUsd = cloneFloat64Ptr(q.ThirdPartyPool.PoolRem5hUsd)
+		cp.PoolUsedWeeklyUsd = cloneFloat64Ptr(q.ThirdPartyPool.PoolUsedWeeklyUsd)
+		cp.PoolRemWeeklyUsd = cloneFloat64Ptr(q.ThirdPartyPool.PoolRemWeeklyUsd)
+		cp.EffectiveRemUsd = cloneFloat64Ptr(q.ThirdPartyPool.EffectiveRemUsd)
 		out.ThirdPartyPool = &cp
 	}
 	return out
@@ -3775,18 +4045,86 @@ func resolveGatewayBinaryStatus(eng acp.Engine) (agyVersion string, engineAlive 
 	return agyVersion, engineAlive, switchPending
 }
 
-func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
-	var quota QuotaSnapshot
-	if primaryAccountDisabled() {
-		quota = QuotaSnapshot{
-			Status:    QuotaStateNotEnabled,
-			UpdatedAt: time.Now().UTC().Format(time.RFC3339),
-			Error:     "账号已停用",
-			Groups:    []QuotaGroup{},
-		}
-	} else {
-		quota = FetchOfficialQuota(forceQuota)
+// buildDisabledPrimaryDashboardSkeleton returns an O(1) dashboard skeleton when the primary
+// account is disabled, avoiding SQLite reads, directory scans, and CLI subprocess spawns.
+func buildDisabledPrimaryDashboardSkeleton() map[string]any {
+	nowISO := time.Now().UTC().Format(time.RFC3339)
+	snap := gwcfg.Current()
+	tosTripped, tosReason := IsTosTripped()
+	memStat := readCgroupMemoryStatus()
+	globalIdleRaw := effectiveGlobalIdleTarget()
+	globalMaxW := globalIdleRaw
+	if globalMaxW <= 0 {
+		globalMaxW = effectiveMaxLiveWorkers()
 	}
+	globalBurstW := effectiveGlobalBurstMaxLiveWorkers()
+	effAgentMode, agentModeCfg, agentModeSrc := effectiveAgentModeMeta()
+	emptyWin := func() WindowAggregate { return WindowAggregate{Models: []ModelAggregate{}} }
+	return map[string]any{
+		"now": nowISO,
+		"gateway": map[string]any{
+			"instanceId":                snap.InstanceID,
+			"instanceLabel":             snap.InstanceLabel,
+			"port":                      GatewayPort,
+			"binary":                    PatchedAgyBin,
+			"agyVersion":                "",
+			"agentMode":                 effAgentMode,
+			"agentModeConfig":           agentModeCfg,
+			"agentModeSource":           agentModeSrc,
+			"agentModeSwitchPending":    false,
+			"shadowBuiltinSkills":       snap.AgyAcpShadowBuiltinSkills,
+			"engineAlive":               false,
+			"binarySwitchPending":       false,
+			"engine":                    "Go Native",
+			"uiBuildId":                 DashboardBuildID(),
+			"defaultModel":              DefaultModelID,
+			"models":                    AgyModels,
+			"contextWindowMax":          ModelOrDefault(DefaultModelID).ContextWindow,
+			"activeSessionsCount":       0,
+			"maxLiveWorkers":            0,
+			"maxConcurrentPrompts":      0,
+			"globalLiveWorkers":         0,
+			"globalMaxLiveWorkers":      globalMaxW,
+			"globalIdleTarget":          globalIdleRaw,
+			"globalBurstMaxLiveWorkers": globalBurstW,
+			"globalLogicalSessions":     0,
+			"globalHibernatedSessions":  0,
+			"cgroupWorkingSetBytes":     memStat.WorkingSetBytes,
+			"cgroupAnonBytes":           memStat.AnonBytes,
+			"cgroupFileBytes":           memStat.FileBytes,
+			"cgroupLimitBytes":          memStat.LimitBytes,
+			"cgroupUsagePct":            roundTo(memStat.UsagePct, 2),
+			"tosTripped":                tosTripped,
+			"tosTrippedReason":          tosReason,
+			"argonDegradationDetected":  argonDegradationDetectedTotal.Load(),
+			"argonDegradationRecovered": argonDegradationRecoveredTotal.Load(),
+			"cacheBurnWarnings":         cacheBurnWarningsTotal.Load(),
+			"wafAutoBisectHealed":       WafBisectHealedTotal.Load(),
+		},
+		"quota": disabledPrimaryQuotaSnapshot(),
+		"windows": map[string]WindowAggregate{
+			"window5h":     emptyWin(),
+			"windowWeekly": emptyWin(),
+			"rolling5h":    emptyWin(),
+			"rolling7d":    emptyWin(),
+			"last24h":      emptyWin(),
+			"allTime":      emptyWin(),
+		},
+		"canaryRoutes":       []map[string]any{},
+		"cacheWarnings":      []map[string]any{},
+		"quotaBurnAnomalies": []map[string]any{},
+		"liveSessions":       []map[string]any{},
+		"gatewayTurns":       []map[string]any{},
+		"recentDbSteps":      []map[string]any{},
+	}
+}
+
+func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
+	if primaryAccountDisabled() {
+		return buildDisabledPrimaryDashboardSkeleton()
+	}
+	quota := FetchOfficialQuota(forceQuota)
+	quotaWasRefreshing := quota.Refreshing
 	liveGwSids := make(map[string]bool)
 
 	liveSessions, gatewayTurns := gw.CollectDashboardTelemetry(liveGwSids)
@@ -3813,7 +4151,7 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 		if !testing.Testing() {
 			dirSyncInterval = 15 * time.Second
 		}
-		needDirSync := forceQuota || dbPath != dashCachedDBPath || combinedConvDir != dashCachedConvDir || now.Sub(dashLastDirSync) >= dirSyncInterval
+		needDirSync := dbPath != dashCachedDBPath || combinedConvDir != dashCachedConvDir || now.Sub(dashLastDirSync) >= dirSyncInterval
 		if needDirSync {
 			dashLastDirSync = now
 		}
@@ -3824,7 +4162,7 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 			gwSids = mergeKnownAndLiveGwSids(liveGwSids)
 			if testing.Testing() {
 				if convDir != "" {
-					GlobalStore.SyncUsageStepsFromDirWithRODB(convDir, gwSids, gw.LookupReadOnlySessionDB)
+					GlobalStore.SyncUsageStepsFromDirWithRODBBorrow(convDir, gwSids, gw.BorrowReadOnlySessionDB)
 				}
 				if appConvDir != "" {
 					GlobalStore.SyncUsageStepsFromSourceDir(appConvDir, "APP", "AGY_APP", "Antigravity App", gwSids)
@@ -3844,7 +4182,7 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 						return
 					}
 					if cDir != "" {
-						st.SyncUsageStepsFromDirWithRODB(cDir, sids, g.LookupReadOnlySessionDB)
+						st.SyncUsageStepsFromDirWithRODBBorrow(cDir, sids, g.BorrowReadOnlySessionDB)
 					}
 					if aDir != "" {
 						st.SyncUsageStepsFromSourceDir(aDir, "APP", "AGY_APP", "Antigravity App", sids)
@@ -3852,7 +4190,7 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 				}(storeRef, convDir, appConvDir, sidsCopy, gw)
 			}
 		}
-		curVer := GlobalStore.Version()
+		curVer := GlobalStore.TurnsAndUsageVersion()
 		curRegSeq := gwSidRegSeq.Load()
 
 		dashStepsCacheMu.Lock()
@@ -3952,10 +4290,12 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 			dashViewQuotaKey = viewKey
 			dashViewBuiltAt = now
 			dashViewQuota = cloneQuotaSnapshot(quota)
+			dashViewQuota.Refreshing = false
 			dashViewWindows = cloneWindowMap(windows)
 			dashStepsCacheMu.Unlock()
 		}
 	}
+	quota.Refreshing = quotaWasRefreshing || quotaRefreshing.Load()
 	if !testing.Testing() {
 		// Pre-warm monitor log cache asynchronously even while /usage is still loading.
 		_ = collectAgyMonitorEventsNonBlocking(agyMonitorLogDir(), now, time.Local, false)

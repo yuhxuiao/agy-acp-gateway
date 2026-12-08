@@ -10,3 +10,7 @@ WorkingDirectory=/root/agy-acp-gateway
 ExecStart=/usr/bin/python3 -I /root/agy-acp-gateway/upgrader/agy_prod_upgrader.py check
 TimeoutStartSec=45min
 Nice=10
+MemoryHigh=900M
+MemoryMax=1200M
+CPUQuota=80%
+IOSchedulingClass=idle

@@ -47,6 +47,7 @@ const (
 	monitorStickyEscalationWindow    = 10 * time.Minute
 	monitorStickyEscalationThreshold = 3
 	monitorStickyEscalationCooldown  = 10 * time.Minute
+	monitorTripMaxColdFiles          = 4096
 )
 
 var (
@@ -61,9 +62,46 @@ var (
 	markerLiteTriggeredTrue = []byte("triggered=true")
 	markerLiteReasonPrefix  = []byte(`reason="`)
 
-	monitorStickyEscalationTotal atomic.Int64
-	monitorProcessStartUnixNs    atomic.Int64
+	monitorStickyEscalationTotal   atomic.Int64
+	monitorProcessStartUnixNs      atomic.Int64
+	monitorTripReadDirCalls        atomic.Int64
+	monitorTripSkippedReadDirCalls atomic.Int64
+	monitorTripFileStatCalls       atomic.Int64
+	monitorTripGlobalActivitySeq   atomic.Uint64
+	monitorTripAccountActivity     sync.Map // accountID (string) -> *atomic.Uint64
 )
+
+func monitorTripActivityCounter(accountID string) *atomic.Uint64 {
+	if accountID == "" {
+		return &monitorTripGlobalActivitySeq
+	}
+	if v, ok := monitorTripAccountActivity.Load(accountID); ok {
+		return v.(*atomic.Uint64)
+	}
+	actual, _ := monitorTripAccountActivity.LoadOrStore(accountID, &atomic.Uint64{})
+	return actual.(*atomic.Uint64)
+}
+
+// recordMonitorTripActivity bumps the monotonic per-account (or global fallback "")
+// activity counter with zero allocations on the hot path so sub-3s turns that complete
+// between monitor watcher ticks still trigger a post-activity directory scan.
+func recordMonitorTripActivity(accountID string) {
+	if accountID == "" {
+		monitorTripGlobalActivitySeq.Add(1)
+		return
+	}
+	monitorTripActivityCounter(accountID).Add(1)
+}
+
+func currentMonitorTripActivitySeq(accountID string) uint64 {
+	seq := monitorTripGlobalActivitySeq.Load()
+	if accountID != "" {
+		if v, ok := monitorTripAccountActivity.Load(accountID); ok {
+			seq += v.(*atomic.Uint64).Load()
+		}
+	}
+	return seq
+}
 
 func init() {
 	monitorProcessStartUnixNs.Store(time.Now().UnixNano())
@@ -112,6 +150,11 @@ type monitorTripAccount struct {
 	failAt                 time.Time
 	okAt                   time.Time
 	files                  map[string]*monitorTripFile
+	activeNames            map[string]struct{}
+	coldFiles              map[string]struct{}
+	lastDirModTime         time.Time
+	lastActivitySeq        uint64
+	needPostActivityScan   bool
 	inited                 bool
 	severeFinishTimes      []time.Time
 	severeCallingTimes     []time.Time
@@ -342,6 +385,14 @@ func setMonitorTripForTest(accountID string, until time.Time) {
 
 func resetMonitorTripsForTest() {
 	monitorProcessStartUnixNs.Store(0)
+	monitorTripReadDirCalls.Store(0)
+	monitorTripSkippedReadDirCalls.Store(0)
+	monitorTripFileStatCalls.Store(0)
+	monitorTripGlobalActivitySeq.Store(0)
+	monitorTripAccountActivity.Range(func(k, _ any) bool {
+		monitorTripAccountActivity.Delete(k)
+		return true
+	})
 	monitorTrips.scanMu.Lock()
 	monitorTrips.scanners = make(map[string]*monitorTripAccount)
 	monitorTrips.persistDir = ""
@@ -447,6 +498,7 @@ func PruneMonitorTripAccounts(enabledIDs map[string]bool) {
 	for id := range monitorTrips.scanners {
 		if !enabledIDs[id] {
 			delete(monitorTrips.scanners, id)
+			monitorTripAccountActivity.Delete(id)
 			changed = true
 		}
 	}
@@ -848,13 +900,66 @@ func (a *monitorTripAccount) scanMonitorTripStream(
 	return consumed
 }
 
-func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Location, br *bufio.Reader, onLiteFinish func(time.Time), onLiteReset func(time.Time)) {
+func parseTwoDigitsASCII(s string, off int) (int, bool) {
+	d0, d1 := s[off], s[off+1]
+	if d0 < '0' || d0 > '9' || d1 < '0' || d1 > '9' {
+		return 0, false
+	}
+	return int(d0-'0')*10 + int(d1-'0'), true
+}
+
+// parseAgyWorkerFileTimestamp parses the embedded timestamp from filenames like
+// `acp-worker-YYYYMMDD_HHMMSS-*.log` with zero allocations.
+func parseAgyWorkerFileTimestamp(baseName string, loc *time.Location) (time.Time, bool) {
+	const prefix = "acp-worker-"
+	if !strings.HasPrefix(baseName, prefix) {
+		return time.Time{}, false
+	}
+	rest := baseName[len(prefix):]
+	if len(rest) < 15 || rest[8] != '_' {
+		return time.Time{}, false
+	}
+	yHi, ok1 := parseTwoDigitsASCII(rest, 0)
+	yLo, ok2 := parseTwoDigitsASCII(rest, 2)
+	mo, ok3 := parseTwoDigitsASCII(rest, 4)
+	dy, ok4 := parseTwoDigitsASCII(rest, 6)
+	hr, ok5 := parseTwoDigitsASCII(rest, 9)
+	mi, ok6 := parseTwoDigitsASCII(rest, 11)
+	sc, ok7 := parseTwoDigitsASCII(rest, 13)
+	if !(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
+		return time.Time{}, false
+	}
+	yr := yHi*100 + yLo
+	if yr < 2020 || yr > 2100 || mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || sc > 59 {
+		return time.Time{}, false
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	return time.Date(yr, time.Month(mo), dy, hr, mi, sc, 0, loc), true
+}
+
+func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Location, br *bufio.Reader, onLiteFinish func(time.Time), onLiteReset func(time.Time)) bool {
+	dirInfo, statErr := os.Stat(logDir)
+	if statErr != nil {
+		a.lastDirModTime = time.Time{}
+		return false
+	}
+	monitorTripReadDirCalls.Add(1)
 	entries, err := os.ReadDir(logDir)
 	if err != nil {
-		return
+		a.lastDirModTime = time.Time{}
+		return false
 	}
+	a.lastDirModTime = dirInfo.ModTime()
 	if br == nil {
 		br = bufio.NewReaderSize(nil, 64*1024)
+	}
+	if a.files == nil {
+		a.files = make(map[string]*monitorTripFile)
+	}
+	if a.coldFiles == nil {
+		a.coldFiles = make(map[string]struct{})
 	}
 	freshWin := monitorTripFileKeepWindow
 	if !a.inited {
@@ -865,26 +970,54 @@ func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Loc
 		info os.FileInfo
 	}
 	var cands []cand
-	seen := make(map[string]bool, len(entries))
+	seen := make(map[string]bool)
+	nextActive := make(map[string]struct{})
+	var coldSeen map[string]struct{}
+	if len(a.coldFiles) > 0 {
+		coldSeen = make(map[string]struct{}, len(a.coldFiles))
+	}
 	for _, de := range entries {
 		name := de.Name()
 		if de.IsDir() || !strings.HasPrefix(name, "acp-worker-") || !strings.HasSuffix(name, ".log") {
 			continue
 		}
+		if _, isCold := a.coldFiles[name]; isCold {
+			if coldSeen != nil {
+				coldSeen[name] = struct{}{}
+			}
+			continue
+		}
+		_, isActive := a.activeNames[name]
+		if !isActive {
+			if fileTs, okTs := parseAgyWorkerFileTimestamp(name, loc); okTs && now.Sub(fileTs) > freshWin {
+				if len(a.coldFiles) < monitorTripMaxColdFiles {
+					a.coldFiles[name] = struct{}{}
+					if coldSeen != nil {
+						coldSeen[name] = struct{}{}
+					}
+				}
+				continue
+			}
+		}
+		monitorTripFileStatCalls.Add(1)
 		info, err := de.Info()
 		if err != nil || info.Size() == 0 {
 			continue
 		}
 		age := now.Sub(info.ModTime())
-		full := filepath.Join(logDir, name)
-		if age <= monitorTripFileKeepWindow {
-			seen[full] = true
-		}
 		if age > freshWin {
+			if len(a.coldFiles) < monitorTripMaxColdFiles {
+				a.coldFiles[name] = struct{}{}
+				if coldSeen != nil {
+					coldSeen[name] = struct{}{}
+				}
+			}
 			continue
 		}
+		full := filepath.Join(logDir, name)
 		cands = append(cands, cand{name, info})
 		seen[full] = true
+		nextActive[name] = struct{}{}
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].info.ModTime().Before(cands[j].info.ModTime()) })
 
@@ -940,12 +1073,118 @@ func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Loc
 			delete(a.files, p)
 		}
 	}
+	a.activeNames = nextActive
+	if coldSeen != nil {
+		for name := range a.coldFiles {
+			if _, ok := coldSeen[name]; !ok {
+				delete(a.coldFiles, name)
+			}
+		}
+	}
 	a.inited = true
+	return true
+}
+
+// scanTrackedFiles stats and tails already-tracked active worker log files when os.ReadDir
+// is skipped due to unchanged parent directory mtime (Linux does not update parent dir mtime
+// on appends to existing open files). Stale or removed files are pruned from a.files.
+func (a *monitorTripAccount) scanTrackedFiles(now time.Time, loc *time.Location, br *bufio.Reader, onLiteFinish func(time.Time), onLiteReset func(time.Time)) {
+	if len(a.files) == 0 {
+		return
+	}
+	if br == nil {
+		br = bufio.NewReaderSize(nil, 64*1024)
+	}
+	type trackedCand struct {
+		full string
+		name string
+		info os.FileInfo
+		tf   *monitorTripFile
+	}
+	var changed []trackedCand
+	for full, tf := range a.files {
+		if tf == nil {
+			delete(a.files, full)
+			continue
+		}
+		name := filepath.Base(full)
+		info, err := os.Stat(full)
+		if err != nil {
+			if os.IsNotExist(err) {
+				delete(a.files, full)
+				delete(a.activeNames, name)
+			}
+			continue
+		}
+		if now.Sub(info.ModTime()) > monitorTripFileKeepWindow {
+			delete(a.files, full)
+			delete(a.activeNames, name)
+			if a.coldFiles != nil && len(a.coldFiles) < monitorTripMaxColdFiles {
+				a.coldFiles[name] = struct{}{}
+			}
+			continue
+		}
+		if info.Size() == tf.offset {
+			continue
+		}
+		changed = append(changed, trackedCand{full: full, name: name, info: info, tf: tf})
+	}
+	if len(changed) == 0 {
+		return
+	}
+	if len(changed) > 1 {
+		sort.Slice(changed, func(i, j int) bool { return changed[i].info.ModTime().Before(changed[j].info.ModTime()) })
+	}
+	for _, c := range changed {
+		size := c.info.Size()
+		start := c.tf.offset
+		truncated := size < start
+		if truncated {
+			start = 0
+		}
+		if size-start > monitorTripMaxRead {
+			start = size - monitorTripMaxRead
+		}
+		if start < 0 {
+			start = 0
+		}
+		skipPartialFirst := start > 0 && start != c.tf.offset
+
+		f, err := os.Open(c.full)
+		if err != nil {
+			continue
+		}
+		if start > 0 {
+			if _, errSeek := f.Seek(start, io.SeekStart); errSeek != nil {
+				_ = f.Close()
+				continue
+			}
+		}
+		br.Reset(f)
+		fy, fm := parseAgyWorkerFileDate(c.name, c.info.ModTime().In(loc))
+		consumed := a.scanMonitorTripStream(br, skipPartialFirst, fy, fm, loc, now, onLiteFinish, onLiteReset)
+		_ = f.Close()
+		if consumed > 0 {
+			c.tf.offset = start + consumed
+		} else if truncated {
+			c.tf.offset = start
+		}
+	}
 }
 
 // scanMonitorTripAccount refreshes one account's verdict from its log directory.
-// Disk I/O runs exclusively under scanMu; stateMu is locked only for the brief verdict publish.
+// Direct callers always execute a directory scan (still skipping cold files via filename timestamp/cache).
 func scanMonitorTripAccount(accountID, logDir string, now time.Time) {
+	scanMonitorTripAccountWithActivity(accountID, logDir, now, true)
+}
+
+// scanMonitorTripAccountWithActivity refreshes one account's verdict from its log directory.
+// When hasInFlight is false, no activity sequence increment occurred since the last scan,
+// the account has already initialized, no post-activity drain scan is pending, and logDir's
+// mtime is unchanged since the last scan, os.ReadDir is skipped while already-tracked open
+// worker log files are still stat'd and tailed for appended 429 monitor trips.
+// Disk I/O runs exclusively under scanMu; stateMu is locked only for the brief verdict publish.
+func scanMonitorTripAccountWithActivity(accountID, logDir string, now time.Time, hasInFlight bool) (didReadDir bool) {
 	monitorTrips.scanMu.Lock()
 	a := monitorTrips.scanners[accountID]
 	if a == nil {
@@ -967,7 +1206,32 @@ func scanMonitorTripAccount(accountID, logDir string, now time.Time) {
 			liteResetChanged = true
 		}
 	}
-	a.scanDir(logDir, now, time.Local, monitorTrips.reader, onLiteFinish, onLiteReset)
+
+	curActivitySeq := currentMonitorTripActivitySeq(accountID)
+	skipDirScan := false
+	if hasInFlight {
+		a.needPostActivityScan = true
+	} else if curActivitySeq != a.lastActivitySeq {
+		a.needPostActivityScan = true
+	} else if a.inited && !a.needPostActivityScan {
+		di, err := os.Stat(logDir)
+		if err != nil {
+			a.lastDirModTime = time.Time{}
+			skipDirScan = true
+		} else if !a.lastDirModTime.IsZero() && di.ModTime().Equal(a.lastDirModTime) {
+			skipDirScan = true
+		}
+	}
+	if skipDirScan {
+		monitorTripSkippedReadDirCalls.Add(1)
+		a.scanTrackedFiles(now, time.Local, monitorTrips.reader, onLiteFinish, onLiteReset)
+	} else {
+		didReadDir = a.scanDir(logDir, now, time.Local, monitorTrips.reader, onLiteFinish, onLiteReset)
+		a.lastActivitySeq = curActivitySeq
+		if !hasInFlight {
+			a.needPostActivityScan = false
+		}
+	}
 
 	cutoff := now.Add(-monitorStickyEscalationWindow)
 	upper := now.Add(time.Minute)
@@ -1053,6 +1317,7 @@ func scanMonitorTripAccount(accountID, logDir string, now time.Time) {
 	} else if !isTripped && wasTripped {
 		LogEvent("MONITOR_TRIP_CLEAR", "agy safety monitor recovered; account back in tool routing", map[string]any{"accountId": accountID})
 	}
+	return didReadDir
 }
 
 var (
@@ -1069,6 +1334,16 @@ func isMonitorTripWatcherRunning() bool {
 	return running
 }
 
+func monitorTripAccountHasInFlight(am *AccountManager, acc AccountProfile) bool {
+	if am != nil && am.AccountInFlight(acc.ID) > 0 {
+		return true
+	}
+	if acc.Primary && promptsInFlightCount() > 0 {
+		return true
+	}
+	return false
+}
+
 func (am *AccountManager) scanAllMonitorTrips(now time.Time) {
 	accs := am.ListAccounts()
 	enabledIDs := make(map[string]bool, len(accs))
@@ -1078,7 +1353,7 @@ func (am *AccountManager) scanAllMonitorTrips(now time.Time) {
 		}
 		enabledIDs[acc.ID] = true
 		dir := filepath.Join(am.AccountGeminiDir(acc.ID), "antigravity-cli", "log")
-		scanMonitorTripAccount(acc.ID, dir, now)
+		scanMonitorTripAccountWithActivity(acc.ID, dir, now, monitorTripAccountHasInFlight(am, acc))
 	}
 	PruneMonitorTripAccounts(enabledIDs)
 }

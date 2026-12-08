@@ -16,6 +16,10 @@ import (
 	gwcfg "agy-acp-gateway-go/internal/config"
 )
 
+func shouldRunStartupUsageSync() bool {
+	return !isChildAccountWorker() && !primaryAccountDisabled()
+}
+
 func main() {
 	if len(os.Args) == 2 {
 		switch os.Args[1] {
@@ -27,6 +31,7 @@ func main() {
 			os.Exit(0)
 		}
 	}
+	defer FlushLogs()
 	gwcfg.InitProcessGCDefaults()
 	// container first-run: make sure the default workspace and log dir exist
 	_ = os.MkdirAll(DefaultCwd, 0755)
@@ -50,8 +55,8 @@ func main() {
 	}
 
 	// Pre-warm SQLite index asynchronously so the first dashboard poll is instant, then release temp buffers to OS.
-	// Child account workers skip full startup usage directory scans; the primary gateway owns usage telemetry sync.
-	if !isChildAccountWorker() {
+	// Child account workers and disabled-primary routers skip full startup usage directory scans.
+	if shouldRunStartupUsageSync() {
 		go func() {
 			gwSids := getKnownGatewaySids()
 			convDir := ConversationsDir()
@@ -95,6 +100,7 @@ func main() {
 		})
 		if err := srv18890.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "18890 listen error: %v\n", err)
+			FlushLogs()
 			os.Exit(1)
 		}
 	}()
@@ -102,6 +108,7 @@ func main() {
 	go func() {
 		if err := srv18891.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			fmt.Fprintf(os.Stderr, "18891 listen error: %v\n", err)
+			FlushLogs()
 			os.Exit(1)
 		}
 	}()
@@ -161,4 +168,5 @@ func main() {
 	}
 	stopWg.Wait()
 	GlobalStore.Close()
+	FlushLogs()
 }

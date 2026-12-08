@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -16,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gwcfg "agy-acp-gateway-go/internal/config"
@@ -89,15 +91,46 @@ type clientKeysFileSchema struct {
 	Keys    []ClientAPIKey `json:"keys"`
 }
 
-// ClientKeyStore holds dashboard-issued client keys, indexed by digest.
+type clientKeyEntry struct {
+	key          ClientAPIKey
+	digest       [sha256.Size]byte
+	lastUsedUnix *atomic.Int64
+}
+
+func (e *clientKeyEntry) touchLastUsed(nowUnix int64) {
+	if e == nil || e.lastUsedUnix == nil {
+		return
+	}
+	prev := e.lastUsedUnix.Load()
+	if nowUnix <= prev {
+		return
+	}
+	e.lastUsedUnix.CompareAndSwap(prev, nowUnix)
+}
+
+type clientKeySnapshot struct {
+	cfgPtr         *gwcfg.Snapshot
+	clientKeysFile string
+	accountsFile   string
+	cfgStateDB     string
+	gatewayStateDB string
+	path           string
+	loaded         bool
+	loadErr        error
+	keys           []ClientAPIKey
+	byHash         map[[sha256.Size]byte]*clientKeyEntry
+	byID           map[string]*clientKeyEntry
+}
+
+// ClientKeyStore holds dashboard-issued client keys backed by an immutable atomic snapshot
+// indexed by [32]byte SHA-256 digest for lock-free hot-path lookups.
 type ClientKeyStore struct {
-	mu       sync.RWMutex
-	path     string
-	loaded   bool
-	loadErr  error
-	keys     []ClientAPIKey
-	byHash   map[string]int
-	lastUsed sync.Map // id -> time.Time (in-memory only)
+	snap    atomic.Pointer[clientKeySnapshot]
+	mu      sync.Mutex
+	path    string
+	loaded  bool
+	loadErr error
+	keys    []ClientAPIKey
 }
 
 var GlobalClientKeys = &ClientKeyStore{}
@@ -113,6 +146,25 @@ func resolveClientKeysFilePath() string {
 func clientKeyDigest(plain string) string {
 	sum := sha256.Sum256([]byte(plain))
 	return hex.EncodeToString(sum[:])
+}
+
+func parseClientKeyHexDigest(hashHex string) ([sha256.Size]byte, bool) {
+	var out [sha256.Size]byte
+	if len(hashHex) != sha256.Size*2 {
+		return out, false
+	}
+	n, err := hex.Decode(out[:], []byte(hashHex))
+	if err != nil || n != sha256.Size {
+		return out, false
+	}
+	return out, true
+}
+
+func cloneClientAPIKey(k ClientAPIKey) ClientAPIKey {
+	if len(k.AllowedModels) > 0 {
+		k.AllowedModels = append([]string(nil), k.AllowedModels...)
+	}
+	return k
 }
 
 func looksLikeClientKey(candidate string) bool {
@@ -134,65 +186,132 @@ func generateClientKeyPlaintext() (string, error) {
 	return ClientKeyPrefix + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// ensureLoaded (re)loads the store when the resolved file path changes (tests swap env per case).
-// Child account workers never honour client keys: the parent authenticates and forwards over loopback.
-func (s *ClientKeyStore) ensureLoaded() {
-	if isChildAccountWorker() {
-		return
+func (s *ClientKeyStore) publishSnapshotLocked(cfg *gwcfg.Snapshot, stateDB string, preserveLastUsed bool) *clientKeySnapshot {
+	var prevByID map[string]*clientKeyEntry
+	if preserveLastUsed {
+		if prev := s.snap.Load(); prev != nil {
+			prevByID = prev.byID
+		}
 	}
+	keysCopy := make([]ClientAPIKey, len(s.keys))
+	byHash := make(map[[sha256.Size]byte]*clientKeyEntry, len(s.keys))
+	byID := make(map[string]*clientKeyEntry, len(s.keys))
+	for i, k := range s.keys {
+		kc := cloneClientAPIKey(k)
+		keysCopy[i] = kc
+		var lu *atomic.Int64
+		if prevByID != nil {
+			if pe, ok := prevByID[kc.ID]; ok && pe != nil && pe.lastUsedUnix != nil {
+				lu = pe.lastUsedUnix
+			}
+		}
+		if lu == nil {
+			lu = &atomic.Int64{}
+		}
+		digest, ok := parseClientKeyHexDigest(kc.Hash)
+		entry := &clientKeyEntry{
+			key:          kc,
+			digest:       digest,
+			lastUsedUnix: lu,
+		}
+		if ok {
+			byHash[digest] = entry
+		}
+		byID[kc.ID] = entry
+	}
+	snap := &clientKeySnapshot{
+		cfgPtr:         cfg,
+		clientKeysFile: cfg.ClientKeysFile,
+		accountsFile:   cfg.AccountsFile,
+		cfgStateDB:     cfg.GatewayStateDB,
+		gatewayStateDB: stateDB,
+		path:           s.path,
+		loaded:         s.loaded,
+		loadErr:        s.loadErr,
+		keys:           keysCopy,
+		byHash:         byHash,
+		byID:           byID,
+	}
+	s.snap.Store(snap)
+	return snap
+}
+
+func (s *ClientKeyStore) ensureLoadedLocked(cfg *gwcfg.Snapshot, stateDB string) *clientKeySnapshot {
 	p := resolveClientKeysFilePath()
-	s.mu.RLock()
-	ok := s.loaded && s.path == p
-	s.mu.RUnlock()
-	if ok {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.loaded && s.path == p {
-		return
+		if cur := s.snap.Load(); cur != nil && cur.loaded && cur.path == p &&
+			cur.clientKeysFile == cfg.ClientKeysFile && cur.accountsFile == cfg.AccountsFile &&
+			cur.cfgStateDB == cfg.GatewayStateDB && cur.gatewayStateDB == stateDB {
+			return cur
+		}
+		return s.publishSnapshotLocked(cfg, stateDB, true)
 	}
 	s.path = p
 	s.loaded = true
 	s.loadErr = nil
 	s.keys = nil
-	s.byHash = map[string]int{}
 	fi, err := os.Lstat(p)
 	if err != nil {
 		if !os.IsNotExist(err) {
 			s.loadErr = errors.New("client key store is unreadable")
 		}
-		return
+		return s.publishSnapshotLocked(cfg, stateDB, false)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		s.loadErr = errors.New("client key store must be a regular non-symlink file")
-		return
+		return s.publishSnapshotLocked(cfg, stateDB, false)
 	}
 	b, err := os.ReadFile(p)
 	if err != nil {
 		s.loadErr = errors.New("client key store is unreadable")
-		return
+		return s.publishSnapshotLocked(cfg, stateDB, false)
 	}
 	var f clientKeysFileSchema
 	if err := json.Unmarshal(b, &f); err != nil {
 		s.loadErr = errors.New("client key store is malformed")
-		return
+		return s.publishSnapshotLocked(cfg, stateDB, false)
 	}
+	seenHash := make(map[[sha256.Size]byte]struct{}, len(f.Keys))
 	for _, k := range f.Keys {
 		k.Hash = strings.ToLower(strings.TrimSpace(k.Hash))
-		if len(k.Hash) != sha256.Size*2 || k.ID == "" {
+		digest, ok := parseClientKeyHexDigest(k.Hash)
+		if !ok || k.ID == "" {
 			continue
 		}
-		if _, dup := s.byHash[k.Hash]; dup {
+		if _, dup := seenHash[digest]; dup {
 			continue
 		}
+		seenHash[digest] = struct{}{}
 		k.Scope, k.ScopeID = normalizeClientKeyScope(k.Scope, k.ScopeID)
 		if len(k.AllowedModels) > 0 {
 			k.AllowedModels = normalizeCanonicalModelList(k.AllowedModels)
 		}
-		s.byHash[k.Hash] = len(s.keys)
 		s.keys = append(s.keys, k)
 	}
+	return s.publishSnapshotLocked(cfg, stateDB, false)
+}
+
+// loadSnapshot returns the current immutable snapshot with zero mutex locks on the hot path.
+// Child account workers never honour client keys: the parent authenticates and forwards over loopback.
+func (s *ClientKeyStore) loadSnapshot() *clientKeySnapshot {
+	cfg := gwcfg.Current()
+	if cfg.ChildAccountWorker {
+		return nil
+	}
+	stateDB := GatewayStateDB
+	if snap := s.snap.Load(); snap != nil && snap.loaded && snap.gatewayStateDB == stateDB {
+		if snap.cfgPtr == cfg {
+			return snap
+		}
+		if snap.clientKeysFile == cfg.ClientKeysFile &&
+			snap.accountsFile == cfg.AccountsFile &&
+			snap.cfgStateDB == cfg.GatewayStateDB {
+			return snap
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ensureLoadedLocked(cfg, stateDB)
 }
 
 func (s *ClientKeyStore) saveLocked() error {
@@ -203,83 +322,105 @@ func (s *ClientKeyStore) saveLocked() error {
 	return writeAtomicFileWithPerm(s.path, append(b, '\n'), 0o600, false)
 }
 
-func (s *ClientKeyStore) reindexLocked() {
-	s.byHash = make(map[string]int, len(s.keys))
-	for i, k := range s.keys {
-		s.byHash[k.Hash] = i
-	}
-}
-
 // LoadError reports a fail-closed condition (unreadable or corrupt store file).
 func (s *ClientKeyStore) LoadError() error {
-	s.ensureLoaded()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.loadErr
+	snap := s.loadSnapshot()
+	if snap == nil {
+		return nil
+	}
+	return snap.loadErr
 }
 
 // HasAny reports whether any client key record exists (enabled or not). Issuing a key turns
 // data-plane auth on even without AGY_API_KEYS, and disabling a key must not silently reopen it.
 func (s *ClientKeyStore) HasAny() bool {
-	s.ensureLoaded()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.keys) > 0 || s.loadErr != nil
+	snap := s.loadSnapshot()
+	if snap == nil {
+		return false
+	}
+	return len(snap.keys) > 0 || snap.loadErr != nil
+}
+
+func sha256StringZeroAlloc(s string) [sha256.Size]byte {
+	if len(s) <= 128 {
+		var buf [128]byte
+		n := copy(buf[:], s)
+		return sha256.Sum256(buf[:n])
+	}
+	return sha256.Sum256([]byte(s))
+}
+
+func (snap *clientKeySnapshot) lookupEntry(candidate string) (*clientKeyEntry, bool) {
+	if snap == nil || len(snap.byHash) == 0 || !looksLikeClientKey(candidate) {
+		return nil, false
+	}
+	sum := sha256StringZeroAlloc(candidate)
+	entry, ok := snap.byHash[sum]
+	if !ok || entry == nil {
+		return nil, false
+	}
+	if subtle.ConstantTimeCompare(entry.digest[:], sum[:]) != 1 {
+		return nil, false
+	}
+	return entry, true
+}
+
+func (s *ClientKeyStore) lookupEntry(candidate string) (*clientKeyEntry, bool) {
+	if !looksLikeClientKey(candidate) {
+		return nil, false
+	}
+	return s.loadSnapshot().lookupEntry(candidate)
 }
 
 // Lookup returns the record for candidate regardless of enabled state.
 func (s *ClientKeyStore) Lookup(candidate string) (ClientAPIKey, bool) {
-	if !looksLikeClientKey(candidate) {
+	entry, ok := s.lookupEntry(candidate)
+	if !ok {
 		return ClientAPIKey{}, false
 	}
-	s.ensureLoaded()
-	d := clientKeyDigest(candidate)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	idx, ok := s.byHash[d]
-	if !ok || idx >= len(s.keys) {
-		return ClientAPIKey{}, false
-	}
-	k := s.keys[idx]
-	if subtle.ConstantTimeCompare([]byte(k.Hash), []byte(d)) != 1 {
-		return ClientAPIKey{}, false
-	}
-	return k, true
+	return entry.key, true
 }
 
 // MatchReadOnly returns an enabled client key for candidate without updating lastUsed.
 func (s *ClientKeyStore) MatchReadOnly(candidate string) (ClientAPIKey, bool) {
-	k, ok := s.Lookup(candidate)
-	if !ok || !k.Enabled {
+	entry, ok := s.lookupEntry(candidate)
+	if !ok || !entry.key.Enabled {
 		return ClientAPIKey{}, false
 	}
-	return k, true
+	return entry.key, true
 }
 
-// Match returns an enabled client key for candidate and records its last use.
+// Match returns an enabled client key for candidate and records its last use (throttled to 1s).
 func (s *ClientKeyStore) Match(candidate string) (ClientAPIKey, bool) {
-	k, ok := s.MatchReadOnly(candidate)
-	if !ok {
+	entry, ok := s.lookupEntry(candidate)
+	if !ok || !entry.key.Enabled {
 		return ClientAPIKey{}, false
 	}
-	s.lastUsed.Store(k.ID, time.Now())
-	return k, true
+	entry.touchLastUsed(time.Now().Unix())
+	return entry.key, true
 }
 
 func (s *ClientKeyStore) List() []ClientAPIKey {
-	s.ensureLoaded()
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]ClientAPIKey, len(s.keys))
-	copy(out, s.keys)
+	snap := s.loadSnapshot()
+	if snap == nil || len(snap.keys) == 0 {
+		return []ClientAPIKey{}
+	}
+	out := make([]ClientAPIKey, len(snap.keys))
+	for i, k := range snap.keys {
+		out[i] = cloneClientAPIKey(k)
+	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 	return out
 }
 
 func (s *ClientKeyStore) LastUsed(id string) time.Time {
-	if v, ok := s.lastUsed.Load(id); ok {
-		if t, ok := v.(time.Time); ok {
-			return t
+	snap := s.loadSnapshot()
+	if snap == nil {
+		return time.Time{}
+	}
+	if entry, ok := snap.byID[id]; ok && entry != nil && entry.lastUsedUnix != nil {
+		if ts := entry.lastUsedUnix.Load(); ts > 0 {
+			return time.Unix(ts, 0).UTC()
 		}
 	}
 	return time.Time{}
@@ -352,7 +493,6 @@ func (s *ClientKeyStore) Create(in ClientKeyInput) (ClientAPIKey, string, error)
 	if err := validateClientKeyInput(&in); err != nil {
 		return ClientAPIKey{}, "", err
 	}
-	s.ensureLoaded()
 	plain, err := generateClientKeyPlaintext()
 	if err != nil {
 		return ClientAPIKey{}, "", errors.New("无法生成随机密钥")
@@ -374,8 +514,13 @@ func (s *ClientKeyStore) Create(in ClientKeyInput) (ClientAPIKey, string, error)
 	if rec.Name == "" {
 		rec.Name = rec.ID
 	}
+	cfg := gwcfg.Current()
+	stateDB := GatewayStateDB
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !cfg.ChildAccountWorker {
+		s.ensureLoadedLocked(cfg, stateDB)
+	}
 	if s.loadErr != nil {
 		return ClientAPIKey{}, "", s.loadErr
 	}
@@ -388,8 +533,8 @@ func (s *ClientKeyStore) Create(in ClientKeyInput) (ClientAPIKey, string, error)
 		s.keys = prev
 		return ClientAPIKey{}, "", errors.New("保存客户端 Key 失败")
 	}
-	s.reindexLocked()
-	return rec, plain, nil
+	s.publishSnapshotLocked(cfg, stateDB, true)
+	return cloneClientAPIKey(rec), plain, nil
 }
 
 // Update edits metadata/scope/models/enabled state; the secret itself never changes.
@@ -401,9 +546,13 @@ func (s *ClientKeyStore) Update(in ClientKeyInput) (ClientAPIKey, error) {
 	if err := validateClientKeyInput(&in); err != nil {
 		return ClientAPIKey{}, err
 	}
-	s.ensureLoaded()
+	cfg := gwcfg.Current()
+	stateDB := GatewayStateDB
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !cfg.ChildAccountWorker {
+		s.ensureLoadedLocked(cfg, stateDB)
+	}
 	if s.loadErr != nil {
 		return ClientAPIKey{}, s.loadErr
 	}
@@ -428,16 +577,21 @@ func (s *ClientKeyStore) Update(in ClientKeyInput) (ClientAPIKey, error) {
 			s.keys = prev
 			return ClientAPIKey{}, errors.New("保存客户端 Key 失败")
 		}
-		return k, nil
+		s.publishSnapshotLocked(cfg, stateDB, true)
+		return cloneClientAPIKey(k), nil
 	}
 	return ClientAPIKey{}, fmt.Errorf("客户端 Key %q 不存在", id)
 }
 
 // SetEnabled toggles a key without touching other fields.
 func (s *ClientKeyStore) SetEnabled(id string, enabled bool) (ClientAPIKey, error) {
-	s.ensureLoaded()
+	cfg := gwcfg.Current()
+	stateDB := GatewayStateDB
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !cfg.ChildAccountWorker {
+		s.ensureLoadedLocked(cfg, stateDB)
+	}
 	if s.loadErr != nil {
 		return ClientAPIKey{}, s.loadErr
 	}
@@ -450,7 +604,8 @@ func (s *ClientKeyStore) SetEnabled(id string, enabled bool) (ClientAPIKey, erro
 				s.keys[i] = prev
 				return ClientAPIKey{}, errors.New("保存客户端 Key 失败")
 			}
-			return s.keys[i], nil
+			s.publishSnapshotLocked(cfg, stateDB, true)
+			return cloneClientAPIKey(s.keys[i]), nil
 		}
 	}
 	return ClientAPIKey{}, fmt.Errorf("客户端 Key %q 不存在", id)
@@ -459,9 +614,13 @@ func (s *ClientKeyStore) SetEnabled(id string, enabled bool) (ClientAPIKey, erro
 // Delete revokes a key permanently.
 func (s *ClientKeyStore) Delete(id string) error {
 	id = strings.TrimSpace(id)
-	s.ensureLoaded()
+	cfg := gwcfg.Current()
+	stateDB := GatewayStateDB
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !cfg.ChildAccountWorker {
+		s.ensureLoadedLocked(cfg, stateDB)
+	}
 	if s.loadErr != nil {
 		return s.loadErr
 	}
@@ -473,8 +632,7 @@ func (s *ClientKeyStore) Delete(id string) error {
 				s.keys = prev
 				return errors.New("保存客户端 Key 失败")
 			}
-			s.reindexLocked()
-			s.lastUsed.Delete(id)
+			s.publishSnapshotLocked(cfg, stateDB, true)
 			return nil
 		}
 	}
@@ -484,9 +642,13 @@ func (s *ClientKeyStore) Delete(id string) error {
 // --- Request integration ---
 
 // clientKeyForRequest returns the enabled client key presented by r without mutating lastUsed.
+// Reads from single-pass resolvedCallerAuth in r.Context() when available (0 SHA-256 hashes, 0 locks).
 func clientKeyForRequest(r *http.Request) (ClientAPIKey, bool) {
 	if r == nil {
 		return ClientAPIKey{}, false
+	}
+	if resolved := resolvedCallerAuthFromContext(r.Context()); resolved != nil {
+		return resolved.clientKey, resolved.hasClientKey
 	}
 	return GlobalClientKeys.MatchReadOnly(requestKey(r))
 }
@@ -498,12 +660,40 @@ func (s *ClientKeyStore) ResetForTest() {
 	s.loaded = false
 	s.loadErr = nil
 	s.keys = nil
-	s.byHash = nil
+	s.snap.Store(nil)
 	s.mu.Unlock()
-	s.lastUsed.Range(func(k, _ any) bool {
-		s.lastUsed.Delete(k)
-		return true
-	})
+}
+
+type cachedRoutingHintsCtxKey struct{}
+
+// withCachedRoutingHints stores extracted requestRoutingHints in r.Context() so downstream
+// routing (extractRequestRoutingHintsV2WithWriter / TryRouteAPIRequestWithFinish) avoids
+// redundant JSON parsing. The cached copy clears rawBody so clearPreReadBody(r) can still
+// release large payloads for GC before SSE streaming begins.
+func withCachedRoutingHints(r *http.Request, hints requestRoutingHints) *http.Request {
+	if r == nil {
+		return nil
+	}
+	h := hints
+	h.rawBody = nil
+	return r.WithContext(context.WithValue(r.Context(), cachedRoutingHintsCtxKey{}, &h))
+}
+
+// cachedRoutingHintsFromContext returns cached requestRoutingHints previously attached to r.Context(),
+// re-hydrating rawBody from preReadBodyFromContext(r) if still present.
+func cachedRoutingHintsFromContext(r *http.Request) (requestRoutingHints, bool) {
+	if r == nil {
+		return requestRoutingHints{}, false
+	}
+	h, ok := r.Context().Value(cachedRoutingHintsCtxKey{}).(*requestRoutingHints)
+	if !ok || h == nil {
+		return requestRoutingHints{}, false
+	}
+	out := *h
+	if pre, hasPre := preReadBodyFromContext(r); hasPre {
+		out.rawBody = pre
+	}
+	return out, true
 }
 
 func isClientKeyModelGatedPath(r *http.Request) bool {
@@ -584,7 +774,10 @@ func enforceClientKeyModelAllowlist(w http.ResponseWriter, r *http.Request) (*ht
 		}
 		return r, true
 	}
-	hints := extractRequestRoutingHintsV2(r)
+	hints, hasCached := cachedRoutingHintsFromContext(r)
+	if !hasCached {
+		hints = extractRequestRoutingHintsV2WithWriter(w, r)
+	}
 	if hints.tooLarge {
 		writeAccountRouteError(w, p, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body exceeds maximum size")
 		return r, false
@@ -595,6 +788,9 @@ func enforceClientKeyModelAllowlist(w http.ResponseWriter, r *http.Request) (*ht
 	}
 	if hints.rawBody != nil {
 		r = withPreReadBody(r, hints.rawBody)
+	}
+	if !hasCached {
+		r = withCachedRoutingHints(r, hints)
 	}
 	if hints.malformedJSON {
 		return r, true

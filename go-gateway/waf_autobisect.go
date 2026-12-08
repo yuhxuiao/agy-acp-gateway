@@ -1,8 +1,11 @@
 package main
 
 import (
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -10,6 +13,18 @@ import (
 	"time"
 
 	"agy-acp-gateway-go/internal/cleanroom"
+)
+
+const (
+	// internalWafPrompt429Header is stamped ("1") on internal gateway HTTP responses when
+	// WAF auto-bisect proved a prompt-specific 429 (baseOK && fullHit429 && !healed) so
+	// multi-account routers skip account family cooldown and cross-account failover.
+	internalWafPrompt429Header = "X-Agy-Waf-Prompt-429"
+	// InternalWafPrompt429Header is the exported alias of internalWafPrompt429Header.
+	InternalWafPrompt429Header = internalWafPrompt429Header
+
+	wafCleanCacheMaxEntries = 256
+	wafCleanCacheDefaultTTL = 30 * time.Minute
 )
 
 type wafRewriteRule = cleanroom.WafRewriteRule
@@ -22,15 +37,248 @@ type wafRuleCache struct {
 	rules   []wafRewriteRule
 }
 
+type wafStatSnapshot struct {
+	path      string
+	exists    bool
+	notExist  bool
+	mtimeNs   int64
+	size      int64
+	expiresNs int64
+}
+
 var (
 	globalWafRules       wafRuleCache
+	wafStatCache         atomic.Pointer[wafStatSnapshot]
+	wafStatCacheTTL      = time.Second
 	wafBisectMu          sync.Mutex
 	wafCooldownMu        sync.Mutex
 	wafCooldownUntil     time.Time
 	WafBisectCooldownDur = 30 * time.Second
 	WafBisectMaxProbes   = 28
 	WafBisectHealedTotal atomic.Int64
+	WafCleanCacheTTL     = wafCleanCacheDefaultTTL
+	globalWafCleanCache  = wafCleanCandCache{maxSize: wafCleanCacheMaxEntries}
+	wafAutoBisectProbeFn = runWafAutoBisectProbe
 )
+
+type wafCleanCacheEntry struct {
+	key       [32]byte
+	expiresAt time.Time
+}
+
+type wafCleanCandCache struct {
+	mu      sync.Mutex
+	epoch   uint64
+	ll      *list.List
+	byKey   map[[32]byte]*list.Element
+	maxSize int
+}
+
+func (c *wafCleanCandCache) resetLocked(epoch uint64) {
+	c.epoch = epoch
+	c.ll = nil
+	c.byKey = nil
+}
+
+func (c *wafCleanCandCache) reset() {
+	c.mu.Lock()
+	c.resetLocked(wafPersistEpoch.Load())
+	c.mu.Unlock()
+}
+
+func (c *wafCleanCandCache) isClean(key [32]byte, curEpoch uint64, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != curEpoch {
+		c.resetLocked(curEpoch)
+		return false
+	}
+	if c.byKey == nil {
+		return false
+	}
+	elem, ok := c.byKey[key]
+	if !ok {
+		return false
+	}
+	ent := elem.Value.(*wafCleanCacheEntry)
+	if !now.Before(ent.expiresAt) {
+		c.ll.Remove(elem)
+		delete(c.byKey, key)
+		return false
+	}
+	c.ll.MoveToFront(elem)
+	return true
+}
+
+func (c *wafCleanCandCache) markClean(key [32]byte, curEpoch uint64, now time.Time) {
+	ttl := WafCleanCacheTTL
+	if ttl <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.epoch != curEpoch {
+		c.resetLocked(curEpoch)
+	}
+	if c.ll == nil {
+		c.ll = list.New()
+		c.byKey = make(map[[32]byte]*list.Element, 16)
+	}
+	if elem, ok := c.byKey[key]; ok {
+		ent := elem.Value.(*wafCleanCacheEntry)
+		ent.expiresAt = now.Add(ttl)
+		c.ll.MoveToFront(elem)
+		return
+	}
+	maxSz := c.maxSize
+	if maxSz <= 0 {
+		maxSz = wafCleanCacheMaxEntries
+	}
+	elem := c.ll.PushFront(&wafCleanCacheEntry{
+		key:       key,
+		expiresAt: now.Add(ttl),
+	})
+	c.byKey[key] = elem
+	for c.ll.Len() > maxSz {
+		tail := c.ll.Back()
+		if tail == nil {
+			break
+		}
+		ent := tail.Value.(*wafCleanCacheEntry)
+		delete(c.byKey, ent.key)
+		c.ll.Remove(tail)
+	}
+}
+
+func (c *wafCleanCandCache) len() int {
+	c.mu.Lock()
+	n := len(c.byKey)
+	c.mu.Unlock()
+	return n
+}
+
+func hashBisectCandidates(cands []bisectCandidate) [32]byte {
+	h := sha256.New()
+	var prefix [2]byte
+	for _, cand := range cands {
+		if cand.InPrompt {
+			prefix[0] = 'P'
+		} else {
+			prefix[0] = 'S'
+		}
+		prefix[1] = 0
+		h.Write(prefix[:])
+		h.Write([]byte(cand.Text))
+		h.Write([]byte{0})
+	}
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
+// WafBisectResult captures the structured outcome of a WAF auto-bisect run.
+type WafBisectResult struct {
+	Healed        bool
+	Learned       string
+	PromptWaf429  bool
+	CleanCacheHit bool
+	ProbesUsed    int
+}
+
+// WafPrompt429Error indicates that Probe 1 succeeded (baseOK) and Probe 2 reproduced 429
+// (fullHit429) without healing: the 429 is prompt-specific rather than account quota/capacity.
+type WafPrompt429Error struct {
+	Detail  string
+	Learned string
+}
+
+func (e *WafPrompt429Error) Error() string {
+	det := strings.TrimSpace(e.Detail)
+	if det == "" {
+		det = "RESOURCE_EXHAUSTED (code 429): Prompt rejected by upstream filter."
+	}
+	return det
+}
+
+// IsWafPrompt429Error reports whether err wraps a *WafPrompt429Error.
+func IsWafPrompt429Error(err error) bool {
+	var wpe *WafPrompt429Error
+	return errors.As(err, &wpe)
+}
+
+// StampWafPrompt429Header stamps X-Agy-Waf-Prompt-429: 1 on h when non-nil.
+func StampWafPrompt429Header(h http.Header) {
+	if h != nil {
+		h.Set(internalWafPrompt429Header, "1")
+	}
+}
+
+// HasWafPrompt429Header reports whether h carries X-Agy-Waf-Prompt-429: 1.
+func HasWafPrompt429Header(h http.Header) bool {
+	return h != nil && strings.TrimSpace(h.Get(internalWafPrompt429Header)) == "1"
+}
+
+type wafPrompt429SignalKey struct{}
+
+// WithWafPrompt429Flag attaches a mutable signal flag to ctx so HTTP handlers and
+// upstream callers can detect prompt-specific WAF 429s across RunTurn boundaries.
+func WithWafPrompt429Flag(ctx context.Context) (context.Context, *atomic.Bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	flag := &atomic.Bool{}
+	return context.WithValue(ctx, wafPrompt429SignalKey{}, flag), flag
+}
+
+func markWafPrompt429InContext(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if flag, ok := ctx.Value(wafPrompt429SignalKey{}).(*atomic.Bool); ok && flag != nil {
+		flag.Store(true)
+	}
+}
+
+func isWafPrompt429InContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	if flag, ok := ctx.Value(wafPrompt429SignalKey{}).(*atomic.Bool); ok && flag != nil {
+		return flag.Load()
+	}
+	return false
+}
+
+func invalidateWafStatCache() {
+	wafStatCache.Store(nil)
+}
+
+func statWafRulesFileCached(target string) (exists, notExist bool, mtimeNs, size int64) {
+	ttl := wafStatCacheTTL
+	nowNs := time.Now().UnixNano()
+	if ttl > 0 {
+		if snap := wafStatCache.Load(); snap != nil && snap.path == target && nowNs < snap.expiresNs {
+			return snap.exists, snap.notExist, snap.mtimeNs, snap.size
+		}
+	}
+	st, err := os.Stat(target)
+	snap := &wafStatSnapshot{
+		path:      target,
+		expiresNs: nowNs + int64(ttl),
+	}
+	if err != nil {
+		snap.exists = false
+		snap.notExist = errors.Is(err, os.ErrNotExist)
+	} else {
+		snap.exists = true
+		snap.mtimeNs = st.ModTime().UnixNano()
+		snap.size = st.Size()
+	}
+	if ttl > 0 {
+		wafStatCache.Store(snap)
+	}
+	return snap.exists, snap.notExist, snap.mtimeNs, snap.size
+}
 
 type wafFastCancelledError struct {
 	Detail string
@@ -53,6 +301,8 @@ func (e *wafFastCancelledError) toSoftError() *SoftError {
 }
 
 func resetWafRuleCacheForTest() {
+	invalidateWafStatCache()
+	globalWafCleanCache.reset()
 	globalWafRules.mu.Lock()
 	globalWafRules.path = ""
 	globalWafRules.mtimeNs = 0
@@ -70,21 +320,24 @@ func loadDynamicWafRules() []wafRewriteRule {
 	if target == "" {
 		return nil
 	}
-	st, err := os.Stat(target)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			globalWafRules.mu.Lock()
-			if globalWafRules.path == target && len(globalWafRules.rules) > 0 {
-				globalWafRules.rules = nil
-				globalWafRules.mtimeNs = 0
-				globalWafRules.size = 0
+	exists, notExist, mtimeNs, sz := statWafRulesFileCached(target)
+	if !exists {
+		if notExist {
+			globalWafRules.mu.RLock()
+			needClear := globalWafRules.path == target && len(globalWafRules.rules) > 0
+			globalWafRules.mu.RUnlock()
+			if needClear {
+				globalWafRules.mu.Lock()
+				if globalWafRules.path == target && len(globalWafRules.rules) > 0 {
+					globalWafRules.rules = nil
+					globalWafRules.mtimeNs = 0
+					globalWafRules.size = 0
+				}
+				globalWafRules.mu.Unlock()
 			}
-			globalWafRules.mu.Unlock()
 		}
 		return nil
 	}
-	mtimeNs := st.ModTime().UnixNano()
-	sz := st.Size()
 
 	globalWafRules.mu.RLock()
 	if globalWafRules.path == target && globalWafRules.mtimeNs == mtimeNs && globalWafRules.size == sz {
@@ -142,26 +395,29 @@ func currentWafStateKey() wafStateKey {
 	if target == "" {
 		return wafStateKey{persistEpoch: epoch}
 	}
-	st, err := os.Stat(target)
-	if err != nil {
+	exists, _, mtimeNs, sz := statWafRulesFileCached(target)
+	if !exists {
 		return wafStateKey{path: target, exists: false, persistEpoch: epoch}
 	}
 	return wafStateKey{
 		path:         target,
 		exists:       true,
-		mtimeNs:      st.ModTime().UnixNano(),
-		size:         st.Size(),
+		mtimeNs:      mtimeNs,
+		size:         sz,
 		persistEpoch: epoch,
 	}
 }
 
 func persistDynamicWafRule(literal, source string) error {
 	target := effectiveWafRulesFile()
+	invalidateWafStatCache()
 	existing := loadDynamicWafRules()
 	if err := cleanroom.PersistRuleFile(target, literal, source, existing); err != nil {
 		return err
 	}
 	wafPersistEpoch.Add(1)
+	globalWafCleanCache.reset()
+	invalidateWafStatCache()
 	_ = loadDynamicWafRules()
 	return nil
 }
@@ -346,20 +602,36 @@ func runWafAutoBisectProbe(parentCtx context.Context, sysText, userText string) 
 // waf_rewrite_rules.json (peeling multiple independent triggers iteratively within budget)
 // so the immediate replay and all future sessions succeed cleanly.
 func runWafAutoBisectAndPersist(ctx context.Context, convKey, prunedSys string, rawPromptBlocks []map[string]any) (healed bool, learned string) {
+	res := RunWafAutoBisectDetailed(ctx, convKey, prunedSys, rawPromptBlocks)
+	return res.Healed, res.Learned
+}
+
+// RunWafAutoBisectDetailed executes WAF auto-bisect and returns a structured WafBisectResult.
+// When Probe 1 succeeds (baseOK) and Probe 2 reproduces 429 (fullHit429) without healing,
+// PromptWaf429 is set to true and any context flag from WithWafPrompt429Flag is marked so
+// HTTP handlers can stamp X-Agy-Waf-Prompt-429: 1 and skip account family cooldown/failover.
+func RunWafAutoBisectDetailed(ctx context.Context, convKey, prunedSys string, rawPromptBlocks []map[string]any) WafBisectResult {
 	if !WafAutoBisectEnabled || isWafBisectInCooldown() {
-		return false, ""
+		return WafBisectResult{}
 	}
 	cands := extractBisectCandidates(prunedSys, rawPromptBlocks)
 	if len(cands) == 0 {
-		return false, ""
+		return WafBisectResult{}
+	}
+	candHash := hashBisectCandidates(cands)
+	if globalWafCleanCache.isClean(candHash, wafPersistEpoch.Load(), time.Now()) {
+		return WafBisectResult{CleanCacheHit: true}
 	}
 	if !wafBisectMu.TryLock() {
-		return false, ""
+		return WafBisectResult{}
 	}
 	defer wafBisectMu.Unlock()
 
 	if isWafBisectInCooldown() {
-		return false, ""
+		return WafBisectResult{}
+	}
+	if globalWafCleanCache.isClean(candHash, wafPersistEpoch.Load(), time.Now()) {
+		return WafBisectResult{CleanCacheHit: true}
 	}
 
 	probesUsed := 0
@@ -367,13 +639,17 @@ func runWafAutoBisectAndPersist(ctx context.Context, convKey, prunedSys string, 
 	if maxProbes < 6 {
 		maxProbes = 6
 	}
+	probeFn := wafAutoBisectProbeFn
+	if probeFn == nil {
+		probeFn = runWafAutoBisectProbe
+	}
 	probe := func(sub []bisectCandidate) (ok200, hit429, hardErr bool) {
 		if probesUsed >= maxProbes || (ctx != nil && ctx.Err() != nil) {
 			return false, false, true
 		}
 		probesUsed++
 		sTxt, uTxt := buildBisectProbeInputs(sub)
-		ok, h429, pErr := runWafAutoBisectProbe(ctx, sTxt, uTxt)
+		ok, h429, pErr := probeFn(ctx, sTxt, uTxt)
 		return ok, h429, (!ok && !h429 && pErr != nil)
 	}
 
@@ -386,13 +662,17 @@ func runWafAutoBisectAndPersist(ctx context.Context, convKey, prunedSys string, 
 			"convKey":    convKey,
 			"probesUsed": probesUsed,
 		})
-		return false, ""
+		return WafBisectResult{ProbesUsed: probesUsed}
 	}
 
 	// Probe 2: Full candidate set. Must reproduce 429 to confirm trigger is in harness boilerplate.
 	fullOK, fullHit429, fullErr := probe(cands)
 	if fullErr || !fullHit429 {
 		if !fullHit429 {
+			if fullOK && !fullErr {
+				globalWafCleanCache.markClean(candHash, wafPersistEpoch.Load(), time.Now())
+			}
+			markWafBisectCooldown()
 			LogEvent("WAF_AUTOBISECT_PROBE_MISMATCH", "Full candidate set probe on flash-low/nil-tools did not reproduce 429; trigger may reside in tool schemas, user prose, or model-tier-specific gate", map[string]any{
 				"convKey":    convKey,
 				"candidates": len(cands),
@@ -401,7 +681,7 @@ func runWafAutoBisectAndPersist(ctx context.Context, convKey, prunedSys string, 
 				"probesUsed": probesUsed,
 			})
 		}
-		return false, ""
+		return WafBisectResult{ProbesUsed: probesUsed}
 	}
 
 	// Iterative binary search + immediate persistence to peel 1 or more independent offending sentences.
@@ -470,19 +750,37 @@ func runWafAutoBisectAndPersist(ctx context.Context, convKey, prunedSys string, 
 			}
 		}
 		if len(without) == 0 {
-			return true, strings.Join(learnedRules, "\n")
+			return WafBisectResult{
+				Healed:     true,
+				Learned:    strings.Join(learnedRules, "\n"),
+				ProbesUsed: probesUsed,
+			}
 		}
 		cleanOK, cleanHit429, cleanErr := probe(without)
 		if cleanErr {
 			break
 		}
 		if cleanOK {
-			return true, strings.Join(learnedRules, "\n")
+			return WafBisectResult{
+				Healed:     true,
+				Learned:    strings.Join(learnedRules, "\n"),
+				ProbesUsed: probesUsed,
+			}
 		}
 		if !cleanHit429 {
 			break
 		}
 		remaining = without
 	}
-	return false, strings.Join(learnedRules, "\n")
+
+	// Probe 1 succeeded (baseOK) and Probe 2 reproduced 429 (fullHit429), yet bisect exited
+	// without healing all offending triggers: signal prompt-specific WAF 429 so routers skip
+	// account family cooldown and cross-account failover.
+	markWafPrompt429InContext(ctx)
+	return WafBisectResult{
+		Healed:       false,
+		Learned:      strings.Join(learnedRules, "\n"),
+		PromptWaf429: true,
+		ProbesUsed:   probesUsed,
+	}
 }

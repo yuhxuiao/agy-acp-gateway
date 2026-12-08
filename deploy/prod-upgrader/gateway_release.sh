@@ -48,6 +48,7 @@ rollback() {
   elif [ "$result" -ne 0 ]; then
     echo NOT_STARTED > "$release_dir/result"
   fi
+  rm -f "$release_dir/bin/agy-acp-900k"
   exit "$result"
 }
 trap rollback EXIT
@@ -160,16 +161,12 @@ docker build -q \
   --build-arg "AGY_BUILT_AT=$built_at" \
   -t "$image" \
   "$release_dir" >/dev/null
+rm -f "$release_dir/bin/agy-acp-900k"
 docker image tag "$image" "$sha_image"
 test "$(docker run --rm --network none --entrypoint sha256sum "$image" /app/bin/agy-acp-gateway | cut -d ' ' -f1)" = "$GW_SHA"
 
 changed=1
 docker compose stop -t 20 agy-acp-gateway
-mkdir -p "$release_dir/state"
-chmod 700 "$release_dir/state"
-for f in data/gateway.db data/gateway.db-wal data/gateway.db-shm; do
-  if [ -f "$f" ]; then cp -p "$f" "$release_dir/state/"; fi
-done
 cp -p "$release_dir/bin/agy-acp-gateway" bin/agy-acp-gateway.install
 mv bin/agy-acp-gateway.install bin/agy-acp-gateway
 docker image tag "$image" agy-acp-gateway:local
@@ -381,4 +378,101 @@ else
   exit "$smoke_rc"
 fi
 changed=0
+# Best-effort post-cutover GC: prune old releases/* and old agy-acp-gateway:* rollback tags keeping newest 3 anchors.
+python3 -I - "$ROOT/releases" "$release_dir" "$CONTAINER" "$image" "$sha_image" "$rollback_image" "$prev_sha_image" <<'PY' || true
+import os, pathlib, shutil, subprocess, sys
+
+releases_dir = pathlib.Path(sys.argv[1])
+current_rel = pathlib.Path(sys.argv[2]).resolve()
+container = sys.argv[3]
+live_tags = {
+    "agy-acp-gateway:local",
+    sys.argv[4],
+    sys.argv[5],
+}
+rollback_protected_tags = {
+    sys.argv[6],
+    sys.argv[7],
+}
+protected_tags = live_tags | rollback_protected_tags
+keep = max(1, int(os.environ.get("AGY_RELEASE_KEEP", "3") or "3"))
+
+# 1. Prune old releases/* directories (keep newest `keep`, always protecting current_rel and staged READY dirs).
+if not releases_dir.is_symlink() and releases_dir.is_dir():
+    rel_root = releases_dir.resolve()
+    entries = []
+    for d in releases_dir.iterdir():
+        if d.is_symlink() or not d.is_dir():
+            continue
+        try:
+            resolved = d.resolve()
+            if resolved.parent != rel_root:
+                continue
+            mtime = d.lstat().st_mtime
+        except OSError:
+            continue
+        entries.append((mtime, d.name, d, resolved))
+    entries.sort(reverse=True)
+    for idx, (_mtime, _name, d, resolved) in enumerate(entries):
+        if idx < keep or resolved == current_rel:
+            continue
+        if (d / "READY").exists():
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+
+# 2. Prune old agy-acp-gateway:* rollback/release image tags keeping newest `keep` rollback anchor image IDs.
+# NEVER delete the currently running image or agy-acp-gateway:local!
+insp = subprocess.run(
+    ["docker", "inspect", "-f", "{{.Image}}", container],
+    capture_output=True, text=True, timeout=15,
+)
+running_img = insp.stdout.strip() if insp.returncode == 0 else ""
+if not running_img or any(ch in running_img for ch in (" ", "\t", "\n", "\r", "=")):
+    raise SystemExit(0)
+
+ls_res = subprocess.run(
+    ["docker", "image", "ls", "--no-trunc", "agy-acp-gateway", "--format", "{{.Repository}}:{{.Tag}}\t{{.ID}}"],
+    capture_output=True, text=True, timeout=30,
+)
+if ls_res.returncode != 0 or not ls_res.stdout.strip():
+    raise SystemExit(0)
+
+managed_prefixes = (
+    "agy-acp-gateway:rollback-",
+    "agy-acp-gateway:prev-gw-",
+    "agy-acp-gateway:gw-",
+)
+live_ids = {running_img}
+rollback_protected_ids = []
+managed_rows = []
+for raw_line in ls_res.stdout.splitlines():
+    parts = raw_line.split("\t")
+    if len(parts) < 2:
+        continue
+    ref, img_id = parts[0].strip(), parts[1].strip()
+    if not ref or not img_id or ref.endswith(":<none>"):
+        continue
+    if ref in live_tags:
+        live_ids.add(img_id)
+        continue
+    if ref in rollback_protected_tags:
+        if img_id not in rollback_protected_ids:
+            rollback_protected_ids.append(img_id)
+        continue
+    if any(ref.startswith(pfx) for pfx in managed_prefixes):
+        managed_rows.append((ref, img_id))
+
+kept_anchor_ids = [img_id for img_id in rollback_protected_ids if img_id not in live_ids]
+for _ref, img_id in managed_rows:
+    if img_id in live_ids or img_id in kept_anchor_ids:
+        continue
+    if len(kept_anchor_ids) < keep:
+        kept_anchor_ids.append(img_id)
+keep_ids = live_ids | set(kept_anchor_ids)
+
+for ref, img_id in managed_rows:
+    if img_id in keep_ids or ref in protected_tags or ref == "agy-acp-gateway:local":
+        continue
+    subprocess.run(["docker", "image", "rm", ref], capture_output=True, text=True, timeout=30)
+PY
 docker inspect -f 'startedAt={{.State.StartedAt}} image={{.Image}} health={{.State.Health.Status}} restarts={{.RestartCount}}' agy-acp-gateway

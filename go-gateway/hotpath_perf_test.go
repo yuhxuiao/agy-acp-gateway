@@ -1,16 +1,23 @@
 package main
 
 import (
+	"bytes"
 	"database/sql"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	protocol "agy-acp-gateway-go/internal/protocol"
 	gwstore "agy-acp-gateway-go/internal/store"
 )
 
@@ -345,11 +352,13 @@ func TestHotPathInvariants(t *testing.T) {
 		if len(t1) == 0 || !strings.Contains(t1[0].Description, "unique waf sentinel line alpha beta gamma") {
 			t.Fatalf("expected tool sentinel before WAF rule, got %+v", t1)
 		}
-		// Mutate WAF file directly on disk (bypassing persistDynamicWafRule) to prove live os.Stat invalidation.
+		// Mutate WAF file directly on disk (bypassing persistDynamicWafRule) and invalidate
+		// the 1s W1-10 stat cache to prove live os.Stat invalidation on TTL expiry.
 		ruleJSON := `{"version":1,"rules":[{"id":"r1","literal":"unique waf sentinel line alpha beta gamma","replacement":"","source":"test","createdAt":"2026-11-19T00:00:00Z"}]}`
 		if err := os.WriteFile(wafPath, []byte(ruleJSON), 0600); err != nil {
 			t.Fatalf("write waf rules: %v", err)
 		}
+		invalidateWafStatCache()
 		p2 := PruneClientSystemPrompt(rawSys)
 		if strings.Contains(p2, "unique waf sentinel line alpha beta gamma") {
 			t.Fatalf("expected PruneClientSystemPrompt cache invalidated after WAF file edit, got %q", p2)
@@ -648,10 +657,19 @@ CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);`)
 		if err != nil {
 			t.Fatalf("stat full wal: %v", err)
 		}
-		t.Logf("20-turn WAL size: conversation_hot=%d bytes (delta=%d) vs full_upsert=%d bytes (%.1f%% reduction)",
-			walInfo.Size(), hotDelta, fullWalInfo.Size(), (1.0-float64(walInfo.Size())/float64(fullWalInfo.Size()))*100)
-		if walInfo.Size()*10 >= fullWalInfo.Size() {
-			t.Fatalf("expected >90%% WAL write reduction: hot=%d vs full=%d", walInfo.Size(), fullWalInfo.Size())
+		rawToolsJSON, _ := json.Marshal(bigTools)
+		inlineBlobBaseline := int64(20) * int64(2*len(rawToolsJSON)+2*len(bigSys))
+		t.Logf("20-turn WAL size: conversation_hot=%d bytes (delta=%d) vs cas_full_upsert=%d bytes (%.1f%% reduction) vs uncas_inline_baseline=%d bytes (%.1f%% reduction)",
+			walInfo.Size(), hotDelta, fullWalInfo.Size(), (1.0-float64(walInfo.Size())/float64(fullWalInfo.Size()))*100,
+			inlineBlobBaseline, (1.0-float64(walInfo.Size())/float64(inlineBlobBaseline))*100)
+		// W2-03 blob_cas offloads large blobs even on full upserts (~5x smaller than un-CAS'd baseline).
+		// Verify both >85% reduction vs un-CAS'd inline blob baseline (and <800 KiB absolute 20-turn WAL budget)
+		// AND >35% further WAL reduction over CAS-deduplicated full upserts.
+		if walInfo.Size() >= 800*1024 || walInfo.Size()*100 >= inlineBlobBaseline*15 {
+			t.Fatalf("expected <800 KiB WAL and >85%% reduction vs un-CAS'd inline baseline: hot=%d vs baseline=%d", walInfo.Size(), inlineBlobBaseline)
+		}
+		if walInfo.Size()*100 >= fullWalInfo.Size()*65 {
+			t.Fatalf("expected >35%% WAL write reduction even over CAS full upsert: hot=%d vs full=%d", walInfo.Size(), fullWalInfo.Size())
 		}
 
 		// Verify RestoreSingleSession merges hot counters with full blobs.
@@ -690,18 +708,711 @@ CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);`)
 			t.Fatalf("expected fallback full upsert after missing conversation_hot row, got %+v", restored2)
 		}
 
-		// Verify dirty blob (SystemText/ThoughtLevel change) bumps BlobGen and persists to conversations.
+		// W1-01: volatile ThoughtLevel/SystemText changes persist to conversation_hot without
+		// rewriting conversations, and RestoreSingleSession overlays them seamlessly.
 		s.mu.Lock()
 		s.ThoughtLevel = "high"
 		s.SystemText = bigSys + "\nUpdated rule."
 		s.mu.Unlock()
 		st.UpsertSession(s)
-		var dbTier string
+		var hotTier string
 		st.mu.Lock()
-		err = st.db.QueryRow(`SELECT thought_level FROM conversations WHERE conv_key = ?`, "conv-hot-test").Scan(&dbTier)
+		err = st.db.QueryRow(`SELECT thought_level FROM conversation_hot WHERE conv_key = ?`, "conv-hot-test").Scan(&hotTier)
 		st.mu.Unlock()
-		if err != nil || dbTier != "high" {
-			t.Fatalf("expected dirty blob change to persist thought_level='high' in conversations, got %q (err=%v)", dbTier, err)
+		if err != nil || hotTier != "high" {
+			t.Fatalf("expected volatile change to persist thought_level='high' in conversation_hot, got %q (err=%v)", hotTier, err)
+		}
+		restored3 := st.RestoreSingleSession("conv-hot-test")
+		if restored3 == nil || restored3.ThoughtLevel != "high" || restored3.SystemText != bigSys+"\nUpdated rule." {
+			t.Fatalf("expected RestoreSingleSession to overlay hot ThoughtLevel/SystemText, got %+v", restored3)
+		}
+		// Structural blob change (ModelID) still bumps BlobGen and persists to conversations.
+		s.mu.Lock()
+		s.ModelID = "gemini-4-carbon"
+		s.mu.Unlock()
+		st.UpsertSession(s)
+		var dbModel string
+		st.mu.Lock()
+		err = st.db.QueryRow(`SELECT model_id FROM conversations WHERE conv_key = ?`, "conv-hot-test").Scan(&dbModel)
+		st.mu.Unlock()
+		if err != nil || dbModel != "gemini-4-carbon" {
+			t.Fatalf("expected structural blob change to persist model_id='gemini-4-carbon' in conversations, got %q (err=%v)", dbModel, err)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// W3-09: Permanent Prod-Scale SQLite Query-Plan, Zero-SHM, Write-Byte Guards
+//        & End-to-End Root Hotpath Benchmarks
+// ---------------------------------------------------------------------------
+
+type procSelfIOStats struct {
+	wchar      int64
+	writeBytes int64
+}
+
+func readProcSelfIO() (procSelfIOStats, bool) {
+	if runtime.GOOS != "linux" {
+		return procSelfIOStats{}, false
+	}
+	raw, err := os.ReadFile("/proc/self/io")
+	if err != nil {
+		return procSelfIOStats{}, false
+	}
+	var st procSelfIOStats
+	var gotWchar, gotWrite bool
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			continue
+		}
+		v, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		switch fields[0] {
+		case "wchar:":
+			st.wchar = v
+			gotWchar = true
+		case "write_bytes:":
+			st.writeBytes = v
+			gotWrite = true
+		}
+	}
+	return st, gotWchar && gotWrite
+}
+
+func explainQueryPlanW3(t *testing.T, db *sql.DB, query string, args ...any) []string {
+	t.Helper()
+	rows, err := db.Query("EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN failed for %q: %v", query, err)
+	}
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan EXPLAIN QUERY PLAN: %v", err)
+		}
+		details = append(details, detail)
+	}
+	return details
+}
+
+func assertNoTempBTreePlan(t *testing.T, label string, details []string) {
+	t.Helper()
+	if len(details) == 0 {
+		t.Fatalf("%s: empty EXPLAIN QUERY PLAN output", label)
+	}
+	for _, d := range details {
+		if strings.Contains(strings.ToUpper(d), "USE TEMP B-TREE") {
+			t.Fatalf("%s: regression detected — query plan uses TEMP B-TREE:\n%s", label, strings.Join(details, "\n"))
+		}
+	}
+}
+
+func TestW3_09_SQLiteQueryPlanZeroSHMAndWriteByteRegression(t *testing.T) {
+	t.Run("QueryPlans_ZeroTempBTree_ProdScale", func(t *testing.T) {
+		tmp := t.TempDir()
+		st := &StateStore{}
+		st.Init(filepath.Join(tmp, "w3_09_plans.db"))
+		defer func() {
+			st.Flush()
+			st.mu.Lock()
+			if st.db != nil {
+				_ = st.db.Close()
+			}
+			st.mu.Unlock()
+		}()
+
+		nowSec := time.Now().Unix()
+		nowMs := time.Now().UnixMilli()
+		targetCwd := filepath.Join(tmp, "workspace-prod")
+		targetHistFp := "histfp_w3_09_prod_unique"
+		targetSid := "90000000-0000-4000-8000-000000000001"
+
+		// Seed prod-scale rows inside a single transaction so SQLite planner sees realistic cardinality.
+		st.mu.Lock()
+		tx, err := st.db.Begin()
+		if err != nil {
+			st.mu.Unlock()
+			t.Fatalf("begin tx: %v", err)
+		}
+		for i := 0; i < 500; i++ {
+			sid := fmt.Sprintf("90000000-0000-4000-8000-%012d", (i%20)+1)
+			ts := nowSec - int64(500-i)*15
+			if _, err := tx.Exec(`
+INSERT INTO usage_steps (
+  session_id, step_idx, source_cat, ts_sec, ttft_ms, stream_ms, elapsed_ms, tps, decode_tps,
+  model_enum, model_id, model_label, model_family, model_tier, quota_group,
+  raw_in, raw_cr, aligned_in, aligned_cr, out_tok, vis_out_tok, th_tok,
+  has_thinking, cw_tok, tier_mult, in_cost_usd, cr_cost_usd, out_cost_usd,
+  th_cost_usd, cost_usd, base1x_cost_usd, nocache_cost_usd, saved_usd, is_dsh_bridge, served_model
+) VALUES (?, ?, 'GW_API', ?, 450, 1200, 1650, 42.5, 58.0,
+  1427, 'gemini-4-neon', 'Gemini 4 Neon', 'gemini', 'ultra', 'gemini',
+  1200, 32000, 1200, 32000, 180, 120, 60,
+  1, 0, 1.0, 0.002, 0.004, 0.003,
+  0.001, 0.010, 0.010, 0.050, 0.040, 1, 'gemini-4-neon')`,
+				sid, i, ts); err != nil {
+				_ = tx.Rollback()
+				st.mu.Unlock()
+				t.Fatalf("insert usage_step %d: %v", i, err)
+			}
+		}
+		for i := 0; i < 200; i++ {
+			ck := fmt.Sprintf("fp:session_%03d:ag:scopeA:u:01", i)
+			sid := fmt.Sprintf("90000000-0000-4000-8000-%012d", i+1)
+			cwd := filepath.Join(tmp, fmt.Sprintf("ws-%03d", i))
+			hfp := fmt.Sprintf("histfp_other_%03d", i)
+			if i == 0 {
+				ck = "fp:target_prod:ag:scopeA:u:01"
+				sid = targetSid
+				cwd = targetCwd
+				hfp = targetHistFp
+			}
+			if _, err := tx.Exec(`
+INSERT INTO conversations (
+  conv_key, agy_session_id, tenant_key, cwd, model_id, thought_level, tool_fp,
+  system_text, msg_count, history_fp, state,
+  created_at_ms, updated_at_ms, compaction_rollovers, session_reuses
+) VALUES (?, ?, 'tenant-prod', ?, 'gemini-4-neon', 'high', 'tfp', 'sys', 12, ?, 'ACTIVE', ?, ?, ?, ?)`,
+				ck, sid, cwd, hfp, nowMs-60000, nowMs-int64(i)*1000, i%3, i%5+1); err != nil {
+				_ = tx.Rollback()
+				st.mu.Unlock()
+				t.Fatalf("insert conversation %d: %v", i, err)
+			}
+			if _, err := tx.Exec(`
+INSERT INTO conversation_hot (
+  conv_key, agy_session_id, msg_count, history_fp, cwd,
+  compaction_rollovers, session_reuses, updated_at_ms
+) VALUES (?, ?, 12, ?, ?, ?, ?, ?)`,
+				ck, sid, hfp, cwd, i%3, i%5+1, nowMs-int64(i)*1000); err != nil {
+				_ = tx.Rollback()
+				st.mu.Unlock()
+				t.Fatalf("insert conversation_hot %d: %v", i, err)
+			}
+		}
+		for i := 0; i < 120; i++ {
+			if _, err := tx.Exec(`
+INSERT INTO turns (
+  conv_key, agy_session_id, turn_idx, mode, model_id, thought_level, stop_reason,
+  elapsed_ms, ttft_ms, tps, in_tok, cached_tok, out_tok, thinking_tok,
+  steps_in_prompt, usage_source, cache_hit_rate, completed_at_ms
+) VALUES (?, ?, ?, 'sticky_delta', 'gemini-4-neon', 'high', 'end_turn',
+  1200, 400, 55.0, 1000, 32000, 200, 50,
+  1, 'db', '97.0%', ?)`,
+				fmt.Sprintf("fp:scopeA:session_%03d", i%20),
+				fmt.Sprintf("90000000-0000-4000-8000-%012d", (i%20)+1),
+				i+1, nowMs-int64(120-i)*1000); err != nil {
+				_ = tx.Rollback()
+				st.mu.Unlock()
+				t.Fatalf("insert turn %d: %v", i, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			st.mu.Unlock()
+			t.Fatalf("commit seed tx: %v", err)
+		}
+		_, _ = st.db.Exec(`ANALYZE`)
+		st.mu.Unlock()
+
+		// 1) EXPLAIN QUERY PLAN checks: 0 USE TEMP B-TREE across all prod hot queries.
+		rDB, rel := st.acquireReadDB()
+		if rDB == nil {
+			t.Fatal("acquireReadDB returned nil")
+		}
+		activeStepsSQL := `
+SELECT session_id, step_idx, source_cat, ts_sec, ttft_ms, stream_ms, elapsed_ms, tps, decode_tps,
+       model_enum, model_id, model_label, model_family, model_tier, quota_group,
+       raw_in, raw_cr, aligned_in, aligned_cr, out_tok, vis_out_tok, th_tok,
+       has_thinking, cw_tok, tier_mult, in_cost_usd, cr_cost_usd, out_cost_usd,
+       th_cost_usd, cost_usd, base1x_cost_usd, nocache_cost_usd, saved_usd, is_dsh_bridge, served_model
+FROM usage_steps
+WHERE ts_sec >= ?
+ORDER BY ts_sec ASC, step_idx ASC`
+
+		planSteps := explainQueryPlanW3(t, rDB, activeStepsSQL, nowSec-3600)
+		assertNoTempBTreePlan(t, "QueryActiveUsageStepsSince", planSteps)
+
+		planRestoreFp := explainQueryPlanW3(t, rDB, restoreFpHotLookupSQL, targetHistFp, targetCwd, nowMs-7*24*3600*1000, 20)
+		assertNoTempBTreePlan(t, "RestoreFpSessionByHistoryFingerprint", planRestoreFp)
+
+		planPromTurns := explainQueryPlanW3(t, rDB, promTurnsAggregateSQL)
+		assertNoTempBTreePlan(t, "RenderPrometheusMetrics(promTurnsAggregateSQL)", planPromTurns)
+
+		planPromConv := explainQueryPlanW3(t, rDB, promConvCountersSQL)
+		assertNoTempBTreePlan(t, "RenderPrometheusMetrics(promConvCountersSQL)", planPromConv)
+		rel()
+
+		// 2) Functional verification on prod-scale seeded store.
+		gwSids := map[string]bool{targetSid: true}
+		steps, okSteps := st.QueryActiveUsageStepsSince(gwSids, nowSec-3600)
+		if !okSteps || len(steps) == 0 {
+			t.Fatalf("QueryActiveUsageStepsSince failed: ok=%v len=%d", okSteps, len(steps))
+		}
+		restored := st.RestoreFpSessionByHistoryFingerprint("scopeA", targetCwd, targetHistFp, 20)
+		if restored == nil || restored.HibernatedSessionID != targetSid {
+			t.Fatalf("RestoreFpSessionByHistoryFingerprint failed: got %+v", restored)
+		}
+
+		// 3) RenderPrometheusMetrics steady-state 0-DB-query check.
+		st.hydratePrometheusTotalsLocked()
+		prevStore := GlobalStore
+		GlobalStore = st
+		defer func() { GlobalStore = prevStore }()
+
+		gs := NewGatewayServer()
+		defer gs.Close()
+
+		qBefore := st.promDBQueries.Load()
+		promText := RenderPrometheusMetrics(gs)
+		qAfter := st.promDBQueries.Load()
+		if qAfter != qBefore {
+			t.Fatalf("RenderPrometheusMetrics executed DB queries on steady state: before=%d after=%d", qBefore, qAfter)
+		}
+		if !strings.Contains(promText, "agy_gateway_turns_total") || !strings.Contains(promText, "agy_gateway_session_reuses_total") {
+			t.Fatalf("RenderPrometheusMetrics missing expected series: %s", promText)
+		}
+	})
+
+	t.Run("ColdSessionSync_ZeroSHM", func(t *testing.T) {
+		tmp := t.TempDir()
+		convDir := filepath.Join(tmp, "conversations")
+		if err := os.MkdirAll(convDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sid := "90000000-0000-4000-8000-00000000c01d"
+		dbPath := filepath.Join(convDir, sid+".db")
+		nowSec := time.Now().Unix() - 90
+
+		func() {
+			dsn := sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=busy_timeout(2000)")
+			db, err := sql.Open("sqlite", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec(`
+CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
+CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+`); err != nil {
+				t.Fatal(err)
+			}
+			payload := protoBytes(20, protoBytes(1, []byte("ok")))
+			for i := 0; i < 12; i++ {
+				usage := protoUint(1, 1427)
+				usage = append(usage, protoUint(2, uint64(1000+i*10))...)
+				usage = append(usage, protoUint(3, uint64(120+i))...)
+				usage = append(usage, protoUint(5, uint64(8000+i*100))...)
+				meta := append(protoBytes(1, protoUint(1, uint64(nowSec+int64(i)))), protoBytes(6, protoUint(1, uint64(nowSec+int64(i)+1)))...)
+				meta = append(meta, protoBytes(7, protoUint(1, uint64(nowSec+int64(i)+2)))...)
+				meta = append(meta, protoBytes(9, usage)...)
+				if _, err := db.Exec(`INSERT INTO steps VALUES (?, 15, ?, ?)`, i, meta, payload); err != nil {
+					t.Fatal(err)
+				}
+				gm := buildTestGenMetadataBlobServed("gemini-4-neon", 1427, 1000+i*10, 120+i, 8000+i*100, 0, 120+i, 9000+i*110, 1048576, 0.5, 0.7)
+				gm = append(gm, protoUint(2, uint64(i))...)
+				if _, err := db.Exec(`INSERT INTO gen_metadata VALUES (?, ?)`, i, gm); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}()
+
+		shmPath := dbPath + "-shm"
+		if _, err := os.Stat(shmPath); !os.IsNotExist(err) {
+			t.Fatalf("expected no -shm file before cold sync, err=%v", err)
+		}
+
+		st := &StateStore{}
+		st.Init(filepath.Join(tmp, "state.db"))
+		defer func() {
+			st.Flush()
+			st.mu.Lock()
+			if st.db != nil {
+				_ = st.db.Close()
+			}
+			st.mu.Unlock()
+		}()
+
+		gwSids := map[string]bool{sid: true}
+		coldBorrow := func(string) (*sql.DB, func()) { return nil, nil }
+		if n := st.SyncUsageStepsFromDirWithRODBBorrow(convDir, gwSids, coldBorrow); n != 12 {
+			t.Fatalf("expected 12 steps synced via cold zero-SHM reader, got %d", n)
+		}
+		if _, err := os.Stat(shmPath); !os.IsNotExist(err) {
+			t.Fatalf("cold session sync MUST NOT create %s (err=%v)", shmPath, err)
+		}
+		// Second sync tick must be idempotent (0 new steps, still 0 -shm).
+		if n2 := st.SyncUsageStepsFromDirWithRODBBorrow(convDir, gwSids, coldBorrow); n2 != 0 {
+			t.Fatalf("expected 0 new steps on second cold sync tick, got %d", n2)
+		}
+		if _, err := os.Stat(shmPath); !os.IsNotExist(err) {
+			t.Fatalf("second cold sync MUST NOT create %s (err=%v)", shmPath, err)
+		}
+	})
+
+	t.Run("HibernateWakeCycle_BoundedWALAndProcIO", func(t *testing.T) {
+		tmp := t.TempDir()
+		dbPath := filepath.Join(tmp, "w3_09_wal_guard.db")
+		st := &StateStore{}
+		st.Init(dbPath)
+		defer func() {
+			st.Flush()
+			st.mu.Lock()
+			if st.db != nil {
+				_ = st.db.Close()
+			}
+			st.mu.Unlock()
+		}()
+
+		// Build a realistic large session (~40 KiB SystemText + 50-tool schema catalog ~35 KiB x2 = ~110 KiB static blobs).
+		bigSys := strings.Repeat("Engineering policy directive line for W3-09 write-byte guard.\n", 680)
+		bigTools := make([]ToolDef, 50)
+		for i := range bigTools {
+			bigTools[i] = ToolDef{
+				Name:        fmt.Sprintf("tool_w3_09_%02d", i),
+				Description: fmt.Sprintf("Detailed schema description for tool #%02d covering file inspection and diagnostics.", i),
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path":   map[string]any{"type": "string", "description": "Workspace relative or absolute path"},
+						"offset": map[string]any{"type": "integer", "description": "Start line"},
+						"limit":  map[string]any{"type": "integer", "description": "Maximum lines"},
+					},
+				},
+			}
+		}
+
+		sid := "90000000-0000-4000-8000-00000000b10b"
+		sess := NewAcpProjectSession("sid:w3-09-hibernate-wake", tmp, "")
+		sess.mu.Lock()
+		sess.SessionID = sid
+		sess.ModelID = "gemini-4-neon"
+		sess.ThoughtLevel = "high"
+		sess.SystemText = bigSys
+		sess.InitialToolsCatalog = bigTools
+		sess.ToolsCatalog = bigTools
+		sess.ToolFingerprint = toolCatalogFingerprint(bigTools)
+		sess.MessageCount = 10
+		sess.SessionReuses = 1
+		sess.HistoryFingerprint = "histfp_w3_09_hib"
+		sess.mu.Unlock()
+
+		// Initial structural write + WAL truncate checkpoint to establish clean 0-byte WAL baseline.
+		st.UpsertSession(sess)
+		st.Flush()
+		st.mu.Lock()
+		_, _ = st.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		st.mu.Unlock()
+		FlushLogs()
+
+		walPath := dbPath + "-wal"
+		walSize := func() int64 {
+			if fi, err := os.Stat(walPath); err == nil {
+				return fi.Size()
+			}
+			return 0
+		}
+		walBefore := walSize()
+		ioBefore, hasProcIO := readProcSelfIO()
+
+		// Execute 10 hot turns + hibernate + restore + wake via UpsertSessionSnapshotAsync.
+		for turn := 1; turn <= 10; turn++ {
+			sess.mu.Lock()
+			sess.MessageCount = 10 + turn*2
+			sess.SessionReuses = 1 + turn
+			sess.LastSeenDbStepIdx = turn * 3
+			sess.LastSeenGenMetaIdx = turn * 2
+			sess.LastCachedReadTokens = 32000 + turn*1000
+			sess.LastUsedAt = time.Now()
+			sess.mu.Unlock()
+			snap, ok := captureSessionSnapshotForStore(sess, st)
+			if !ok {
+				t.Fatalf("captureSessionSnapshotForStore failed at turn %d", turn)
+			}
+			st.UpsertSessionSnapshotAsync(snap)
+			st.Flush()
+		}
+
+		// Hibernate session
+		sess.mu.Lock()
+		sess.HibernatedSessionID = sid
+		sess.SessionID = ""
+		sess.LastUsedAt = time.Now()
+		sess.mu.Unlock()
+		if snap, ok := captureSessionSnapshotForStore(sess, st); ok {
+			st.UpsertSessionSnapshotAsync(snap)
+			st.Flush()
+		}
+
+		// Restore hibernated session and wake it
+		restored := st.RestoreSingleSession("sid:w3-09-hibernate-wake")
+		if restored == nil || restored.HibernatedSessionID != sid || len(restored.ToolsCatalog) != len(bigTools) {
+			t.Fatalf("failed to restore hibernated session cleanly: %+v", restored)
+		}
+		sess.mu.Lock()
+		sess.SessionID = sid
+		sess.HibernatedSessionID = ""
+		sess.SessionReuses++
+		sess.LastUsedAt = time.Now()
+		sess.mu.Unlock()
+		if snap, ok := captureSessionSnapshotForStore(sess, st); ok {
+			st.UpsertSessionSnapshotAsync(snap)
+			st.Flush()
+		}
+
+		walAfter := walSize()
+		walDelta := walAfter - walBefore
+		// Naive full-blob writes across 12 snapshots of ~110 KiB blobs would exceed 1.3 MiB.
+		const maxExpectedWALDelta = 256 * 1024
+		if walDelta > maxExpectedWALDelta {
+			t.Fatalf("WAL write-byte regression: 10 hot turns + hibernate/wake grew WAL by %d bytes (limit %d)", walDelta, maxExpectedWALDelta)
+		}
+
+		if hasProcIO {
+			ioAfter, okAfter := readProcSelfIO()
+			if okAfter {
+				wcharDelta := ioAfter.wchar - ioBefore.wchar
+				writeBytesDelta := ioAfter.writeBytes - ioBefore.writeBytes
+				const maxExpectedProcWrite = 512 * 1024
+				if wcharDelta > maxExpectedProcWrite {
+					t.Fatalf("/proc/self/io wchar regression: delta=%d bytes (limit %d); walDelta=%d writeBytesDelta=%d",
+						wcharDelta, maxExpectedProcWrite, walDelta, writeBytesDelta)
+				}
+				t.Logf("W3-09 write-byte budget OK: walDelta=%dB procWcharDelta=%dB procWriteBytesDelta=%dB",
+					walDelta, wcharDelta, writeBytesDelta)
+			}
+		} else {
+			t.Logf("W3-09 write-byte budget OK: walDelta=%dB (/proc/self/io unavailable on %s, skipped cleanly)",
+				walDelta, runtime.GOOS)
+		}
+	})
+}
+
+func buildSyntheticPayloadOfSize(tb testing.TB, targetBytes int) []byte {
+	tb.Helper()
+	var buf bytes.Buffer
+	buf.Grow(targetBytes + 4096)
+	buf.WriteString(`{"model":"gemini-4-neon","stream":true,"max_tokens":4096,"metadata":{"user_id":"user_w3_09_session_9f8b550a-4a29-4c65-94ec-7c5e0ffb8b6b"},"messages":[{"role":"user","content":"`)
+	chunk := strings.Repeat("function handleWorkspaceDelta(ctx) { return ok; } // normal prose line\n", 128)
+	for buf.Len() < targetBytes-512 {
+		buf.WriteString(chunk)
+	}
+	buf.WriteString(`"},{"role":"user","content":[{"type":"tool_result","tool_use_id":"acp_call_w3_09_1","content":"done"},{"type":"tool_result","tool_use_id":"acp_call_w3_09_2","content":"ok"}]}]}`)
+	return buf.Bytes()
+}
+
+func BenchmarkW3_09_ExtractRequestRoutingHintsV2_1_3MB(b *testing.B) {
+	payload := buildSyntheticPayloadOfSize(b, 1300*1024)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := withPreReadBody(httptest.NewRequest(http.MethodPost, "/v1/messages", nil), payload)
+		h := extractRequestRoutingHintsV2(req)
+		if h.malformedJSON || h.canonicalModel != "gemini-4-neon" || len(h.toolResultCallIDs) != 2 {
+			b.Fatalf("unexpected hints: %+v", h)
+		}
+	}
+}
+
+func BenchmarkW3_09_ExtractRequestRoutingHintsV2_10MB(b *testing.B) {
+	payload := buildSyntheticPayloadOfSize(b, 10*1024*1024)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		req := withPreReadBody(httptest.NewRequest(http.MethodPost, "/v1/messages", nil), payload)
+		h := extractRequestRoutingHintsV2(req)
+		if h.malformedJSON || h.canonicalModel != "gemini-4-neon" || len(h.toolResultCallIDs) != 2 {
+			b.Fatalf("unexpected hints: %+v", h)
+		}
+	}
+}
+
+func BenchmarkW3_09_DecodeBoundedBase64_5MB(b *testing.B) {
+	raw := bytes.Repeat([]byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a}, (5*1024*1024)/8)
+	enc := base64.StdEncoding.EncodeToString(raw)
+	b.SetBytes(int64(len(enc)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, _, err := decodeBoundedBase64(enc, 8*1024*1024, http.StatusRequestEntityTooLarge, "image", "image")
+		if err != nil || len(out) != len(raw) {
+			b.Fatalf("decodeBoundedBase64 failed: len=%d err=%v", len(out), err)
+		}
+	}
+}
+
+func BenchmarkW3_09_ExtractPDFText_StreamingLexer(b *testing.B) {
+	var stream bytes.Buffer
+	vec := "12.5 24.75 m 36.25 48.5 l 60 72 84 96 108 120 c S\n"
+	for stream.Len() < 512*1024 {
+		stream.WriteString(vec)
+	}
+	stream.WriteString("BT /F1 12 Tf (W3-09 Streaming Lexer Financial Report 2026) Tj ET\n")
+	pdf := []byte(fmt.Sprintf("%%PDF-1.4\n1 0 obj\n<< /Length %d >>\nstream\n%s\nendstream\nendobj\n%%%%EOF\n", stream.Len(), stream.String()))
+	b.SetBytes(int64(len(pdf)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		txt, runes, err := ExtractPDFText(pdf)
+		if err != nil || runes == 0 || !strings.Contains(txt, "Streaming Lexer") {
+			b.Fatalf("ExtractPDFText failed: runes=%d err=%v txt=%q", runes, err, txt)
+		}
+	}
+}
+
+func BenchmarkW3_09_FederatedDashboardPayloadAndGzipETag304(b *testing.B) {
+	gs := NewGatewayServer()
+	defer gs.Close()
+
+	// Seed a fresh cached quota snapshot so benchmark measures assembly/compression/ETag without shelling out.
+	quotaMu.Lock()
+	prevQuota := cachedQuota
+	prevQuotaAt := cachedQuotaAt
+	cachedQuota = &QuotaSnapshot{
+		Status:    QuotaStateKnown,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339),
+		PlanTier:  "ultra",
+		PlanLabel: "Ultra 20x",
+	}
+	cachedQuotaAt = time.Now()
+	quotaMu.Unlock()
+	defer func() {
+		quotaMu.Lock()
+		cachedQuota = prevQuota
+		cachedQuotaAt = prevQuotaAt
+		quotaMu.Unlock()
+	}()
+
+	b.Run("BuildFederatedPayload", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			p := BuildFederatedDashboardPayload(gs, false)
+			if p == nil {
+				b.Fatal("nil federated payload")
+			}
+		}
+	})
+
+	// Warm /api/dashboard response cache before gzip benchmark.
+	warmReq := httptest.NewRequest(http.MethodGet, "/api/dashboard", nil)
+	warmReq.Host = "127.0.0.1:18891"
+	warmReq.Header.Set("Accept-Encoding", "gzip")
+	warmRec := httptest.NewRecorder()
+	gs.ServeHTTP(warmRec, warmReq)
+
+	b.Run("APIDashboard_Gzip200", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/dashboard", nil)
+			req.Host = "127.0.0.1:18891"
+			req.Header.Set("Accept-Encoding", "gzip")
+			rec := httptest.NewRecorder()
+			gs.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Header().Get("Content-Encoding") != "gzip" {
+				b.Fatalf("unexpected gzip response: code=%d enc=%q", rec.Code, rec.Header().Get("Content-Encoding"))
+			}
+		}
+	})
+
+	b.Run("APIDashboard_ETag304", func(b *testing.B) {
+		warm := httptest.NewRequest(http.MethodGet, "/api/dashboard", nil)
+		warm.Host = "127.0.0.1:18891"
+		warm.Header.Set("Accept-Encoding", "gzip")
+		warmR := httptest.NewRecorder()
+		gs.ServeHTTP(warmR, warm)
+		etag := warmR.Header().Get("ETag")
+		if etag == "" {
+			b.Fatal("expected non-empty ETag from /api/dashboard")
+		}
+		hits304 := 0
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/api/dashboard", nil)
+			req.Host = "127.0.0.1:18891"
+			req.Header.Set("Accept-Encoding", "gzip")
+			req.Header.Set("If-None-Match", etag)
+			rec := httptest.NewRecorder()
+			gs.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusNotModified:
+				hits304++
+			case http.StatusOK:
+				// Handle 1s dashboard response cache TTL rollover cleanly during long benchtimes.
+				if next := rec.Header().Get("ETag"); next != "" {
+					etag = next
+				}
+			default:
+				b.Fatalf("expected 304 or TTL-refresh 200, got %d", rec.Code)
+			}
+		}
+		if b.N > 10 && hits304*100/b.N < 95 {
+			b.Fatalf("expected >=95%% 304 cache hits, got %d/%d", hits304, b.N)
+		}
+	})
+}
+
+func BenchmarkW3_09_FourProtocolSSEDeltaFraming(b *testing.B) {
+	b.Run("Messages", func(b *testing.B) {
+		rw := &noopFlushResponseWriter{hdr: make(http.Header)}
+		stream := protocol.NewSSEStreamSession(rw, protocol.SSEStreamOptions{WriteTimeout: 30 * time.Second})
+		ev := &sseMsgBlockDeltaText{Type: "content_block_delta", Index: 0, Delta: sseMsgTextDelta{Type: "text_delta"}}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			stream.DoLocked(func(sw *protocol.StreamWriter) {
+				ev.Delta.Text = "delta-token"
+				_ = sw.WriteJSONEvent("content_block_delta", ev)
+			})
+		}
+	})
+	b.Run("Chat", func(b *testing.B) {
+		rw := &noopFlushResponseWriter{hdr: make(http.Header)}
+		stream := protocol.NewSSEStreamSession(rw, protocol.SSEStreamOptions{WriteTimeout: 30 * time.Second})
+		chunk := &sseChatChunkText{ID: "chatcmpl-w3", Object: "chat.completion.chunk", Created: 1700000000, Model: "gemini-4-neon"}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			stream.DoLocked(func(sw *protocol.StreamWriter) {
+				chunk.Choices[0].Delta.Content = "delta-token"
+				_ = sw.WriteDataJSON(chunk)
+			})
+		}
+	})
+	b.Run("Responses", func(b *testing.B) {
+		rw := &noopFlushResponseWriter{hdr: make(http.Header)}
+		stream := protocol.NewSSEStreamSession(rw, protocol.SSEStreamOptions{WriteTimeout: 30 * time.Second})
+		ev := &sseRespTextDelta{Type: "response.output_text.delta", ItemID: "msg_w3", OutputIndex: 0, ContentIndex: 0}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			stream.DoLocked(func(sw *protocol.StreamWriter) {
+				ev.SequenceNumber = i
+				ev.Delta = "delta-token"
+				_ = sw.WriteJSONEvent("response.output_text.delta", ev)
+			})
+		}
+	})
+	b.Run("Gemini", func(b *testing.B) {
+		rw := &noopFlushResponseWriter{hdr: make(http.Header)}
+		stream := protocol.NewSSEStreamSession(rw, protocol.SSEStreamOptions{WriteTimeout: 30 * time.Second})
+		chunk := &sseGeminiTextChunk{
+			ResponseID:   "gem_w3",
+			ModelVersion: "gemini-4-neon",
+			Candidates:   [1]sseGeminiTextCandidate{{Index: 0, Content: sseGeminiTextContent{Role: "model"}}},
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			stream.DoLocked(func(sw *protocol.StreamWriter) {
+				chunk.Candidates[0].Content.Parts[0].Text = "delta-token"
+				_ = sw.WriteDataJSON(chunk)
+			})
 		}
 	})
 }

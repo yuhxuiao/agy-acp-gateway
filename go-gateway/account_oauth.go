@@ -420,7 +420,7 @@ func (am *AccountManager) upsertAccountWithMask(in AccountProfile, hasPlanTierOv
 	} else if !in.Primary && foundIdx >= 0 && prevAcc.IgnoreBurnAnomaly != in.IgnoreBurnAnomaly {
 		am.mu.RLock()
 		dashPort := 0
-		if w := am.workers[in.ID]; w != nil && !w.stopped && w.dashPort > 0 {
+		if w := am.workers[in.ID]; w.isReadyForLoopback() && w.dashPort > 0 {
 			dashPort = w.dashPort
 		}
 		rCfg := am.routing
@@ -439,9 +439,22 @@ func (am *AccountManager) upsertAccountWithMask(in AccountProfile, hasPlanTierOv
 func (am *AccountManager) DeleteAccount(accountID string) error {
 	am.ensureInitialized()
 	accountID = strings.ToLower(strings.TrimSpace(accountID))
+	if _, ok := am.GetAccount(accountID); !ok {
+		return errors.New("未找到该账号")
+	}
 	opMu := am.accountOpLock(accountID)
 	opMu.Lock()
-	defer opMu.Unlock()
+	deleted := false
+	defer func() {
+		if deleted {
+			am.opMu.Lock()
+			if am.opLocks[accountID] == opMu {
+				delete(am.opLocks, accountID)
+			}
+			am.opMu.Unlock()
+		}
+		opMu.Unlock()
+	}()
 
 	am.mu.Lock()
 	idx := -1
@@ -474,17 +487,48 @@ func (am *AccountManager) DeleteAccount(accountID string) error {
 	if err != nil {
 		return err
 	}
+	deleted = true
+
+	// Purge all per-account runtime maps so deleted accounts leak zero map entries.
 	am.oauthMu.Lock()
 	if old, exists := am.oauthActive[accountID]; exists && old != nil {
 		am.cancelOAuthSessionLocked(old, false)
 	}
+	delete(am.oauthActive, accountID)
 	am.oauthMu.Unlock()
+
 	am.InvalidateTokenCache(accountID)
 	am.ClearStickyForAccount(accountID)
 	am.ClearAccountCooldown(accountID)
 	ResetAccountMonitorState(accountID, true)
 	am.ResetRoutingWeights()
 	am.StopAccountWorker(accountID)
+
+	am.healthMu.Lock()
+	delete(am.healthStates, accountID)
+	am.healthMu.Unlock()
+
+	am.inflightMap.Delete(accountID)
+	am.imageGenInflightMap.Delete(accountID)
+
+	am.warmupMu.Lock()
+	delete(am.warmupAttempt, accountID)
+	am.warmupMu.Unlock()
+
+	am.admitStateMu.Lock()
+	delete(am.childSlotSnaps, accountID)
+	for lid, lease := range am.admitLeases {
+		if strings.EqualFold(lease.accountID, accountID) {
+			delete(am.admitLeases, lid)
+		}
+	}
+	am.admitStateMu.Unlock()
+
+	am.mu.Lock()
+	delete(am.crashStates, accountID)
+	delete(am.workers, accountID)
+	am.mu.Unlock()
+
 	srcDir := filepath.Join(baseDir, "accounts", accountID)
 	if fileExists(srcDir) {
 		trashDir := filepath.Join(baseDir, "accounts", fmt.Sprintf(".trash-%s-%d", accountID, time.Now().Unix()))
@@ -866,7 +910,7 @@ waitLoop:
 	am.ClearAccountCooldown(acc.ID)
 	ResetAccountMonitorState(acc.ID, false)
 
-	tier, cnt := am.probeAccountModelsTier(acc)
+	tier, cnt, _, _, _ := am.probeAccountModelsTier(acc)
 	if !acc.Primary && acc.Enabled {
 		_ = am.EnsureAccountWorkerRunning(acc.ID)
 	}
@@ -1016,7 +1060,7 @@ func (am *AccountManager) ImportOAuthToken(accountID, rawToken string) (tierLabe
 	am.ClearAccountCooldown(acc.ID)
 	ResetAccountMonitorState(acc.ID, false)
 
-	tier, cnt := am.probeAccountModelsTier(acc)
+	tier, cnt, _, _, _ := am.probeAccountModelsTier(acc)
 	if !acc.Primary && acc.Enabled {
 		_ = am.EnsureAccountWorkerRunning(acc.ID)
 	}
@@ -1025,10 +1069,10 @@ func (am *AccountManager) ImportOAuthToken(accountID, rawToken string) (tierLabe
 }
 
 func buildAccountSubprocessEnvForGOOS(baseEnv []string, goos, homeDir, proxy string, extra ...string) []string {
-	env := make([]string, 0, len(baseEnv)+16+len(extra))
+	env := make([]string, 0, len(baseEnv)+18+len(extra))
 	hasSSH := false
 	for _, kv := range baseEnv {
-		if isStrippedSubprocessEnv(kv) {
+		if isStrippedSubprocessEnv(kv) || strings.HasPrefix(kv, "AGY_AUX_CLI_LOCK_FILE=") {
 			continue
 		}
 		if strings.HasPrefix(kv, "SSH_CONNECTION=") {
@@ -1041,6 +1085,8 @@ func buildAccountSubprocessEnvForGOOS(baseEnv []string, goos, homeDir, proxy str
 	}
 	env = append(env,
 		"HOME="+homeDir,
+		"GOGC=100",
+		"GOMEMLIMIT=192MiB",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
 		"HTTP_PROXY="+proxy,
@@ -1078,27 +1124,40 @@ func (am *AccountManager) accountModelsCmdArgs(accountID string) []string {
 	return []string{"models"}
 }
 
-func (am *AccountManager) probeAccountModelsTier(acc AccountProfile) (tierLabel string, modelsCount int) {
+func (am *AccountManager) probeAccountModelsTier(acc AccountProfile) (tierLabel string, modelsCount int, rawOut string, cmdEnv []string, err error) {
 	if testing.Testing() {
-		return "测试环境已验证", 0
+		return "测试环境已验证", 0, "", nil, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
 	_ = am.EnsureAccountSandboxSeeded(acc.ID)
 	homeDir := am.AccountHomeDir(acc.ID)
 	proxy, pErr := am.ResolveAccountProxyChecked(acc)
 	if pErr != nil {
-		return "代理未就绪", 0
+		return "代理未就绪", 0, "", nil, pErr
 	}
+	cmdEnv = am.buildAccountSubprocessEnv(homeDir, proxy)
+	queueTimeout := auxCLIQueueTimeoutInteractive
+	if queueTimeout <= 0 {
+		queueTimeout = 35 * time.Second
+	}
+	release, semErr := acquireAuxCLISlotBounded(context.Background(), queueTimeout)
+	if semErr != nil {
+		return "已写入凭据", 0, "", cmdEnv, fmt.Errorf("local aux CLI queue busy (%s): %w", queueTimeout.Round(time.Second), semErr)
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, PatchedAgyBin, am.accountModelsCmdArgs(acc.ID)...)
 	cmd.Dir = homeDir
-	cmd.Env = am.buildAccountSubprocessEnv(homeDir, proxy)
+	cmd.Env = cmdEnv
 	configureQuotaSubprocess(cmd)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "已写入凭据", 0
+	out, cmdErr := cmd.CombinedOutput()
+	release()
+	rawOut = string(out)
+	if cmdErr != nil {
+		return "已写入凭据", 0, rawOut, cmdEnv, cmdErr
 	}
-	s := string(out)
+	s := rawOut
 	for _, line := range strings.Split(s, "\n") {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "gemini-") || strings.HasPrefix(line, "claude-") || strings.HasPrefix(line, "gpt-") {
@@ -1106,20 +1165,20 @@ func (am *AccountManager) probeAccountModelsTier(acc AccountProfile) (tierLabel 
 		}
 	}
 	if ov := normalizePlanTierHint(acc.PlanTierOverride); ov != "" {
-		return fmt.Sprintf("%s (%d 款模型)", planLabelForTier(ov), modelsCount), modelsCount
+		return fmt.Sprintf("%s (%d 款模型)", planLabelForTier(ov), modelsCount), modelsCount, rawOut, cmdEnv, nil
 	}
 	if strings.Contains(s, "gemini-pro-orchestrator-g1-pro") {
 		am.SetAccountPlanTierHint(acc.ID, "pro")
-		return fmt.Sprintf("Google One AI Pro (%d 款模型)", modelsCount), modelsCount
+		return fmt.Sprintf("Google One AI Pro (%d 款模型)", modelsCount), modelsCount, rawOut, cmdEnv, nil
 	}
 	if strings.Contains(s, "gemini-4-carbon") {
 		if normalizePlanTierHint(acc.PlanTierHint) == "ultra_5x" {
-			return fmt.Sprintf("Ultra 5x (%d 款模型)", modelsCount), modelsCount
+			return fmt.Sprintf("Ultra 5x (%d 款模型)", modelsCount), modelsCount, rawOut, cmdEnv, nil
 		}
 		am.SetAccountPlanTierHint(acc.ID, "ultra")
-		return fmt.Sprintf("20x / Ultra 池 (%d 款模型)", modelsCount), modelsCount
+		return fmt.Sprintf("20x / Ultra 池 (%d 款模型)", modelsCount), modelsCount, rawOut, cmdEnv, nil
 	}
-	return fmt.Sprintf("已验证 (%d 款模型)", modelsCount), modelsCount
+	return fmt.Sprintf("已验证 (%d 款模型)", modelsCount), modelsCount, rawOut, cmdEnv, nil
 }
 
 // ProbeAccountEgress verifies the account's resolved proxy egress IP via ipinfo.io and checks Google
@@ -1127,6 +1186,13 @@ func (am *AccountManager) probeAccountModelsTier(acc AccountProfile) (tierLabel 
 // authenticated accounts run official `agy models` inside the account sandbox; unauthenticated accounts
 // test generic public `https://www.google.com/generate_204`.
 func (am *AccountManager) ProbeAccountEgress(accountID string) (map[string]any, error) {
+	return am.ProbeAccountEgressContext(context.Background(), accountID)
+}
+
+func (am *AccountManager) ProbeAccountEgressContext(parentCtx context.Context, accountID string) (map[string]any, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	accountID = strings.ToLower(strings.TrimSpace(accountID))
 	acc, ok := am.GetAccount(accountID)
 	if !ok {
@@ -1172,17 +1238,28 @@ func (am *AccountManager) ProbeAccountEgress(accountID string) (map[string]any, 
 		}
 	}
 
-	t0 := time.Now()
+	var t0 time.Time
 	ccStatus := 0
 	if !testing.Testing() && am.HasOAuthToken(acc.ID) && fileExists(PatchedAgyBin) {
 		_ = am.EnsureAccountSandboxSeeded(acc.ID)
 		homeDir := am.AccountHomeDir(acc.ID)
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		queueTimeout := auxCLIQueueTimeoutInteractive
+		if queueTimeout <= 0 {
+			queueTimeout = 35 * time.Second
+		}
+		release, semErr := acquireAuxCLISlotBounded(parentCtx, queueTimeout)
+		if semErr != nil {
+			return nil, fmt.Errorf("本地 agy 辅助 CLI 队列繁忙 (%s): %s", queueTimeout.Round(time.Second), redactAccountErrorString(semErr.Error(), proxyStr))
+		}
+		defer release()
+		t0 = time.Now()
+		ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
 		cmd := exec.CommandContext(ctx, PatchedAgyBin, am.accountModelsCmdArgs(acc.ID)...)
 		cmd.Dir = homeDir
 		cmd.Env = am.buildAccountSubprocessEnv(homeDir, proxyStr)
 		configureQuotaSubprocess(cmd)
 		out, cmdErr := cmd.CombinedOutput()
+		release()
 		cancel()
 		if cmdErr != nil {
 			detail := strings.TrimSpace(string(out))
@@ -1193,7 +1270,8 @@ func (am *AccountManager) ProbeAccountEgress(accountID string) (map[string]any, 
 		}
 		ccStatus = http.StatusOK
 	} else {
-		reqG, _ := http.NewRequest(http.MethodHead, "https://www.google.com/generate_204", nil)
+		t0 = time.Now()
+		reqG, _ := http.NewRequestWithContext(parentCtx, http.MethodHead, "https://www.google.com/generate_204", nil)
 		if resp, err := cli.Do(reqG); err == nil {
 			ccStatus = resp.StatusCode
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -1530,7 +1608,7 @@ func HandleAccountsAPI(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "JSON 格式错误: " + err.Error()})
 			return
 		}
-		res, err := GlobalAccountManager.ProbeAccountEgress(req.AccountID)
+		res, err := GlobalAccountManager.ProbeAccountEgressContext(r.Context(), req.AccountID)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})

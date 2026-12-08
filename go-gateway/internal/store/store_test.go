@@ -197,7 +197,7 @@ func buildTestParentRefBlob(forkIdx int) []byte {
 	return b
 }
 
-func createMultiPageStepsFixture(t *testing.T, dbPath string, totalRows int, dshAtIdx int) {
+func createMultiPageStepsFixture(t testing.TB, dbPath string, totalRows int, dshAtIdx int) {
 	t.Helper()
 	db, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "_pragma=journal_mode(DELETE)&_pragma=page_size(4096)"))
 	if err != nil {
@@ -599,5 +599,306 @@ func TestSQLiteImageGuardedMinRowIDPruningParityAndGuard(t *testing.T) {
 		if s.SourceSide != "APP" || s.SourceCategory != "AGY_APP" {
 			t.Fatalf("expected APP/AGY_APP classification, got %s/%s", s.SourceSide, s.SourceCategory)
 		}
+	}
+}
+
+func BenchmarkW3_09_OpenSQLiteImage_ColdStepRead(b *testing.B) {
+	dir := b.TempDir()
+	sid := "00000000-0000-4000-8000-00000000b309"
+	dbPath := filepath.Join(dir, sid+".db")
+	createMultiPageStepsFixture(b, dbPath, 180, 120)
+	gwSids := map[string]bool{sid: true}
+
+	b.Run("FullColdScan", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			steps, _, _, _, _, _, ok := ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(dbPath, "GW", gwSids, -1)
+			if !ok || len(steps) == 0 {
+				b.Fatalf("cold step read failed: ok=%v len=%d", ok, len(steps))
+			}
+		}
+	})
+
+	b.Run("IncrementalAfter150", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			steps, _, _, _, _, _, ok := ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(dbPath, "GW", gwSids, 150)
+			if !ok || len(steps) == 0 {
+				b.Fatalf("incremental cold step read failed: ok=%v len=%d", ok, len(steps))
+			}
+		}
+	})
+
+	// Ensure zero -shm sidecar was created across all benchmark iterations.
+	if _, err := os.Stat(dbPath + "-shm"); !os.IsNotExist(err) {
+		b.Fatalf("OpenSQLiteImage cold step read created -shm file: err=%v", err)
+	}
+}
+
+func TestW3_04_B2_ReadCellPayloadCorruptOverflowChains(t *testing.T) {
+	t.Run("DirectBoundsAndCorruptFlags", func(t *testing.T) {
+		newImg := func() *SQLiteImage {
+			return &SQLiteImage{pageSize: 4096, usable: 4096, dbSize: 16384}
+		}
+
+		img := newImg()
+		if got := img.readCellPayload([]byte{1, 2, 3}, -1); got != nil || !img.corrupt {
+			t.Fatalf("payloadSize<0: expected nil & corrupt=true, got len=%d corrupt=%v", len(got), img.corrupt)
+		}
+
+		img = newImg()
+		if got := img.readCellPayload([]byte{1, 2, 3}, 10); got != nil || !img.corrupt {
+			t.Fatalf("localSize>len(cell): expected nil & corrupt=true, got len=%d corrupt=%v", len(got), img.corrupt)
+		}
+
+		// For usable=4096: maxLocal=4061, minLocal=489, u-4=4092.
+		// payloadSize=5000 => k = 489 + ((5000-489)%4092) = 908 <= maxLocal => localSize=908.
+		// Passing len(cell)==910 makes localSize <= len(cell) but localSize+4 > len(cell).
+		img = newImg()
+		if got := img.readCellPayload(make([]byte, 910), 5000); got != nil || !img.corrupt {
+			t.Fatalf("localSize+4>len(cell): expected nil & corrupt=true, got len=%d corrupt=%v", len(got), img.corrupt)
+		}
+
+		// Overflow pointer == 0 while rem > 0 (truncated chain at cell header).
+		img = newImg()
+		cell := make([]byte, 912) // 908 local + 4 zero bytes (nextPg == 0)
+		if got := img.readCellPayload(cell, 5000); got != nil || !img.corrupt {
+			t.Fatalf("truncated nextPg==0: expected nil & corrupt=true, got len=%d corrupt=%v", len(got), img.corrupt)
+		}
+	})
+
+	t.Run("EndToEndTruncatedOOBAndCyclicOverflow", func(t *testing.T) {
+		dir := t.TempDir()
+		sid := "00000000-0000-4000-8000-00000000b201"
+		dbPath := filepath.Join(dir, sid+".db")
+
+		db, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "_pragma=journal_mode(DELETE)&_pragma=page_size(4096)"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`
+CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
+CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+`); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		meta1 := buildTestStep15MetaBlob(1760000100, 111, 22, 333)
+		meta2 := buildTestStep15MetaBlob(1760000200, 444, 55, 666)
+		// >10 KiB payload guarantees >= 3 overflow pages on 4096-byte pages.
+		if _, err := db.Exec(`INSERT INTO steps VALUES (1, 15, ?, ?)`, meta1, buildTestStepPayloadBlob(false, 200)); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`INSERT INTO steps VALUES (2, 15, ?, ?)`, meta2, buildTestStepPayloadBlob(true, 10500)); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		gwSids := map[string]bool{sid: true}
+		// Baseline unmutated DB must parse both steps cleanly.
+		steps, _, _, _, _, _, ok := ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(dbPath, "HOST", gwSids, -1)
+		if !ok || len(steps) != 2 {
+			t.Fatalf("baseline read failed: ok=%v len=%d", ok, len(steps))
+		}
+
+		// Locate overflow pages ovPg1 -> ovPg2 for row idx=2 from the real B-tree leaf cell.
+		img, err := OpenSQLiteImage(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rootPg := img.findStepsRootPage()
+		var ovPg1 uint32
+		img.walkTableBTree(rootPg, 0, func(rowID int64, cell []byte, pSize int) {
+			if rowID != 2 {
+				return
+			}
+			u := img.usable
+			minLocal := ((u - 12) * 32 / 255) - 23
+			maxLocal := u - 35
+			localSize := pSize
+			if pSize > maxLocal {
+				k := minLocal + ((pSize - minLocal) % (u - 4))
+				if k <= maxLocal {
+					localSize = k
+				} else {
+					localSize = minLocal
+				}
+			}
+			if localSize+4 <= len(cell) {
+				ovPg1 = binary.BigEndian.Uint32(cell[localSize : localSize+4])
+			}
+		})
+		_ = img.Close()
+
+		rawDB, err := os.ReadFile(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ovPg1 == 0 || int(ovPg1)*4096 > len(rawDB) {
+			t.Fatalf("failed to locate valid ovPg1=%d (dbLen=%d)", ovPg1, len(rawDB))
+		}
+		ovOff1 := int(ovPg1-1) * 4096
+		ovPg2 := binary.BigEndian.Uint32(rawDB[ovOff1 : ovOff1+4])
+		if ovPg2 == 0 || int(ovPg2)*4096 > len(rawDB) {
+			t.Fatalf("expected multi-page overflow chain with valid ovPg2, got ovPg1=%d ovPg2=%d", ovPg1, ovPg2)
+		}
+		ovOff2 := int(ovPg2-1) * 4096
+
+		cases := []struct {
+			name   string
+			mutate func(buf []byte)
+		}{
+			{
+				name: "TruncatedOverflowChain",
+				mutate: func(buf []byte) {
+					binary.BigEndian.PutUint32(buf[ovOff1:ovOff1+4], 0)
+				},
+			},
+			{
+				name: "OutOfBoundsOverflowPage",
+				mutate: func(buf []byte) {
+					binary.BigEndian.PutUint32(buf[ovOff1:ovOff1+4], 999999)
+				},
+			},
+			{
+				name: "SelfLoopCyclicOverflow",
+				mutate: func(buf []byte) {
+					binary.BigEndian.PutUint32(buf[ovOff1:ovOff1+4], ovPg1)
+				},
+			},
+			{
+				name: "TwoPageCyclicOverflow",
+				mutate: func(buf []byte) {
+					binary.BigEndian.PutUint32(buf[ovOff2:ovOff2+4], ovPg1)
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mutated := append([]byte(nil), rawDB...)
+				tc.mutate(mutated)
+				mutPath := filepath.Join(dir, tc.name+"-"+sid+".db")
+				if err := os.WriteFile(mutPath, mutated, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				gotSteps, _, _, _, _, _, okM := ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(mutPath, "HOST", gwSids, -1)
+				if okM {
+					t.Fatalf("%s: expected ok=false on corrupt overflow chain, got ok=true with %d steps", tc.name, len(gotSteps))
+				}
+			})
+		}
+	})
+}
+
+func TestW3_04_B2_OpenSQLiteImageOverflowRowAfterCheckpoint(t *testing.T) {
+	dir := t.TempDir()
+	sid := "00000000-0000-4000-8000-00000000b202"
+	dbPath := filepath.Join(dir, sid+".db")
+	walPath := dbPath + "-wal"
+
+	db, err := sql.Open("sqlite", SQLiteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=wal_autocheckpoint(0)&_pragma=page_size(4096)"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(`
+CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, metadata BLOB, step_payload BLOB);
+CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO steps VALUES (1, 15, ?, ?)`,
+		buildTestStep15MetaBlob(1760010000, 100, 20, 300),
+		buildTestStepPayloadBlob(false, 200)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	preInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preSize := preInfo.Size()
+
+	// Insert a >8 KiB multi-page overflow model step + gen_metadata while autocheckpoint is disabled,
+	// so all overflow pages initially live strictly in -wal.
+	if _, err := db.Exec(`INSERT INTO steps VALUES (2, 15, ?, ?)`,
+		buildTestStep15MetaBlob(1760010010, 2222, 333, 4444),
+		buildTestStepPayloadBlob(true, 10500)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO gen_metadata VALUES (0, ?)`,
+		buildTestGenMetaRow(2, "gemini-4-carbon-overflow", 1, 500_000_000, 0, 500_000_000)); err != nil {
+		t.Fatal(err)
+	}
+
+	walInfoBefore, err := os.Stat(walPath)
+	if err != nil || walInfoBefore.Size() == 0 {
+		t.Fatalf("expected non-empty -wal before checkpoint, err=%v info=%v", err, walInfoBefore)
+	}
+
+	gwSids := map[string]bool{sid: true}
+	preSteps, _, _, _, _, _, okPre := ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(dbPath, "HOST", gwSids, -1)
+	if !okPre || len(preSteps) != 2 || preSteps[1].RawIn != 2222 || preSteps[1].ServedModel != "gemini-4-carbon-overflow" || !preSteps[1].IsDshBridge {
+		t.Fatalf("pre-checkpoint WAL read mismatch: ok=%v steps=%+v", okPre, preSteps)
+	}
+
+	// Checkpoint TRUNCATE extends .db with the overflow pages and truncates -wal to 0 bytes.
+	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	postInfo, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if postInfo.Size() <= preSize {
+		t.Fatalf("expected checkpoint to extend .db beyond %d bytes, got %d", preSize, postInfo.Size())
+	}
+	if walInfoAfter, errW := os.Stat(walPath); errW == nil && walInfoAfter.Size() != 0 {
+		t.Fatalf("expected TRUNCATE checkpoint to leave 0-byte -wal, got %d bytes", walInfoAfter.Size())
+	}
+
+	// OpenSQLiteImage must reflect the extended post-checkpoint dbSize and read the >8 KiB overflow row cleanly.
+	img, err := OpenSQLiteImage(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLiteImage post-checkpoint failed: %v", err)
+	}
+	if img.walFile != nil {
+		_ = img.Close()
+		t.Fatal("expected nil walFile after TRUNCATE checkpoint")
+	}
+	if img.dbSize != postInfo.Size() {
+		_ = img.Close()
+		t.Fatalf("expected img.dbSize=%d after checkpoint, got %d", postInfo.Size(), img.dbSize)
+	}
+	_ = img.Close()
+
+	postSteps, _, _, _, _, _, okPost := ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(dbPath, "HOST", gwSids, -1)
+	if !okPost || len(postSteps) != 2 {
+		t.Fatalf("post-checkpoint read failed: ok=%v len=%d", okPost, len(postSteps))
+	}
+	if postSteps[1].StepIdx != 2 || postSteps[1].RawIn != 2222 || postSteps[1].OutTok != 333 || postSteps[1].RawCr != 4444 ||
+		postSteps[1].ServedModel != "gemini-4-carbon-overflow" || !postSteps[1].IsDshBridge {
+		t.Fatalf("post-checkpoint >8KiB overflow step mismatch: %+v", postSteps[1])
+	}
+
+	// Verify mixed post-checkpoint .db + new >8 KiB overflow row in -wal also reads cleanly.
+	if _, err := db.Exec(`INSERT INTO steps VALUES (3, 15, ?, ?)`,
+		buildTestStep15MetaBlob(1760010020, 5555, 666, 7777),
+		buildTestStepPayloadBlob(false, 9500)); err != nil {
+		t.Fatal(err)
+	}
+	mixedSteps, _, _, _, _, _, okMixed := ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(dbPath, "HOST", gwSids, -1)
+	if !okMixed || len(mixedSteps) != 3 || mixedSteps[2].StepIdx != 3 || mixedSteps[2].RawIn != 5555 || mixedSteps[2].OutTok != 666 {
+		t.Fatalf("mixed post-checkpoint + WAL >8KiB overflow read mismatch: ok=%v steps=%+v", okMixed, mixedSteps)
 	}
 }

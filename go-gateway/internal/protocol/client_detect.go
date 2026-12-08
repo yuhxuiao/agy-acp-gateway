@@ -4,9 +4,38 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	gwcfg "agy-acp-gateway-go/internal/config"
 )
+
+const (
+	clientDetectSysHeadBytes = 8 * 1024
+	clientDetectSysTailBytes = 4 * 1024
+)
+
+func boundSysPromptForDetect(s string) string {
+	if len(s) <= clientDetectSysHeadBytes+clientDetectSysTailBytes {
+		return s
+	}
+	headEnd := clientDetectSysHeadBytes
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(s) - clientDetectSysTailBytes
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	if tailStart <= headEnd {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(headEnd + 1 + (len(s) - tailStart))
+	b.WriteString(s[:headEnd])
+	b.WriteByte('\n')
+	b.WriteString(s[tailStart:])
+	return b.String()
+}
 
 // ClientIdentity describes the calling agent harness/client and inbound wire protocol.
 type ClientIdentity struct {
@@ -188,6 +217,7 @@ func detectClientFromPromptAndTools(convKey, sysCombined string, toolNames []str
 		return "utility", "后台辅助", "", true
 	}
 
+	sysCombined = boundSysPromptForDetect(sysCombined)
 	lowSys := strings.ToLower(sysCombined)
 	toolSet := make(map[string]bool, len(toolNames))
 	hasDshNativeTool := false
@@ -279,11 +309,23 @@ func DetectClientIdentity(r *http.Request, body map[string]any, convKey, rawSys,
 	if isSyntheticProbeKey(convKey) {
 		return ClientIdentity{ID: "probe", Label: "E2E 探针", Protocol: proto, Known: true}
 	}
-	combinedSys := rawSys
-	if cleanSys != "" && cleanSys != rawSys {
-		combinedSys = cleanSys + "\n\n" + rawSys
+	var (
+		promptEvaluated bool
+		promptID        string
+		promptLabel     string
+		promptOK        bool
+	)
+	evalPrompt := func() (string, string, bool) {
+		if !promptEvaluated {
+			promptEvaluated = true
+			sysForDetect := rawSys
+			if sysForDetect == "" {
+				sysForDetect = cleanSys
+			}
+			promptID, promptLabel, _, promptOK = detectClientFromPromptAndTools(convKey, boundSysPromptForDetect(sysForDetect), extractRawHostToolNames(rawTools))
+		}
+		return promptID, promptLabel, promptOK
 	}
-	promptID, promptLabel, _, promptOK := detectClientFromPromptAndTools(convKey, combinedSys, extractRawHostToolNames(rawTools))
 
 	if r != nil {
 		for _, hdr := range []string{"x-claude-code-session-id", "x-session-id", "session-id", "session_id"} {
@@ -308,8 +350,8 @@ func DetectClientIdentity(r *http.Request, body map[string]any, convKey, rawSys,
 		case strings.Contains(ua, "codex_cli_rs") || strings.Contains(ua, "codex-cli") || strings.Contains(ua, "codex desktop") || strings.Contains(orig, "codex"):
 			// Proxy aggregators (e.g. Magpie client-shapes, CPA, LiteLLM) may inject Originator: codex_exec
 			// while forwarding another agent harness. Prefer explicit prompt/tool identity when it disagrees.
-			if promptOK && promptID != "codex" {
-				return ClientIdentity{ID: promptID, Label: promptLabel, Protocol: proto, Known: true}
+			if pid, plbl, pok := evalPrompt(); pok && pid != "codex" {
+				return ClientIdentity{ID: pid, Label: plbl, Protocol: proto, Known: true}
 			}
 			return ClientIdentity{ID: "codex", Label: "Codex", Protocol: proto, Known: true}
 		case strings.Contains(ua, "openclaw") || strings.Contains(xTitle, "openclaw") || strings.Contains(xApp, "openclaw"):
@@ -331,15 +373,15 @@ func DetectClientIdentity(r *http.Request, body map[string]any, convKey, rawSys,
 		case strings.Contains(ua, "cherrystudio") || strings.Contains(xTitle, "cherry studio"):
 			return ClientIdentity{ID: "cherry_studio", Label: "Cherry Studio", Protocol: proto, Known: true}
 		case strings.Contains(ua, "claude-cli/") || strings.Contains(ua, "claude-code"):
-			if promptOK && promptID != "claude_code" {
-				return ClientIdentity{ID: promptID, Label: promptLabel, Protocol: proto, Known: true}
+			if pid, plbl, pok := evalPrompt(); pok && pid != "claude_code" {
+				return ClientIdentity{ID: pid, Label: plbl, Protocol: proto, Known: true}
 			}
 			return ClientIdentity{ID: "claude_code", Label: "Claude Code", Protocol: proto, Known: true}
 		}
 	}
 
-	if promptOK {
-		return ClientIdentity{ID: promptID, Label: promptLabel, Protocol: proto, Known: true}
+	if pid, plbl, pok := evalPrompt(); pok {
+		return ClientIdentity{ID: pid, Label: plbl, Protocol: proto, Known: true}
 	}
 
 	if r != nil && strings.TrimSpace(r.Header.Get("x-claude-code-session-id")) != "" {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestWafAutoBisectMultiTriggerIterativePeelingAndProbeMismatch(t *testing.T) {
@@ -253,4 +254,56 @@ func TestWafAutoBisectMultiTriggerIterativePeelingAndProbeMismatch(t *testing.T)
 			t.Fatalf("expected cap at 1024 candidates, got %d", len(capped))
 		}
 	})
+}
+
+func TestWafStatCacheTTLAndImmediateInProcessInvalidation(t *testing.T) {
+	origRulesFile := WafRewriteRulesFile
+	origTTL := wafStatCacheTTL
+	tmpRules := filepath.Join(t.TempDir(), "waf_stat_cache.json")
+	WafRewriteRulesFile = tmpRules
+	wafStatCacheTTL = 500 * time.Millisecond
+	resetWafRuleCacheForTest()
+	t.Cleanup(func() {
+		WafRewriteRulesFile = origRulesFile
+		wafStatCacheTTL = origTTL
+		resetWafRuleCacheForTest()
+	})
+
+	// 1. Initial absent check caches exists=false for TTL.
+	k1 := currentWafStateKey()
+	if k1.exists {
+		t.Fatalf("expected initial exists=false, got %+v", k1)
+	}
+	if rules := loadDynamicWafRules(); len(rules) != 0 {
+		t.Fatalf("expected 0 rules initially, got %d", len(rules))
+	}
+
+	// 2. External out-of-process write is masked within TTL until invalidateWafStatCache() or TTL expiry.
+	extRule := `{"version":1,"rules":[{"id":"r_ext","literal":"external out of process trigger line","replacement":"","source":"test","createdAt":"2026-12-08T00:00:00Z"}]}`
+	if err := os.WriteFile(tmpRules, []byte(extRule), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if kCached := currentWafStateKey(); kCached.exists {
+		t.Fatalf("expected cached exists=false within TTL window, got %+v", kCached)
+	}
+	invalidateWafStatCache()
+	if kRefreshed := currentWafStateKey(); !kRefreshed.exists {
+		t.Fatalf("expected exists=true after invalidateWafStatCache, got %+v", kRefreshed)
+	}
+	if rules := loadDynamicWafRules(); len(rules) != 1 {
+		t.Fatalf("expected 1 rule loaded after stat invalidation, got %d", len(rules))
+	}
+
+	// 3. In-process persistDynamicWafRule MUST immediately invalidate stat cache and bump epoch.
+	beforeKey := currentWafStateKey()
+	if err := persistDynamicWafRule("in process newly learned trigger line", "system"); err != nil {
+		t.Fatalf("persistDynamicWafRule: %v", err)
+	}
+	afterKey := currentWafStateKey()
+	if !afterKey.exists || afterKey.persistEpoch <= beforeKey.persistEpoch {
+		t.Fatalf("expected immediate epoch bump and exists=true after persistDynamicWafRule: before=%+v after=%+v", beforeKey, afterKey)
+	}
+	if rules := loadDynamicWafRules(); len(rules) != 2 {
+		t.Fatalf("expected 2 rules visible immediately after persistDynamicWafRule, got %d", len(rules))
+	}
 }

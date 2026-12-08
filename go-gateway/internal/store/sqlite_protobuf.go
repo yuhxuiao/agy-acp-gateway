@@ -918,6 +918,7 @@ type SQLiteImage struct {
 	usable    int
 	walFrames map[uint32]int64 // pgNo -> byte offset of page data (frameOff + 24) in walFile
 	pagesRead int
+	corrupt   bool
 }
 
 // Close releases the underlying .db and optional -wal file descriptors.
@@ -1064,6 +1065,12 @@ func OpenSQLiteImage(dbPath string) (*SQLiteImage, error) {
 				_ = walFile.Close()
 			}
 		}
+		// Re-stat dbFile after scanning -wal so a concurrent checkpoint that extended .db
+		// and truncated/reset -wal between the initial dbFile.Stat() and os.Open(dbPath+"-wal")
+		// never pairs a post-checkpoint empty WAL with a stale pre-checkpoint img.dbSize.
+		if st2, err2 := dbFile.Stat(); err2 == nil && st2.Size() > img.dbSize {
+			img.dbSize = st2.Size()
+		}
 	}
 	return img, nil
 }
@@ -1112,6 +1119,10 @@ func (img *SQLiteImage) getPage(pgNo uint32) []byte {
 }
 
 func (img *SQLiteImage) readCellPayload(cell []byte, payloadSize int) []byte {
+	if payloadSize < 0 {
+		img.corrupt = true
+		return nil
+	}
 	u := img.usable
 	x := u - 35
 	minLocal := ((u - 12) * 32 / 255) - 23
@@ -1125,16 +1136,25 @@ func (img *SQLiteImage) readCellPayload(cell []byte, payloadSize int) []byte {
 			localSize = minLocal
 		}
 	}
-	if localSize > len(cell) {
+	if localSize < 0 || localSize > len(cell) {
+		img.corrupt = true
 		return nil
 	}
 	if localSize == payloadSize {
 		return cell[:localSize]
 	}
 	if localSize+4 > len(cell) {
+		img.corrupt = true
 		return nil
 	}
-	out := make([]byte, 0, payloadSize)
+	initCap := payloadSize
+	if maxBytes := img.dbSize + img.walSize; maxBytes > 0 && int64(initCap) > maxBytes {
+		initCap = int(maxBytes)
+	}
+	if initCap > 1<<20 {
+		initCap = 1 << 20
+	}
+	out := make([]byte, 0, initCap)
 	out = append(out, cell[:localSize]...)
 	nextPg := binary.BigEndian.Uint32(cell[localSize : localSize+4])
 	rem := payloadSize - localSize
@@ -1143,7 +1163,34 @@ func (img *SQLiteImage) readCellPayload(cell []byte, payloadSize int) []byte {
 	if nextPg > 0 && rem > 0 {
 		ovBuf = make([]byte, img.pageSize)
 	}
+	var seenSmall [8]uint32
+	seenCount := 0
+	var seenBig map[uint32]struct{}
 	for nextPg > 0 && rem > 0 && maxHops > 0 {
+		if seenBig != nil {
+			if _, dup := seenBig[nextPg]; dup {
+				img.corrupt = true
+				return nil
+			}
+			seenBig[nextPg] = struct{}{}
+		} else {
+			for i := 0; i < seenCount; i++ {
+				if seenSmall[i] == nextPg {
+					img.corrupt = true
+					return nil
+				}
+			}
+			if seenCount < len(seenSmall) {
+				seenSmall[seenCount] = nextPg
+				seenCount++
+			} else {
+				seenBig = make(map[uint32]struct{}, 16)
+				for _, p := range seenSmall {
+					seenBig[p] = struct{}{}
+				}
+				seenBig[nextPg] = struct{}{}
+			}
+		}
 		maxHops--
 		if !img.readPageInto(nextPg, ovBuf) || len(ovBuf) < 4 {
 			break
@@ -1160,11 +1207,121 @@ func (img *SQLiteImage) readCellPayload(cell []byte, payloadSize int) []byte {
 		out = append(out, ovBuf[4:4+take]...)
 		rem -= take
 	}
+	if rem > 0 || nextPg != 0 {
+		img.corrupt = true
+		return nil
+	}
 	return out
 }
 
-func (img *SQLiteImage) findTableRootPage(tableName string) uint32 {
+func parseSQLiteCreateTableCols(ddl string) map[string]int {
+	openIdx := strings.IndexByte(ddl, '(')
+	if openIdx < 0 {
+		return nil
+	}
+	closeIdx := strings.LastIndexByte(ddl, ')')
+	if closeIdx <= openIdx {
+		return nil
+	}
+	body := ddl[openIdx+1 : closeIdx]
+	cols := make(map[string]int)
+	colIdx := 0
+	depth := 0
+	inSingle := false
+	inDouble := false
+	inBacktick := false
+	inBracket := false
+	start := 0
+	flushPart := func(part string) {
+		s := strings.TrimSpace(part)
+		if s == "" {
+			return
+		}
+		// Skip SQLite table-level constraints (PRIMARY KEY, UNIQUE, CHECK, FOREIGN KEY, CONSTRAINT).
+		up := strings.ToUpper(s)
+		if strings.HasPrefix(up, "PRIMARY ") || strings.HasPrefix(up, "PRIMARY(") ||
+			strings.HasPrefix(up, "UNIQUE ") || strings.HasPrefix(up, "UNIQUE(") ||
+			strings.HasPrefix(up, "CHECK ") || strings.HasPrefix(up, "CHECK(") ||
+			strings.HasPrefix(up, "FOREIGN ") || strings.HasPrefix(up, "CONSTRAINT ") {
+			return
+		}
+		var name string
+		switch s[0] {
+		case '"', '`', '\'':
+			q := s[0]
+			if end := strings.IndexByte(s[1:], q); end >= 0 {
+				name = s[1 : 1+end]
+			}
+		case '[':
+			if end := strings.IndexByte(s[1:], ']'); end >= 0 {
+				name = s[1 : 1+end]
+			}
+		default:
+			end := 0
+			for end < len(s) && s[end] != ' ' && s[end] != '\t' && s[end] != '\n' && s[end] != '\r' && s[end] != '(' && s[end] != ',' {
+				end++
+			}
+			name = s[:end]
+		}
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name != "" {
+			cols[name] = colIdx
+		}
+		colIdx++
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			}
+		case inDouble:
+			if c == '"' {
+				inDouble = false
+			}
+		case inBacktick:
+			if c == '`' {
+				inBacktick = false
+			}
+		case inBracket:
+			if c == ']' {
+				inBracket = false
+			}
+		default:
+			switch c {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '`':
+				inBacktick = true
+			case '[':
+				inBracket = true
+			case '(':
+				depth++
+			case ')':
+				if depth > 0 {
+					depth--
+				}
+			case ',':
+				if depth == 0 {
+					flushPart(body[start:i])
+					start = i + 1
+				}
+			}
+		}
+	}
+	flushPart(body[start:])
+	if len(cols) == 0 {
+		return nil
+	}
+	return cols
+}
+
+func (img *SQLiteImage) findTableRootPageAndSQL(tableName string) (uint32, string) {
 	var found uint32
+	var foundSQL string
 	img.walkTableBTree(1, 0, func(_ int64, cell []byte, pSize int) {
 		if found != 0 {
 			return
@@ -1178,16 +1335,21 @@ func (img *SQLiteImage) findTableRootPage(tableName string) uint32 {
 			return
 		}
 		var sts [5]int64
-		for i := 0; i < 5 && pos < int(hdrLen); i++ {
+		colCnt := 0
+		for colCnt < 5 && pos < int(hdrLen) {
 			st, next, okS := readSQLiteVarint(rec, pos)
 			if !okS {
 				return
 			}
-			sts[i] = st
+			sts[colCnt] = st
+			colCnt++
 			pos = next
 		}
+		if colCnt < 4 {
+			return
+		}
 		dpos := int(hdrLen)
-		// col 0: type ("table"), col 1: name, col 2: tbl_name, col 3: rootpage
+		// col 0: type ("table"), col 1: name, col 2: tbl_name, col 3: rootpage, col 4: sql
 		l0 := sqliteSerialTypeLen(sts[0])
 		l1 := sqliteSerialTypeLen(sts[1])
 		l2 := sqliteSerialTypeLen(sts[2])
@@ -1201,14 +1363,60 @@ func (img *SQLiteImage) findTableRootPage(tableName string) uint32 {
 			rp := readSQLiteInt(rec[dpos+l0+l1+l2:dpos+l0+l1+l2+l3], sts[3])
 			if rp > 0 {
 				found = uint32(rp)
+				if colCnt >= 5 {
+					l4 := sqliteSerialTypeLen(sts[4])
+					sqlOff := dpos + l0 + l1 + l2 + l3
+					if l4 > 0 && sqlOff+l4 <= len(rec) {
+						foundSQL = string(rec[sqlOff : sqlOff+l4])
+					}
+				}
 			}
 		}
 	})
-	return found
+	return found, foundSQL
+}
+
+func (img *SQLiteImage) findTableRootPage(tableName string) uint32 {
+	rp, _ := img.findTableRootPageAndSQL(tableName)
+	return rp
 }
 
 func (img *SQLiteImage) findStepsRootPage() uint32 {
 	return img.findTableRootPage("steps")
+}
+
+// ProbeSQLiteImageReadable checks whether dbPath can be opened and parsed as a valid SQLite
+// image (page 1 sqlite_master B-tree and optional steps table root page) using pure-Go pread
+// without ever creating a temporary -shm file.
+func ProbeSQLiteImageReadable(dbPath string) bool {
+	img, err := OpenSQLiteImage(dbPath)
+	if err != nil {
+		return false
+	}
+	defer img.Close()
+	stepsRoot, _ := img.findTableRootPageAndSQL("steps")
+	if img.corrupt {
+		return false
+	}
+	if stepsRoot > 0 {
+		pg := img.getPage(stepsRoot)
+		if len(pg) < 8 {
+			return false
+		}
+		pgType := pg[0]
+		if pgType != 0x05 && pgType != 0x0d {
+			return false
+		}
+		numCells := int(binary.BigEndian.Uint16(pg[3:5]))
+		ptrBase := 8
+		if pgType == 0x05 {
+			ptrBase = 12
+		}
+		if ptrBase+numCells*2 > img.usable {
+			return false
+		}
+	}
+	return true
 }
 
 func (img *SQLiteImage) walkTableBTree(pgNo uint32, depth int, onCell func(rowID int64, cellBody []byte, payloadSize int)) {
@@ -1220,10 +1428,14 @@ func (img *SQLiteImage) walkTableBTree(pgNo uint32, depth int, onCell func(rowID
 // reading their pages from disk, and leaf cells with rowID < minRowID are skipped.
 func (img *SQLiteImage) walkTableBTreeMinRowID(pgNo uint32, depth int, minRowID int64, onCell func(rowID int64, cellBody []byte, payloadSize int)) {
 	if pgNo == 0 || depth > 16 {
+		if depth > 16 {
+			img.corrupt = true
+		}
 		return
 	}
 	pg := img.getPage(pgNo)
 	if len(pg) == 0 {
+		img.corrupt = true
 		return
 	}
 	hdrOff := 0
@@ -1231,6 +1443,7 @@ func (img *SQLiteImage) walkTableBTreeMinRowID(pgNo uint32, depth int, minRowID 
 		hdrOff = 100
 	}
 	if hdrOff+8 > len(pg) {
+		img.corrupt = true
 		return
 	}
 	pgType := pg[hdrOff]
@@ -1238,16 +1451,19 @@ func (img *SQLiteImage) walkTableBTreeMinRowID(pgNo uint32, depth int, minRowID 
 	switch pgType {
 	case 0x05: // Interior table b-tree page
 		if hdrOff+12 > len(pg) {
+			img.corrupt = true
 			return
 		}
 		rightChild := binary.BigEndian.Uint32(pg[hdrOff+8 : hdrOff+12])
 		ptrBase := hdrOff + 12
+		if ptrBase+numCells*2 > len(pg) {
+			img.corrupt = true
+			return
+		}
 		for i := 0; i < numCells; i++ {
-			if ptrBase+i*2+2 > len(pg) {
-				break
-			}
 			cellOff := int(binary.BigEndian.Uint16(pg[ptrBase+i*2 : ptrBase+i*2+2]))
 			if cellOff+4 > len(pg) {
+				img.corrupt = true
 				continue
 			}
 			leftChild := binary.BigEndian.Uint32(pg[cellOff : cellOff+4])
@@ -1261,12 +1477,14 @@ func (img *SQLiteImage) walkTableBTreeMinRowID(pgNo uint32, depth int, minRowID 
 		img.walkTableBTreeMinRowID(rightChild, depth+1, minRowID, onCell)
 	case 0x0d: // Leaf table b-tree page
 		ptrBase := hdrOff + 8
+		if ptrBase+numCells*2 > len(pg) {
+			img.corrupt = true
+			return
+		}
 		for i := 0; i < numCells; i++ {
-			if ptrBase+i*2+2 > len(pg) {
-				break
-			}
 			cellOff := int(binary.BigEndian.Uint16(pg[ptrBase+i*2 : ptrBase+i*2+2]))
 			if cellOff >= len(pg) {
+				img.corrupt = true
 				continue
 			}
 			pSize, next1, ok1 := readSQLiteVarint(pg, cellOff)
@@ -1282,6 +1500,8 @@ func (img *SQLiteImage) walkTableBTreeMinRowID(pgNo uint32, depth int, minRowID 
 			}
 			onCell(rowID, pg[next2:], int(pSize))
 		}
+	default:
+		img.corrupt = true
 	}
 }
 
@@ -1312,23 +1532,45 @@ func ClassifyStepSource(sourceSide, defaultCat, defaultLabel string, isGateway b
 }
 
 func ReadGenMetaIndexFromImage(img *SQLiteImage) (byStep map[int]GenStepMeta, byTok map[[3]int]GenStepMeta) {
+	byStep, byTok, _ = ReadGenMetaIndexFromImageAfter(img, -1)
+	return byStep, byTok
+}
+
+// ReadGenMetaIndexFromImageAfter reads gen_metadata rows strictly after afterIdx (use -1 for all
+// rows) using pure-Go B-tree traversal with O(log N) minRowID pruning, returning the highest
+// observed gen_metadata row idx (maxIdx, or afterIdx when no newer rows exist).
+func ReadGenMetaIndexFromImageAfter(img *SQLiteImage, afterIdx int) (byStep map[int]GenStepMeta, byTok map[[3]int]GenStepMeta, maxIdx int) {
+	maxIdx = afterIdx
 	if img == nil {
-		return nil, nil
+		return nil, nil, maxIdx
 	}
-	rootPg := img.findTableRootPage("gen_metadata")
-	if rootPg == 0 {
-		return nil, nil
+	rootPg, ddl := img.findTableRootPageAndSQL("gen_metadata")
+	if rootPg == 0 || img.corrupt {
+		return nil, nil, maxIdx
+	}
+	colIdx, colData := 0, 1
+	if cols := parseSQLiteCreateTableCols(ddl); cols != nil {
+		if c, ok := cols["idx"]; ok {
+			colIdx = c
+		}
+		if c, ok := cols["data"]; ok {
+			colData = c
+		}
+	}
+	var minRowID int64
+	if afterIdx >= 0 {
+		minRowID = int64(afterIdx) + 1
 	}
 	byStep = map[int]GenStepMeta{}
 	byTok = map[[3]int]GenStepMeta{}
-	img.walkTableBTree(rootPg, 0, func(_ int64, cellBody []byte, pSize int) {
+	img.walkTableBTreeMinRowID(rootPg, 0, minRowID, func(rowID int64, cellBody []byte, pSize int) {
 		hdrLen, pos, ok := readSQLiteVarint(cellBody, 0)
 		if !ok || hdrLen <= 0 || int(hdrLen) > len(cellBody) {
 			return
 		}
-		var sts [4]int64
+		var sts [8]int64
 		colCount := 0
-		for colCount < 4 && pos < int(hdrLen) {
+		for colCount < len(sts) && pos < int(hdrLen) {
 			sv, next, okS := readSQLiteVarint(cellBody, pos)
 			if !okS {
 				break
@@ -1337,20 +1579,40 @@ func ReadGenMetaIndexFromImage(img *SQLiteImage) (byStep map[int]GenStepMeta, by
 			colCount++
 			pos = next
 		}
-		if colCount < 2 {
-			return
-		}
-		l0 := sqliteSerialTypeLen(sts[0])
-		l1 := sqliteSerialTypeLen(sts[1])
-		if l1 <= 0 {
+		if colCount <= colData {
 			return
 		}
 		dpos := int(hdrLen)
 		fullRec := img.readCellPayload(cellBody, pSize)
-		if len(fullRec) < dpos+l0+l1 {
+		if len(fullRec) < dpos {
 			return
 		}
-		gm := ParseGenMetadataBlob(fullRec[dpos+l0 : dpos+l0+l1])
+		curOff := dpos
+		var dataSlice []byte
+		gmIdx := int(rowID)
+		for c := 0; c < colCount; c++ {
+			clen := sqliteSerialTypeLen(sts[c])
+			if curOff+clen > len(fullRec) {
+				break
+			}
+			if c == colIdx && sts[c] != 0 {
+				gmIdx = int(readSQLiteInt(fullRec[curOff:curOff+clen], sts[c]))
+			}
+			if c == colData && clen > 0 {
+				dataSlice = fullRec[curOff : curOff+clen]
+			}
+			curOff += clen
+		}
+		if gmIdx <= afterIdx {
+			return
+		}
+		if gmIdx > maxIdx {
+			maxIdx = gmIdx
+		}
+		if len(dataSlice) == 0 {
+			return
+		}
+		gm := ParseGenMetadataBlob(dataSlice)
 		if gm == nil {
 			return
 		}
@@ -1375,7 +1637,10 @@ func ReadGenMetaIndexFromImage(img *SQLiteImage) (byStep map[int]GenStepMeta, by
 		}
 		byTok[tokKey] = meta
 	})
-	return byStep, byTok
+	if img.corrupt {
+		return nil, nil, afterIdx
+	}
+	return byStep, byTok, maxIdx
 }
 
 func parseParentRefForkStepIdx(blob []byte) int {
@@ -1498,16 +1763,24 @@ func ReadMaxForkStepIdxFromSQLite(dbPath string) int {
 }
 
 func ReadModelStepsAndGenMetaFromSQLiteAfter(dbPath, sourceSide string, gwSids map[string]bool, afterIdx int) ([]ParsedModelStep, int, map[int]GenStepMeta, map[[3]int]GenStepMeta, bool, bool) {
+	steps, maxForkIdx, byStep, byTok, _, genMetaLoaded, ok := ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(dbPath, sourceSide, gwSids, afterIdx)
+	return steps, maxForkIdx, byStep, byTok, genMetaLoaded, ok
+}
+
+// ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter reads model steps and gen_metadata in a single
+// zero-SHM OpenSQLiteImage pass, resolving steps column indices dynamically from sqlite_master.sql
+// and returning maxGenMetaIdx (-1 when gen_metadata was not scanned or empty).
+func ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(dbPath, sourceSide string, gwSids map[string]bool, afterIdx int) ([]ParsedModelStep, int, map[int]GenStepMeta, map[[3]int]GenStepMeta, int, bool, bool) {
 	st, err := os.Stat(dbPath)
 	if err != nil || st.Size() < 100 {
-		return nil, -1, nil, nil, false, false
+		return nil, -1, nil, nil, -1, false, false
 	}
 	sessionID := strings.ToLower(strings.TrimSuffix(filepath.Base(dbPath), ".db"))
 	isKnownGw := gwSids[sessionID]
 
 	img, err := OpenSQLiteImage(dbPath)
 	if err != nil {
-		return nil, -1, nil, nil, false, false
+		return nil, -1, nil, nil, -1, false, false
 	}
 	defer img.Close()
 
@@ -1519,9 +1792,30 @@ func ReadModelStepsAndGenMetaFromSQLiteAfter(dbPath, sourceSide string, gwSids m
 			effectiveAfter = maxForkIdx
 		}
 	}
-	rootPg := img.findStepsRootPage()
+	rootPg, stepsDDL := img.findTableRootPageAndSQL("steps")
+	if img.corrupt {
+		return nil, maxForkIdx, nil, nil, -1, false, false
+	}
 	if rootPg == 0 {
-		return nil, maxForkIdx, nil, nil, false, true
+		return nil, maxForkIdx, nil, nil, -1, false, true
+	}
+
+	colIdx, colStepType, colMeta, colPayload := 0, 1, 4, 9
+	if cols := parseSQLiteCreateTableCols(stepsDDL); cols != nil {
+		if c, ok := cols["idx"]; ok {
+			colIdx = c
+		}
+		if c, ok := cols["step_type"]; ok {
+			colStepType = c
+		}
+		if c, ok := cols["metadata"]; ok {
+			colMeta = c
+		}
+		if c, ok := cols["step_payload"]; ok {
+			colPayload = c
+		} else {
+			colPayload = -1
+		}
 	}
 
 	var rawSteps []ParsedModelStep
@@ -1542,7 +1836,7 @@ func ReadModelStepsAndGenMetaFromSQLiteAfter(dbPath, sourceSide string, gwSids m
 		if !ok || hdrLen <= 0 || int(hdrLen) > len(cellBody) {
 			return
 		}
-		var sts [16]int64
+		var sts [32]int64
 		colCount := 0
 		for colCount < len(sts) && pos < int(hdrLen) {
 			sv, next, okS := readSQLiteVarint(cellBody, pos)
@@ -1553,49 +1847,64 @@ func ReadModelStepsAndGenMetaFromSQLiteAfter(dbPath, sourceSide string, gwSids m
 			colCount++
 			pos = next
 		}
-		if colCount < 5 {
+		if colCount <= colMeta || colCount <= colStepType {
 			return
 		}
-		// Check col 0 (idx) and col 1 (step_type) in local cellBody!
-		l0 := sqliteSerialTypeLen(sts[0])
-		l1 := sqliteSerialTypeLen(sts[1])
 		dpos := int(hdrLen)
-		if dpos+l0+l1 > len(cellBody) {
-			return
-		}
-		stepType := readSQLiteInt(cellBody[dpos+l0:dpos+l0+l1], sts[1])
-		if stepType != 15 {
-			// Skip non-model steps without touching overflow pages!
-			return
-		}
-		stepIdx := int(rowID)
-		if sts[0] != 0 {
-			stepIdx = int(readSQLiteInt(cellBody[dpos:dpos+l0], sts[0]))
-		}
-		if stepIdx <= effectiveAfter && (hasAnyDshBridge || sourceSide == "APP") {
-			return
+		// Fast path for standard (col 0 = idx, col 1 = step_type) layout in local cellBody!
+		if colIdx == 0 && colStepType == 1 {
+			l0 := sqliteSerialTypeLen(sts[0])
+			l1 := sqliteSerialTypeLen(sts[1])
+			if dpos+l0+l1 > len(cellBody) {
+				return
+			}
+			stepType := readSQLiteInt(cellBody[dpos+l0:dpos+l0+l1], sts[1])
+			if stepType != 15 {
+				// Skip non-model steps without touching overflow pages!
+				return
+			}
+			stepIdx := int(rowID)
+			if sts[0] != 0 {
+				stepIdx = int(readSQLiteInt(cellBody[dpos:dpos+l0], sts[0]))
+			}
+			if stepIdx <= effectiveAfter && (hasAnyDshBridge || sourceSide == "APP") {
+				return
+			}
 		}
 
 		// Now read full payload (including overflow pages if any) for step_type == 15
 		fullRec := img.readCellPayload(cellBody, pSize)
-		if len(fullRec) < dpos+l0+l1 {
+		if len(fullRec) < dpos {
 			return
 		}
 		curOff := dpos
 		var metaSlice, payloadSlice []byte
+		stepIdx := int(rowID)
+		var stepType int64 = -1
 		for c := 0; c < colCount; c++ {
 			clen := sqliteSerialTypeLen(sts[c])
 			if curOff+clen > len(fullRec) {
 				break
 			}
-			if c == 4 && clen > 0 {
-				metaSlice = fullRec[curOff : curOff+clen]
-			} else if c == 9 && clen > 0 {
-				payloadSlice = fullRec[curOff : curOff+clen]
+			switch c {
+			case colIdx:
+				if sts[c] != 0 {
+					stepIdx = int(readSQLiteInt(fullRec[curOff:curOff+clen], sts[c]))
+				}
+			case colStepType:
+				stepType = readSQLiteInt(fullRec[curOff:curOff+clen], sts[c])
+			case colMeta:
+				if clen > 0 {
+					metaSlice = fullRec[curOff : curOff+clen]
+				}
+			case colPayload:
+				if clen > 0 {
+					payloadSlice = fullRec[curOff : curOff+clen]
+				}
 			}
 			curOff += clen
 		}
-		if len(metaSlice) == 0 {
+		if stepType != 15 || len(metaSlice) == 0 {
 			return
 		}
 		parsed := ParseStepMetadataBlob(metaSlice, payloadSlice)
@@ -1615,12 +1924,19 @@ func ReadModelStepsAndGenMetaFromSQLiteAfter(dbPath, sourceSide string, gwSids m
 		parsed.StepIdx = stepIdx
 		rawSteps = append(rawSteps, *parsed)
 	})
+	if img.corrupt {
+		return nil, maxForkIdx, nil, nil, -1, false, false
+	}
 
 	var byStep map[int]GenStepMeta
 	var byTok map[[3]int]GenStepMeta
+	maxGenMetaIdx := -1
 	genMetaLoaded := false
 	if len(rawSteps) > 0 {
-		byStep, byTok = ReadGenMetaIndexFromImage(img)
+		byStep, byTok, maxGenMetaIdx = ReadGenMetaIndexFromImageAfter(img, -1)
+		if img.corrupt {
+			return nil, maxForkIdx, nil, nil, -1, false, false
+		}
 		genMetaLoaded = true
 		applyGenMetaIndex(rawSteps, byStep, byTok)
 	}
@@ -1630,7 +1946,7 @@ func ReadModelStepsAndGenMetaFromSQLiteAfter(dbPath, sourceSide string, gwSids m
 		rawSteps[i].SourceCategory = sourceCat
 		rawSteps[i].SourceLabel = sourceLbl
 	}
-	return rawSteps, maxForkIdx, byStep, byTok, genMetaLoaded, true
+	return rawSteps, maxForkIdx, byStep, byTok, maxGenMetaIdx, genMetaLoaded, true
 }
 
 func ReadModelStepsFromSQLiteAfterInternal(dbPath, sourceSide string, gwSids map[string]bool, afterIdx int) ([]ParsedModelStep, int, bool) {
@@ -1812,9 +2128,9 @@ func SQLiteFileURI(dbPath, rawQuery string) string {
 }
 
 func OpenReadOnlySQLite(dbPath string) (*sql.DB, error) {
-	query := "mode=ro&_pragma=busy_timeout(100)&_pragma=query_only(1)&_pragma=cache_size(-1000)"
+	query := "mode=ro&_pragma=busy_timeout(1000)&_pragma=query_only(1)&_pragma=cache_size(-1000)"
 	if gwcfg.Current().ChildAccountWorker {
-		query = "mode=ro&_pragma=busy_timeout(100)&_pragma=query_only(1)&_pragma=cache_size(-500)"
+		query = "mode=ro&_pragma=busy_timeout(1000)&_pragma=query_only(1)&_pragma=cache_size(-500)"
 	}
 	dsn := SQLiteFileURI(dbPath, query)
 	db, err := sql.Open("sqlite", dsn)
@@ -2061,25 +2377,34 @@ func attachServedModelsIncremental(db *sql.DB, steps []ParsedModelStep, incremen
 	applyGenMetaIndex(steps, byStep, byTok)
 }
 
-// readSessionGenMetaIndex reads gen_metadata rows strictly after afterIdx (use -1 for all rows).
-func readSessionGenMetaIndex(db *sql.DB, afterIdx int) (byStep map[int]GenStepMeta, byTok map[[3]int]GenStepMeta) {
+// ReadSessionGenMetaIndexAfter reads gen_metadata rows strictly after afterIdx (use -1 for all rows)
+// from an open live read-only SQLite connection and returns the highest observed idx.
+func ReadSessionGenMetaIndexAfter(db *sql.DB, afterIdx int) (byStep map[int]GenStepMeta, byTok map[[3]int]GenStepMeta, maxIdx int) {
+	maxIdx = afterIdx
+	if db == nil {
+		return nil, nil, maxIdx
+	}
 	var q *sql.Rows
 	var err error
 	if afterIdx >= 0 {
-		q, err = db.Query("SELECT data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC", afterIdx)
+		q, err = db.Query("SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC", afterIdx)
 	} else {
-		q, err = db.Query("SELECT data FROM gen_metadata ORDER BY idx ASC")
+		q, err = db.Query("SELECT idx, data FROM gen_metadata ORDER BY idx ASC")
 	}
 	if err != nil {
-		return nil, nil
+		return nil, nil, maxIdx
 	}
 	defer q.Close()
 	byStep = map[int]GenStepMeta{}
 	byTok = map[[3]int]GenStepMeta{}
 	for q.Next() {
+		var rowIdx int
 		var data []byte
-		if q.Scan(&data) != nil {
+		if q.Scan(&rowIdx, &data) != nil {
 			continue
+		}
+		if rowIdx > maxIdx {
+			maxIdx = rowIdx
 		}
 		gm := ParseGenMetadataBlob(data)
 		if gm == nil {
@@ -2106,6 +2431,12 @@ func readSessionGenMetaIndex(db *sql.DB, afterIdx int) (byStep map[int]GenStepMe
 		}
 		byTok[tokKey] = meta
 	}
+	return byStep, byTok, maxIdx
+}
+
+// readSessionGenMetaIndex reads gen_metadata rows strictly after afterIdx (use -1 for all rows).
+func readSessionGenMetaIndex(db *sql.DB, afterIdx int) (byStep map[int]GenStepMeta, byTok map[[3]int]GenStepMeta) {
+	byStep, byTok, _ = ReadSessionGenMetaIndexAfter(db, afterIdx)
 	return byStep, byTok
 }
 

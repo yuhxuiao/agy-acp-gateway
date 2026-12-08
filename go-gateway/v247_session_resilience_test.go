@@ -351,7 +351,7 @@ func TestV247_ParseAdvertisedModelCount(t *testing.T) {
 		{"empty_model_options_and_value", `{"sessionId":"s1","configOptions":[{"id":"model","currentValue":"","options":[]}]}`, 0},
 		{"whitespace_model_options_and_value", `{"sessionId":"s1","configOptions":[{"id":"model","currentValue":"  ","options":[{"value":" "}]}]}`, 0},
 		{"only_thought_level", `{"sessionId":"s1","configOptions":[{"id":"thought_level","currentValue":"medium","options":[{"value":"medium"}]}]}`, 0},
-		{"model_current_value_only", `{"sessionId":"s1","configOptions":[{"id":"model","currentValue":"gemini-4-carbon"}]}`, 1},
+		{"model_current_value_only", `{"sessionId":"s1","configOptions":[{"id":"model","currentValue":"gemini-4-carbon"}]}`, 0},
 		{"model_options_populated", `{"sessionId":"s1","configOptions":[{"id":"model","currentValue":"gemini-4-carbon","options":[{"value":"gemini-4-carbon"},{"value":"gemini-4-hydrogen"}]}]}`, 2},
 		{"legacy_available_models", `{"sessionId":"s1","models":{"availableModels":[{"id":"gemini-4-carbon"}]}}`, 1},
 		{"legacy_current_model_id_only", `{"sessionId":"s1","models":{"currentModelId":"gemini-4-carbon"}}`, 1},
@@ -463,7 +463,7 @@ func TestV247_EmptyModelCacheBootPoisonRecyclesAndReturns503WithoutBreakingNorma
 			newRes: json.RawMessage(`{
 				"sessionId":"00000000-0000-4000-8000-000000024711",
 				"configOptions":[
-					{"id":"model","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen"}]}
+					{"id":"model","currentValue":"gemini-4-hydrogen","options":[{"value":"gemini-4-hydrogen"},{"value":"gemini-4-carbon"}]}
 				]
 			}`),
 			setErr: &acpRPCError{Raw: `{"code":-32602,"message":"Unknown model ID: gemini-4-carbon"}`},

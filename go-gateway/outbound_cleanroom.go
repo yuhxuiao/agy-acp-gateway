@@ -1,7 +1,7 @@
 package main
 
 import (
-	"crypto/sha256"
+	"hash/maphash"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -118,8 +118,14 @@ func truncateRunesSafe(s string, n int) string {
 
 const maxPrunedSysCacheEntries = 64
 
+var (
+	prunedSysSeed1 = maphash.MakeSeed()
+	prunedSysSeed2 = maphash.MakeSeed()
+)
+
 type prunedSysCacheKey struct {
-	hash     [32]byte
+	h1       uint64
+	h2       uint64
 	rawLen   int
 	wafStamp wafStateKey
 }
@@ -143,7 +149,8 @@ func PruneClientSystemPrompt(rawSys string) string {
 	}
 	stamp := currentWafStateKey()
 	key := prunedSysCacheKey{
-		hash:     sha256.Sum256([]byte(rawSys)),
+		h1:       maphash.String(prunedSysSeed1, rawSys),
+		h2:       maphash.String(prunedSysSeed2, rawSys),
 		rawLen:   len(rawSys),
 		wafStamp: stamp,
 	}

@@ -4003,6 +4003,306 @@ class UpgraderTest(unittest.TestCase):
         self.assertNotIn(valid_probe, scrubbed)
         self.assertEqual(scrubbed, "GET /api/upgrade x-api-key: *** failed; known=***")
 
+    def test_w3_07_and_08_dockerfile_compose_systemd_hot_deploy_and_release_gc(self):
+        import http.server
+        import subprocess
+        import threading
+        import time
+
+        # 1. Dockerfile split COPY layers and exec-form 60s HEALTHCHECK
+        dockerfile = (HERE.parent / "Dockerfile").read_text(encoding="utf-8")
+        copy_agy_pos = dockerfile.index("COPY bin/agy-acp-900k /app/bin/agy-acp-900k")
+        copy_gw_pos = dockerfile.index("COPY bin/agy-acp-gateway /app/bin/agy-acp-gateway")
+        self.assertLess(copy_agy_pos, copy_gw_pos)
+        self.assertIn(
+            'HEALTHCHECK --interval=60s --timeout=5s --start-period=15s --retries=3 '
+            'CMD ["/usr/bin/curl", "-fsS", "--max-time", "3", "http://127.0.0.1:18890/healthz"]',
+            dockerfile,
+        )
+
+        # 2. docker-compose.yml init: true, /tmp tmpfs, and nofile ulimits
+        compose = (HERE.parent / "docker-compose.yml").read_text(encoding="utf-8")
+        for expected in (
+            "init: true",
+            "/tmp:size=128m,mode=1777,nosuid,nodev",
+            "ulimits:",
+            "nofile:",
+            "soft: 65536",
+            "hard: 65536",
+        ):
+            self.assertIn(expected, compose)
+
+        # 3. systemd apply service + hot_deploy.sh priority directives
+        apply_svc = (HERE / "systemd" / "agy-upgrader-apply.service").read_text(encoding="utf-8")
+        for line in ("Nice=10", "CPUQuota=85%", "IOSchedulingClass=best-effort"):
+            self.assertIn(line, apply_svc)
+        hot_sh = (HERE / "hot_deploy.sh").read_text(encoding="utf-8")
+        for expected in ('-p "Nice=10"', '-p "CPUQuota=85%"', '-p "IOSchedulingClass=best-effort"', "nice -n 10", "ionice -c2 -n4"):
+            self.assertIn(expected, hot_sh)
+
+        # 4. gateway_release.sh: removes duplicate agy-acp-900k, skips DB copy in outage window,
+        #    prunes old releases/* (keeping newest 3 + READY) and old rollback tags (never deleting running/local)
+        prod_root = self.root / "prod-gc"
+        (prod_root / "bin").mkdir(parents=True)
+        (prod_root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (prod_root / "bin" / "agy-acp-gateway").write_text("old-gw", encoding="utf-8")
+        (prod_root / "data" / "agy" / "1.5.16-aaaa1111").mkdir(parents=True)
+        (prod_root / "data" / "agy" / "1.5.16-aaaa1111" / "agy-acp-900k").write_text("agy-bin-200mb", encoding="utf-8")
+        (prod_root / "data" / "agy" / "current").symlink_to("1.5.16-aaaa1111")
+        (prod_root / "data" / "gateway.db").write_text("sqlite-data", encoding="utf-8")
+
+        now_ts = time.time()
+        old_rels = []
+        for idx, rname in enumerate(["20261101-r1", "20261102-r2", "20261103-r3", "20261104-r4"]):
+            d = prod_root / "releases" / rname
+            d.mkdir(parents=True)
+            (d / "result").write_text("DEPLOYED_AND_VERIFIED\n", encoding="utf-8")
+            os.utime(d, (now_ts - (400 - idx * 50), now_ts - (400 - idx * 50)))
+            old_rels.append(d)
+        staged_ready = prod_root / "releases" / "20261015-pending"
+        staged_ready.mkdir(parents=True)
+        (staged_ready / "READY").write_text("", encoding="utf-8")
+        os.utime(staged_ready, (now_ts - 900, now_ts - 900))
+
+        cur_rel = prod_root / "releases" / "20261105-r5"
+        (cur_rel / "bin").mkdir(parents=True)
+        (cur_rel / "bin" / "agy-acp-gateway").write_text("new-gw-v5", encoding="utf-8")
+        gw_sha = self.m.sha256(cur_rel / "bin" / "agy-acp-gateway")
+        (cur_rel / "manifest.json").write_text(json.dumps({"artifacts": {"gateway": gw_sha}}), encoding="utf-8")
+        (cur_rel / "release.sh").write_text((HERE / "gateway_release.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        (cur_rel / "release.sh").chmod(0o755)
+
+        shim_dir = self.root / "shims-gc"
+        shim_dir.mkdir()
+        rm_log = self.root / "docker-rm.log"
+        running_img = "sha256:" + "5" * 64
+        prev_img = "sha256:" + "4" * 64
+        anc2 = "sha256:" + "3" * 64
+        anc3 = "sha256:" + "2" * 64
+        old_img = "sha256:" + "1" * 64
+        image_ls_lines = "\n".join([
+            f"agy-acp-gateway:local\t{running_img}",
+            f"agy-acp-gateway:gw-20261105-r5\t{running_img}",
+            f"agy-acp-gateway:rollback-20261105-r5\t{prev_img}",
+            f"agy-acp-gateway:gw-20261104-r4\t{prev_img}",
+            f"agy-acp-gateway:rollback-20261104-r4\t{anc2}",
+            f"agy-acp-gateway:rollback-20261103-r3\t{anc3}",
+            f"agy-acp-gateway:rollback-20261102-r2\t{old_img}",
+            f"agy-acp-gateway:gw-20261101-r1\t{old_img}",
+            f"agy-acp-gateway:manual-pin\t{old_img}",
+        ])
+
+        (shim_dir / "sha256sum").write_text(
+            "#!/usr/bin/env python3\nimport hashlib, pathlib, sys\n"
+            "print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() + '  ' + sys.argv[1])\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "sha256sum").chmod(0o755)
+        (shim_dir / "curl").write_text(
+            "#!/usr/bin/env python3\nimport sys\nargs = sys.argv[1:]\n"
+            "url = [a for a in args if a.startswith('http://')][-1]\n"
+            "if '%{http_code}' in args: sys.stdout.write('401')\n"
+            "elif url.endswith('/v1/models'): sys.stdout.write('{\"data\":[{\"id\":\"gemini-4-hydrogen\"}]}')\n"
+            "elif url.endswith('/v1beta/models'): sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-4-hydrogen\"}]}')\n"
+            "elif url.endswith('/api/dashboard'): sys.stdout.write('{\"geminiPool\":{}}')\n"
+            "elif url.endswith('/api/upgrade'): sys.stdout.write('{\"enabled\":true}')\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "curl").chmod(0o755)
+        (shim_dir / "docker").write_text(
+            "#!/usr/bin/env python3\nimport os, subprocess, sys\nargs = sys.argv[1:]\n"
+            "if args[:2] == ['run', '--rm'] and 'sha256sum' in args:\n"
+            f"    print({gw_sha!r} + '  /app/bin/agy-acp-gateway')\n"
+            "elif args and args[0] == 'exec':\n"
+            "    env = dict(os.environ, AGY_API_KEYS='k-gc')\n"
+            "    i = 1\n"
+            "    while i < len(args) and args[i] == '-e':\n"
+            "        k, v = args[i + 1].split('=', 1); env[k] = v; i += 2\n"
+            "    i += 1; cmd = args[i:]\n"
+            "    if cmd[:2] == ['sha256sum', '/app/bin/agy-acp-gateway']:\n"
+            f"        print({gw_sha!r} + '  /app/bin/agy-acp-gateway')\n"
+            "    else:\n"
+            "        sys.exit(subprocess.run(cmd, env=env).returncode)\n"
+            "elif args[:2] == ['image', 'ls']:\n"
+            f"    print({image_ls_lines!r})\n"
+            "elif args[:2] == ['image', 'rm']:\n"
+            f"    with open({str(rm_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "        f.write(args[2] + '\\n')\n"
+            "elif args and args[0] == 'inspect':\n"
+            "    if '{{.Image}}' in args:\n"
+            f"        print({running_img!r})\n"
+            "    else:\n"
+            "        print('startedAt=now image=local health=healthy restarts=0')\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "docker").chmod(0o755)
+
+        class SmokeSrv(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                b = json.dumps({"stop_reason": "end_turn", "content": [{"type": "text", "text": "OK"}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), SmokeSrv)
+        port = srv.server_port
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            env = dict(
+                os.environ,
+                PATH=f"{shim_dir}:{os.environ.get('PATH', '')}",
+                AGY_PROD_ROOT=str(prod_root),
+                AGY_GW_PORT=str(port),
+                AGY_DASH_PORT=str(port + 1),
+            )
+            r = subprocess.run(["sh", str(cur_rel / "release.sh")], env=env, capture_output=True, text=True, timeout=30)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        self.assertEqual(r.returncode, 0, msg=f"stdout={r.stdout}\nstderr={r.stderr}")
+        self.assertEqual((cur_rel / "result").read_text(encoding="utf-8").strip(), "DEPLOYED_AND_VERIFIED")
+        self.assertFalse((cur_rel / "bin" / "agy-acp-900k").exists(), "duplicate agy binary must be removed after docker build")
+        self.assertFalse((cur_rel / "state").exists(), "unused gateway.db outage-window copy must not exist")
+
+        # releases/* pruned to newest 3 (r5, r4, r3) + staged READY dir protected; r1 & r2 pruned
+        self.assertTrue(cur_rel.is_dir())
+        self.assertTrue((prod_root / "releases" / "20261104-r4").is_dir())
+        self.assertTrue((prod_root / "releases" / "20261103-r3").is_dir())
+        self.assertTrue(staged_ready.is_dir(), "pending READY release must not be pruned")
+        self.assertFalse((prod_root / "releases" / "20261102-r2").exists())
+        self.assertFalse((prod_root / "releases" / "20261101-r1").exists())
+
+        # Only old_img's managed tags pruned; running_img, :local, manual-pin, and newest 3 anchors preserved
+        removed_tags = rm_log.read_text(encoding="utf-8").splitlines() if rm_log.exists() else []
+        self.assertEqual(sorted(removed_tags), ["agy-acp-gateway:gw-20261101-r1", "agy-acp-gateway:rollback-20261102-r2"])
+
+    def test_w3_07_upgrader_gc_backups_approvals_and_log_rotation(self):
+        import subprocess
+        import time
+
+        # 1. Log rotation at 5 MB (keeps .1 and .2)
+        self.m.STATE.mkdir(parents=True, exist_ok=True)
+        log_file = self.m.STATE / "upgrader.log"
+        log_file.write_bytes(b"A" * (self.m.UPGRADER_LOG_MAX_BYTES + 10))
+        self.m.log("first-rotated-entry")
+        self.assertTrue((self.m.STATE / "upgrader.log.1").is_file())
+        self.assertEqual((self.m.STATE / "upgrader.log.1").stat().st_size, self.m.UPGRADER_LOG_MAX_BYTES + 10)
+        self.assertIn("first-rotated-entry", log_file.read_text(encoding="utf-8"))
+
+        log_file.write_bytes(b"B" * (self.m.UPGRADER_LOG_MAX_BYTES + 20))
+        self.m.log("second-rotated-entry")
+        self.assertTrue((self.m.STATE / "upgrader.log.2").is_file())
+        self.assertEqual((self.m.STATE / "upgrader.log.2").stat().st_size, self.m.UPGRADER_LOG_MAX_BYTES + 10)
+        self.assertEqual((self.m.STATE / "upgrader.log.1").stat().st_size, self.m.UPGRADER_LOG_MAX_BYTES + 20)
+        self.assertIn("second-rotated-entry", log_file.read_text(encoding="utf-8"))
+
+        # 2. Prune state/approvals/* older than 30 days
+        used = self.m.STATE / "approvals"
+        used.mkdir(parents=True, exist_ok=True)
+        old_ap = used / "old-approval.json"
+        fresh_ap = used / "fresh-approval.json"
+        old_ap.write_text("{}", encoding="utf-8")
+        fresh_ap.write_text("{}", encoding="utf-8")
+        now_ts = time.time()
+        os.utime(old_ap, (now_ts - 35 * 86400, now_ts - 35 * 86400))
+        os.utime(fresh_ap, (now_ts - 2 * 86400, now_ts - 2 * 86400))
+        removed_ap = self.m.prune_archived_approvals(max_age_days=30, now_ts=now_ts)
+        self.assertEqual(removed_ap, ["old-approval.json"])
+        self.assertFalse(old_ap.exists())
+        self.assertTrue(fresh_ap.is_file())
+
+        # 3. Prune backups/upgrader-* keeping newest 3 in both upgrader and install.sh
+        backups_dir = self.root / "backups"
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(5):
+            bd = backups_dir / f"upgrader-2026110{idx}T000000Z-{100 + idx}"
+            bd.mkdir()
+            os.utime(bd, (now_ts - (500 - idx * 50), now_ts - (500 - idx * 50)))
+        non_upgrader = backups_dir / "manual-snapshot"
+        non_upgrader.mkdir()
+        removed_bk = self.m.prune_upgrader_backups(keep=3)
+        self.assertEqual(len(removed_bk), 2)
+        kept = sorted(p.name for p in backups_dir.glob("upgrader-*"))
+        self.assertEqual(kept, [
+            "upgrader-20261102T000000Z-102",
+            "upgrader-20261103T000000Z-103",
+            "upgrader-20261104T000000Z-104",
+        ])
+        self.assertTrue(non_upgrader.is_dir(), "non-upgrader backup dirs must never be touched")
+
+        # Also verify install.sh prunes older upgrader-* backups keeping newest 3
+        bundle = self.root / "bundle-bk-prune"
+        (bundle / "upgrader").mkdir(parents=True)
+        (bundle / "systemd").mkdir(parents=True)
+        (bundle / "upgrader" / "agy_prod_upgrader.py").write_text("# v2\n", encoding="utf-8")
+        (bundle / "install.sh").write_text((HERE / "install.sh").read_text(encoding="utf-8"), encoding="utf-8")
+        (bundle / "install.sh").chmod(0o755)
+        sums = [
+            f"{self.m.sha256(f)}  ./{f.relative_to(bundle).as_posix()}"
+            for f in sorted(bundle.rglob("*")) if f.is_file()
+        ]
+        (bundle / "SHA256SUMS").write_text("\n".join(sums) + "\n", encoding="utf-8")
+        self.m.DATA.mkdir(parents=True, exist_ok=True)
+        sysd = self.root / "sysd-bk-prune"
+        sysd.mkdir()
+        r = subprocess.run(
+            ["sh", str(bundle / "install.sh")],
+            env=dict(os.environ, AGY_PROD_ROOT=str(self.root), AGY_SYSTEMD_DIR=str(sysd), AGY_SKIP_SYSTEMCTL="1"),
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(r.returncode, 0, msg=f"stdout={r.stdout}\nstderr={r.stderr}")
+        self.assertEqual(len(list(backups_dir.glob("upgrader-*"))), 3)
+
+    def test_w3_08_memoized_batched_gateway_env_single_docker_exec(self):
+        import subprocess
+
+        # Poison host .env to verify root upgrader NEVER reads host .env directly
+        (self.root / ".env").write_text(
+            "AGY_UPSTREAM_PROXY=http://poison:poison@host-dotenv:9999\n"
+            "AGY_RESIN_PROXY_TOKEN=poison-token\n"
+            "AGY_API_KEYS=poison-key\n",
+            encoding="utf-8",
+        )
+        self.m.reset_gateway_env_cache()
+        keys_file = self.root / "container-api-keys.txt"
+        keys_file.write_text("# comment\n  batch-file-key-77  \n", encoding="utf-8")
+        exec_calls = []
+
+        def fake_run(cmd, timeout=600, check=True, **kw):
+            args = [str(c) for c in cmd]
+            exec_calls.append(args)
+            self.assertEqual(args[:5], ["docker", "exec", self.m.CONTAINER, "sh", "-c"])
+            env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "AGY_UPSTREAM_PROXY": "http://u:secretpass@resin:2260",
+                "AGY_RESIN_PROXY_TOKEN": "tok-resin-secret",
+                "AGY_RESIN_HOST": "resin:2260",
+                "AGY_ACP_AGENT_MODE": "custom",
+                "AGY_API_KEYS_FILE": str(keys_file),
+            }
+            cp = subprocess.run(["sh", "-c", args[5]], env=env, capture_output=True, text=True, timeout=10)
+            return types.SimpleNamespace(returncode=cp.returncode, stdout=cp.stdout, stderr=cp.stderr)
+
+        with mock.patch.object(self.m, "run", side_effect=fake_run):
+            self.assertEqual(self.m.gateway_env("AGY_UPSTREAM_PROXY"), "http://u:secretpass@resin:2260")
+            self.assertEqual(self.m.gateway_env("AGY_RESIN_PROXY_TOKEN"), "tok-resin-secret")
+            self.assertEqual(self.m.gateway_env("AGY_RESIN_HOST"), "resin:2260")
+            self.assertEqual(self.m.gateway_env("AGY_ACP_AGENT_MODE"), "custom")
+            self.assertEqual(self.m.gateway_key(), "batch-file-key-77")
+            # Repeated calls stay memoized
+            self.assertEqual(self.m.gateway_key(), "batch-file-key-77")
+            self.assertEqual(self.m.gateway_env("AGY_UPSTREAM_PROXY"), "http://u:secretpass@resin:2260")
+
+        self.assertEqual(len(exec_calls), 1, f"expected 1 batched docker exec call, got {len(exec_calls)}")
+        self.assertEqual(self.m.redact_secrets("key=batch-file-key-77"), "key=***")
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())

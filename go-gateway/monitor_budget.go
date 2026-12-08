@@ -856,6 +856,7 @@ func syncMonitorBudgetIdle(accountID string, logCalls int, readAt, now time.Time
 
 	windowChanged := false
 	logChanged := false
+	shouldPersist := false
 	monitorBudgets.mu.Lock()
 	a := ensureMonitorBudgetAccountLocked(id)
 	liteFuture := !a.liteResetAt.IsZero() && a.liteResetAt.After(now)
@@ -864,9 +865,11 @@ func syncMonitorBudgetIdle(accountID string, logCalls int, readAt, now time.Time
 			a.logCalls5h = logCalls
 			logChanged = true
 		}
+		shouldPersist = logChanged
 	} else {
 		nowUnix := now.Unix()
 		hadActiveWindow := a.windowKey != "" || !a.windowResetAt.IsZero()
+		prevLogCalls5h := a.logCalls5h
 		prevResetAt := a.windowResetAt
 		if hadActiveWindow {
 			a.windowKey = ""
@@ -909,10 +912,15 @@ func syncMonitorBudgetIdle(accountID string, logCalls int, readAt, now time.Time
 				logChanged = true
 			}
 		}
+		if windowChanged || logChanged {
+			if !(logCalls == 0 && prevLogCalls5h == 0 && a.logCalls5h == 0 && !hadActiveWindow) {
+				shouldPersist = true
+			}
+		}
 	}
 	monitorBudgets.mu.Unlock()
 
-	if windowChanged || logChanged {
+	if shouldPersist {
 		persistMonitorStateIfConfigured(now, false)
 	}
 }

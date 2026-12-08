@@ -427,6 +427,19 @@ type accountWorkerProc struct {
 	lastAgentModeSeq uint64
 }
 
+func newChildWorkerTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:               nil,
+		DialContext:         (&net.Dialer{Timeout: 2 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 32,
+		IdleConnTimeout:     60 * time.Second,
+		WriteBufferSize:     64 * 1024,
+		ReadBufferSize:      32 * 1024,
+		DisableCompression:  true,
+	}
+}
+
 func (p *accountWorkerProc) closeTransport() {
 	if p == nil || p.transport == nil {
 		return
@@ -522,6 +535,7 @@ type AccountManager struct {
 	admitLeases            map[string]globalSpawnLease
 	admitWaiters           []*globalAdmitWaiter
 	childSlotSnaps         map[string]childSlotCountSnap
+	lastSlotHTTPReconcile  time.Time
 	childLoopbackKey       string
 	agentModeSeq           uint64
 }
@@ -826,7 +840,7 @@ func (am *AccountManager) getPrimaryGateway() *GatewayServer {
 
 const (
 	estWorkerRssMB            = 260
-	estChildGatewayRssMB      = 80
+	estChildGatewayRssMB      = 120
 	maxParallelChildBoot      = 4
 	cgroupV1UnlimitedBytes    = int64(1) << 50 // ~1 PiB sentinel used by cgroup v1 when unlimited
 	cgroupMaxPlausibleMemGiB  = int64(1) << 20 // 1M GiB sanity guard
@@ -847,7 +861,7 @@ type CgroupMemoryStatus struct {
 	HasLiveUsage    bool    `json:"hasLiveUsage"`
 }
 
-const cgroupMemCacheTTL = 250 * time.Millisecond
+const cgroupMemCacheTTL = time.Second
 
 type cachedCgroupMemStatus struct {
 	status CgroupMemoryStatus
@@ -1140,7 +1154,7 @@ func readCgroupMemoryStatusUncached() CgroupMemoryStatus {
 }
 
 // readCgroupMemoryStatusFresh forces a fresh uncached cgroup memory read (used immediately after
-// evicting workers or stopping ws-imagegen to avoid over-eviction from stale cache) and refreshes the 250ms cache.
+// evicting workers or stopping ws-imagegen to avoid over-eviction from stale cache) and refreshes the 1s cache.
 func readCgroupMemoryStatusFresh() CgroupMemoryStatus {
 	cgroupMemReaderMu.RLock()
 	fn := cgroupMemReaderOverride
@@ -1157,7 +1171,7 @@ func readCgroupMemoryStatusFresh() CgroupMemoryStatus {
 }
 
 // readCgroupMemoryStatus performs a lightweight live read of cgroup v2/v1 memory files
-// with a 250ms lock-free atomic.Pointer cache (bypassed when test hooks are installed).
+// with a 1s lock-free atomic.Pointer cache (bypassed when test hooks are installed).
 func readCgroupMemoryStatus() CgroupMemoryStatus {
 	cgroupMemReaderMu.RLock()
 	fn := cgroupMemReaderOverride
@@ -1280,13 +1294,15 @@ type childSlotCountSnap struct {
 }
 
 var (
-	globalSpawnLeaseTTL        = 25 * time.Second
-	globalAdmitWaitTimeout     = 12 * time.Second
-	globalAdmitPollInterval    = 250 * time.Millisecond
-	globalAdmitHighMemPct      = 82.0
-	globalAdmitMaxWaiters      = 64
-	globalIdleImageGenStopHook func() bool
-	globalAdmitErrLastLogNs    atomic.Int64
+	globalSpawnLeaseTTL             = 25 * time.Second
+	globalAdmitWaitTimeout          = 12 * time.Second
+	globalAdmitPollInterval         = 250 * time.Millisecond
+	globalAdmitHighMemPct           = 82.0
+	globalAdmitMaxWaiters           = 64
+	globalSlotHTTPReconcileInterval = 60 * time.Second
+	globalIdleImageGenStopHook      func() bool
+	globalIdleMediaRelayStopHook    func() bool
+	globalAdmitErrLastLogNs         atomic.Int64
 )
 
 func logGlobalAdmitErrRateLimited(statusCode int, accountID, errMsg string) {
@@ -1307,6 +1323,7 @@ func logGlobalAdmitErrRateLimited(statusCode int, accountID, errMsg string) {
 
 func init() {
 	globalIdleImageGenStopHook = defaultStopIdleImageGenHook
+	globalIdleMediaRelayStopHook = defaultStopIdleMediaRelayHook
 }
 
 func defaultStopIdleImageGenHook() bool {
@@ -1316,6 +1333,16 @@ func defaultStopIdleImageGenHook() bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
 	n, _ := GlobalAccountManager.StopIdleImageGenEngines(ctx)
+	return n > 0
+}
+
+func defaultStopIdleMediaRelayHook() bool {
+	if GlobalAccountManager == nil || isChildAccountWorker() {
+		return StopMediaRelayEngineIfIdle()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	n, _ := GlobalAccountManager.StopIdleMediaRelayEngines(ctx)
 	return n > 0
 }
 
@@ -1345,6 +1372,10 @@ func (am *AccountManager) SnapshotGlobalMemory() GlobalMemorySnapshot {
 	snap := am.memSnap
 	am.memSnapMu.RUnlock()
 	return snap
+}
+
+func (am *AccountManager) LatestGlobalMemorySnapshot() GlobalMemorySnapshot {
+	return am.SnapshotGlobalMemory()
 }
 
 func (am *AccountManager) listChildWorkerTargets() []globalWorkerTarget {
@@ -1499,6 +1530,78 @@ func (am *AccountManager) StopIdleImageGenEngines(ctx context.Context) (int, map
 	return stopped, byAcc
 }
 
+func postChildStopIdleMediaRelay(ctx context.Context, dashPort int, apiKey string) (bool, error) {
+	urlStr := fmt.Sprintf("http://127.0.0.1:%d/api/internal/stop-idle-mediarelay", dashPort)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, nil)
+	if err != nil {
+		return false, err
+	}
+	if apiKey != "" {
+		req.Header.Set("x-api-key", apiKey)
+	}
+	resp, err := peerHTTPClient.Do(req)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return false, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Stopped bool `json:"stopped"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&out); err != nil {
+		return false, err
+	}
+	return out.Stopped, nil
+}
+
+// StopIdleMediaRelayEngines stops idle ws-media engines across primary and running child workers
+// before evicting cached conversation workers under cgroup memory pressure (zero prompt-cache loss).
+func (am *AccountManager) StopIdleMediaRelayEngines(ctx context.Context) (int, map[string]bool) {
+	if am == nil || isChildAccountWorker() {
+		return 0, nil
+	}
+	stopped := 0
+	byAcc := make(map[string]bool)
+	primID := "primary"
+	if prim, ok := am.GetPrimaryAccount(); ok && prim.ID != "" {
+		primID = prim.ID
+	}
+	if StopMediaRelayEngineIfIdle() {
+		stopped++
+		byAcc[primID] = true
+	}
+	children := am.listChildWorkerTargets()
+	if len(children) == 0 {
+		return stopped, byAcc
+	}
+	apiKey := am.childLoopbackCredential()
+	subCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+	defer cancel()
+	results := make([]bool, len(children))
+	var wg sync.WaitGroup
+	for i, ch := range children {
+		wg.Add(1)
+		go func(idx int, tgt globalWorkerTarget) {
+			defer wg.Done()
+			if ok, err := postChildStopIdleMediaRelay(subCtx, tgt.dashPort, apiKey); err == nil && ok {
+				results[idx] = true
+			}
+		}(i, ch)
+	}
+	wg.Wait()
+	for i, ok := range results {
+		if ok {
+			accID := children[i].accountID
+			stopped++
+			byAcc[accID] = true
+		}
+	}
+	return stopped, byAcc
+}
+
 func (am *AccountManager) collectGlobalWorkerSlots(now time.Time, timeout time.Duration, excludeAccountID, excludeConvKey string) (totalLive, totalLogical, totalHibernated int, cands []globalWorkerCandidate) {
 	if now.IsZero() {
 		now = time.Now()
@@ -1553,8 +1656,10 @@ func (am *AccountManager) collectGlobalWorkerSlots(now time.Time, timeout time.D
 	}
 	wg.Wait()
 
+	allChildrenOK := true
 	for _, r := range results {
 		if !r.ok {
+			allChildrenOK = false
 			// Child RPC timed out or failed: never silently assume 0 live workers (prevents over-admission
 			// under busy child RPC contention). Fallback to last known snapshot or conservative >=1 / inFlight estimate.
 			am.admitStateMu.Lock()
@@ -1600,7 +1705,63 @@ func (am *AccountManager) collectGlobalWorkerSlots(now time.Time, timeout time.D
 			cands = append(cands, globalWorkerCandidate{target: r.target, cand: c})
 		}
 	}
+	if allChildrenOK && excludeConvKey == "" {
+		am.admitStateMu.Lock()
+		am.lastSlotHTTPReconcile = now
+		am.admitStateMu.Unlock()
+	}
 	return totalLive, totalLogical, totalHibernated, cands
+}
+
+// tryFastCachedGlobalWorkerSlots checks whether fresh X-Agy-Slot-Usage / reconciled childSlotSnaps
+// plus primary live slots show comfortable load (live <= idleTarget && mem < 60%) within the 60s
+// reconciliation window, allowing runGlobalMemoryGovernorTick to skip the 5s HTTP fan-out.
+func (am *AccountManager) tryFastCachedGlobalWorkerSlots(now time.Time, idleTarget int, mem CgroupMemoryStatus) (totalLive, totalLogical, totalHibernated int, canSkipHTTP bool) {
+	if mem.HasLiveUsage && mem.LimitBytes > 0 && mem.UsagePct >= 60.0 {
+		return 0, 0, 0, false
+	}
+	children := am.listChildWorkerTargets()
+	if len(children) == 0 {
+		return 0, 0, 0, false
+	}
+	var primaryLive, primaryLogical, primaryHib int
+	if gw := am.getPrimaryGateway(); gw != nil {
+		ps := gw.CollectWorkerSlots(now)
+		primaryLive = ps.LiveWorkers
+		primaryLogical = ps.LogicalSessions
+		primaryHib = ps.HibernatedSessions
+	}
+	am.admitStateMu.Lock()
+	lastReconcile := am.lastSlotHTTPReconcile
+	if lastReconcile.IsZero() || now.Sub(lastReconcile) < 0 || now.Sub(lastReconcile) >= globalSlotHTTPReconcileInterval {
+		am.admitStateMu.Unlock()
+		return 0, 0, 0, false
+	}
+	childLive := 0
+	childLogical := 0
+	childHib := 0
+	for _, ch := range children {
+		snap, ok := am.childSlotSnaps[ch.accountID]
+		if !ok || snap.updatedAt.IsZero() || now.Sub(snap.updatedAt) < 0 || now.Sub(snap.updatedAt) >= globalSlotHTTPReconcileInterval {
+			am.admitStateMu.Unlock()
+			return 0, 0, 0, false
+		}
+		live := snap.live
+		if inFlight := int(am.AccountInFlight(ch.accountID)); inFlight > live {
+			live = inFlight
+		}
+		childLive += live
+		childLogical += snap.logical
+		childHib += snap.hibernated
+	}
+	am.admitStateMu.Unlock()
+	totalLive = primaryLive + childLive
+	totalLogical = primaryLogical + childLogical
+	totalHibernated = primaryHib + childHib
+	if idleTarget > 0 && totalLive > idleTarget {
+		return 0, 0, 0, false
+	}
+	return totalLive, totalLogical, totalHibernated, true
 }
 
 // sortGlobalWorkerCandidatesTiered orders cross-account eviction candidates strictly by
@@ -1889,16 +2050,25 @@ func (am *AccountManager) AcquireGlobalWorkerSlotExcluding(ctx context.Context, 
 			}
 		}
 
-		// Under >=82% cgroup highMem pressure ONLY: synchronously stop idle ws-imagegen first before
-		// evicting conversation workers. (When highMem is false and only effectiveUsed >= burstMax,
-		// stopping idle ws-imagegen does not reduce conversation totalLive.)
-		if highMem && globalIdleImageGenStopHook != nil && globalIdleImageGenStopHook() {
-			mem = readCgroupMemoryStatusFresh()
-			highMem = mem.HasLiveUsage && mem.LimitBytes > 0 && mem.UsagePct >= globalAdmitHighMemPct
-			if effectiveUsed < burstMax && !highMem {
-				if lid, ok := tryGrant(totalLive, totalLogical, totalHibernated, mem); ok {
-					am.admitExecMu.Unlock()
-					return lid, nil
+		// Under >=82% cgroup highMem pressure ONLY: synchronously stop idle ws-imagegen and ws-media
+		// first before evicting conversation workers. (When highMem is false and only
+		// effectiveUsed >= burstMax, stopping idle auxiliary engines does not reduce conversation totalLive.)
+		if highMem {
+			stoppedAux := false
+			if globalIdleImageGenStopHook != nil && globalIdleImageGenStopHook() {
+				stoppedAux = true
+			}
+			if globalIdleMediaRelayStopHook != nil && globalIdleMediaRelayStopHook() {
+				stoppedAux = true
+			}
+			if stoppedAux {
+				mem = readCgroupMemoryStatusFresh()
+				highMem = mem.HasLiveUsage && mem.LimitBytes > 0 && mem.UsagePct >= globalAdmitHighMemPct
+				if effectiveUsed < burstMax && !highMem {
+					if lid, ok := tryGrant(totalLive, totalLogical, totalHibernated, mem); ok {
+						am.admitExecMu.Unlock()
+						return lid, nil
+					}
 				}
 			}
 		}
@@ -2166,6 +2336,30 @@ func (am *AccountManager) runGlobalMemoryGovernorTick(now time.Time) GlobalMemor
 	mem := readCgroupMemoryStatus()
 	idleTarget := am.EffectiveGlobalIdleTarget()
 	burstMax := am.EffectiveGlobalBurstMaxLiveWorkers()
+	if fastLive, fastLogical, fastHib, skipHTTP := am.tryFastCachedGlobalWorkerSlots(now, idleTarget, mem); skipHTTP {
+		res := GlobalMemoryGovernorResult{
+			TotalLiveWorkersBefore:    fastLive,
+			TotalLiveWorkersAfter:     fastLive,
+			GlobalMaxLiveWorkers:      idleTarget,
+			GlobalIdleTarget:          idleTarget,
+			GlobalBurstMaxLiveWorkers: burstMax,
+			Cgroup:                    mem,
+		}
+		am.memSnapMu.Lock()
+		am.memSnap = GlobalMemorySnapshot{
+			UpdatedAt:                 time.Now(),
+			GlobalLiveWorkers:         fastLive,
+			GlobalMaxLiveWorkers:      idleTarget,
+			GlobalIdleTarget:          idleTarget,
+			GlobalBurstMaxLiveWorkers: burstMax,
+			InFlightSpawns:            am.ActiveGlobalSpawnLeases(),
+			GlobalLogicalSessions:     fastLogical,
+			GlobalHibernatedSessions:  fastHib,
+			Cgroup:                    mem,
+		}
+		am.memSnapMu.Unlock()
+		return res
+	}
 	warnPct, highPct := effectiveMemPressureThresholds()
 	totalLive, totalLogical, totalHibernated, cands := am.collectGlobalWorkerSlots(now, 1500*time.Millisecond, "", "")
 	sortGlobalWorkerCandidatesTiered(cands)
@@ -2203,7 +2397,7 @@ func (am *AccountManager) runGlobalMemoryGovernorTick(now time.Time) GlobalMemor
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	// Route all idle ws-imagegen stops through globalIdleImageGenStopHook at most once per tick.
+	// Route all idle ws-imagegen and ws-media stops through their hooks at most once per tick.
 	stoppedImageGen := false
 	tryStopIdleImageGen := func(refreshMem, logPressure bool) bool {
 		if stoppedImageGen || globalIdleImageGenStopHook == nil {
@@ -2224,12 +2418,33 @@ func (am *AccountManager) runGlobalMemoryGovernorTick(now time.Time) GlobalMemor
 		}
 		return stopped
 	}
+	stoppedMediaRelay := false
+	tryStopIdleMediaRelay := func(refreshMem, logPressure bool) bool {
+		if stoppedMediaRelay || globalIdleMediaRelayStopHook == nil {
+			return false
+		}
+		stoppedMediaRelay = true
+		beforePct := mem.UsagePct
+		stopped := globalIdleMediaRelayStopHook()
+		if stopped && refreshMem {
+			mem = readCgroupMemoryStatusFresh()
+			if logPressure {
+				LogEvent("GLOBAL_MEM_GOVERNOR_STOP_MEDIARELAY", fmt.Sprintf("Stopped idle ws-media engine(s) under cgroup memory pressure (%.1f%% -> %.1f%%)", beforePct, mem.UsagePct), map[string]any{
+					"stopped":              1,
+					"cgroupUsagePctBefore": roundTo(beforePct, 2),
+					"cgroupUsagePctAfter":  roundTo(mem.UsagePct, 2),
+				})
+			}
+		}
+		return stopped
+	}
 
 	// 1. Cross-account GlobalIdleTarget convergence: evict exact excess by Tiered LRU
 	//    (T0 util/Disposable -> T1 <32K IDLE -> T2 offloadable PARKED -> T3 32K..100K IDLE w/ Carbon 4x).
 	//    T4 (>=100K main sessions) are protected here and only evicted under >=highPct cgroup pressure.
 	if overIdle {
 		tryStopIdleImageGen(mem.HasLiveUsage && mem.LimitBytes > 0, false)
+		tryStopIdleMediaRelay(mem.HasLiveUsage && mem.LimitBytes > 0, false)
 		excess := totalLive - idleTarget
 		var idleVictims, parkedVictims []globalWorkerCandidate
 		picked := 0
@@ -2248,6 +2463,9 @@ func (am *AccountManager) runGlobalMemoryGovernorTick(now time.Time) GlobalMemor
 				parkedVictims = append(parkedVictims, c)
 				picked++
 			} else {
+				if !memElevated && tier >= 1 && c.cand.IdleSec < 30 {
+					continue
+				}
 				idleVictims = append(idleVictims, c)
 				picked++
 			}
@@ -2317,8 +2535,9 @@ func (am *AccountManager) runGlobalMemoryGovernorTick(now time.Time) GlobalMemor
 	// 2. Real-time cgroup working-set memory pressure guard (elastic parked offload >=65%, warn=70%, high=80% -> target <75%).
 	if mem.HasLiveUsage && mem.LimitBytes > 0 {
 		if mem.UsagePct >= 65.0 || mem.UsagePct >= float64(warnPct) {
-			// Priority 0 under pressure: stop idle ws-imagegen engines first (zero conversation KV cache loss; once per tick).
+			// Priority 0 under pressure: stop idle ws-imagegen & ws-media engines first (zero conversation KV cache loss; once per tick).
 			tryStopIdleImageGen(true, true)
+			tryStopIdleMediaRelay(true, true)
 		}
 		targetPct := float64(highPct) - 5.0
 		if mem.UsagePct >= float64(highPct) {
@@ -3236,18 +3455,40 @@ func (am *AccountManager) SetAccountPlanTierHint(accountID, tier string) {
 	am.mu.Unlock()
 }
 
+func defaultChildGatewayGCEnv(hostMemMB int) (gogc, memLimit string) {
+	if hostMemMB > 0 && hostMemMB < 4096 {
+		return "25", "80MiB"
+	}
+	return "75", "144MiB"
+}
+
+func defaultLeafWorkerGCEnv(hostMemMB int) (gogc, memLimit string) {
+	if hostMemMB > 0 && hostMemMB < 4096 {
+		return "25", "150MiB"
+	}
+	return "60", "220MiB"
+}
+
 func buildAccountWorkerEnv(acc AccountProfile, homeDir, resolvedProxy, childMemLimit string, gwPort, dashPort, childMaxWorkers, childMaxPrompts, gCap int, maxConcurrentPromptsEnvSet bool) []string {
 	return buildAccountWorkerEnvEx(acc, homeDir, resolvedProxy, childMemLimit, gwPort, dashPort, childMaxWorkers, childMaxPrompts, gCap, 0, DashboardPort, maxConcurrentPromptsEnvSet)
 }
 
 func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMemLimit string, gwPort, dashPort, childMaxWorkers, childMaxPrompts, gIdle, gBurst, parentDashPort int, maxConcurrentPromptsEnvSet bool) []string {
 	baseEnv := os.Environ()
-	env := make([]string, 0, len(baseEnv)+36)
+	env := make([]string, 0, len(baseEnv)+40)
 	hasSSH := false
 	hasImgCacheEnv := strings.TrimSpace(lookupEnvSliceValue(baseEnv, "AGY_IMAGE_CACHE_MAX_MB")) != ""
+	hasLeafGoMemEnv := strings.TrimSpace(lookupEnvSliceValue(baseEnv, "AGY_CHILD_GOMEMLIMIT")) != ""
+	hasLeafGoGCEnv := strings.TrimSpace(lookupEnvSliceValue(baseEnv, "AGY_CHILD_GOGC")) != ""
+	hostMemMB := detectHostMemLimitMB()
+	defGwGoGC, defGwMem := defaultChildGatewayGCEnv(hostMemMB)
+	defLeafGoGC, defLeafMem := defaultLeafWorkerGCEnv(hostMemMB)
 	hostGOGC := strings.TrimSpace(lookupEnvSliceValue(baseEnv, "GOGC"))
 	if hostGOGC == "" {
-		hostGOGC = "25"
+		hostGOGC = defGwGoGC
+	}
+	if strings.TrimSpace(childMemLimit) == "" {
+		childMemLimit = defGwMem
 	}
 	for _, kv := range baseEnv {
 		if isStrippedAgyEngineEnv(kv) {
@@ -3296,7 +3537,8 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 			strings.HasPrefix(kv, "AGY_ACCOUNT_PLAN_TIER_HINT="),
 			strings.HasPrefix(kv, "AGY_ACCOUNT_PLAN_TIER_OVERRIDE="),
 			strings.HasPrefix(kv, "AGY_IGNORE_BURN_ANOMALY="),
-			strings.HasPrefix(kv, "AGY_ACP_AGENT_MODE="):
+			strings.HasPrefix(kv, "AGY_ACP_AGENT_MODE="),
+			strings.HasPrefix(kv, "AGY_AUX_CLI_LOCK_FILE="):
 			continue
 		}
 		env = append(env, kv)
@@ -3342,6 +3584,18 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 	)
 	if !hasImgCacheEnv {
 		env = append(env, "AGY_IMAGE_CACHE_MAX_MB=4")
+	}
+	if !hasLeafGoMemEnv {
+		env = append(env, "AGY_CHILD_GOMEMLIMIT="+defLeafMem)
+	}
+	if !hasLeafGoGCEnv {
+		env = append(env, "AGY_CHILD_GOGC="+defLeafGoGC)
+	}
+	if lockPath := auxCLILockFilePath(); lockPath != "" {
+		env = append(env, auxCLILockEnvKey+"="+lockPath)
+	}
+	if wafRulesPath := EffectiveWafRulesFile(); wafRulesPath != "" {
+		env = append(env, "AGY_WAF_RULES_FILE="+wafRulesPath)
 	}
 	for _, mallocKey := range []string{"MALLOC_ARENA_MAX", "MALLOC_TRIM_THRESHOLD_", "MALLOC_MMAP_THRESHOLD_"} {
 		if v := lookupEnvSliceValue(baseEnv, mallocKey); v != "" {
@@ -3550,9 +3804,12 @@ func (am *AccountManager) EnsureAccountWorkerRunningWithContext(ctx context.Cont
 	if gBurst > 0 && childMaxWorkers > gBurst {
 		childMaxWorkers = gBurst
 	}
-	childMemLimit := strings.TrimSpace(cfgSnap.ChildGatewayGoMemLimit)
+	childMemLimit := ""
+	if cfgSnap.ChildGatewayGoMemLimitEnvSet {
+		childMemLimit = strings.TrimSpace(cfgSnap.ChildGatewayGoMemLimit)
+	}
 	if childMemLimit == "" {
-		childMemLimit = "80MiB"
+		_, childMemLimit = defaultChildGatewayGCEnv(detectHostMemLimitMB())
 	}
 	childMaxPrompts := childMaxWorkers
 	if childMaxPrompts < 6 {
@@ -3577,13 +3834,7 @@ func (am *AccountManager) EnsureAccountWorkerRunningWithContext(ctx context.Cont
 		return abortPlaceholder(err, true)
 	}
 
-	tr := &http.Transport{
-		Proxy:               nil,
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     60 * time.Second,
-		DisableCompression:  true,
-	}
+	tr := newChildWorkerTransport()
 
 	am.mu.Lock()
 	if proc.stopped || am.workers[acc.ID] != proc {
@@ -3898,10 +4149,17 @@ func (am *AccountManager) StopAll() {
 	wg.Wait()
 }
 
+func (p *accountWorkerProc) isReadyForLoopback() bool {
+	if p == nil || p.stopped {
+		return false
+	}
+	return !p.healthyAt.IsZero() || (p.readyCh == nil && p.cmd == nil)
+}
+
 func (am *AccountManager) IsWorkerRunning(accountID string) (running bool, gwPort, dashPort int) {
 	am.mu.RLock()
 	defer am.mu.RUnlock()
-	if w, ok := am.workers[accountID]; ok && w != nil && !w.stopped && (w.transport != nil || w.proxy != nil) && w.gwPort > 0 {
+	if w, ok := am.workers[accountID]; ok && w.isReadyForLoopback() && (w.transport != nil || w.proxy != nil) && w.gwPort > 0 {
 		return true, w.gwPort, w.dashPort
 	}
 	return false, 0, 0
@@ -4089,6 +4347,9 @@ func callerKeyScopeDigest(r *http.Request) string {
 	if r == nil {
 		return "anon"
 	}
+	if resolved := resolvedCallerAuthFromContext(r.Context()); resolved != nil && resolved.scopeDigest != "" {
+		return resolved.scopeDigest
+	}
 	rk := strings.TrimSpace(requestKey(r))
 	if rk == "" {
 		return "anon"
@@ -4111,22 +4372,57 @@ func (am *AccountManager) ResolveExplicitAccount(r *http.Request) (acc AccountPr
 	}
 	hdr := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Agy-Account")))
 	hdrGrp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Agy-Group")))
-	if reqK := requestKey(r); reqK != "" {
+	resolveAccountBound := func(accID string) (AccountProfile, string, bool, error) {
+		if hdr != "" && hdr != accID {
+			return AccountProfile{}, "key-bound", true, fmt.Errorf("X-Agy-Account %q cannot override API key bound to account %q", hdr, accID)
+		}
+		a, exists := am.GetAccount(accID)
+		if !exists || !a.Enabled {
+			return AccountProfile{}, "key-bound", true, fmt.Errorf("account %q bound to this API key is disabled", accID)
+		}
+		if hdrGrp != "" && !a.InGroup(hdrGrp) {
+			return AccountProfile{}, "key-bound", true, fmt.Errorf("X-Agy-Group %q conflicts with API key bound to account %q", hdrGrp, accID)
+		}
+		return a, "key-bound", true, nil
+	}
+	if resolved := resolvedCallerAuthFromContext(r.Context()); resolved != nil {
+		if resolved.hasClientKey {
+			ck := resolved.clientKey
+			switch ck.Scope {
+			case ClientKeyScopeGlobal:
+				if hdr != "" {
+					return AccountProfile{}, "client-key-global", true, errors.New("X-Agy-Account header is not permitted for client API keys")
+				}
+				return AccountProfile{}, "", false, nil
+			case ClientKeyScopeAccount:
+				return resolveAccountBound(ck.ScopeID)
+			case ClientKeyScopeGroup:
+				if hdr != "" {
+					return AccountProfile{}, "group-bound", true, fmt.Errorf("X-Agy-Account %q cannot override API key bound to group %q", hdr, ck.ScopeID)
+				}
+				return AccountProfile{}, "", false, nil
+			}
+		} else if am == GlobalAccountManager && resolved.hasAccount {
+			return resolveAccountBound(resolved.accountID)
+		} else if am == GlobalAccountManager && resolved.hasGroup {
+			if hdr != "" {
+				return AccountProfile{}, "group-bound", true, fmt.Errorf("X-Agy-Account %q cannot override API key bound to group %q", hdr, resolved.group.ID)
+			}
+			return AccountProfile{}, "", false, nil
+		} else if resolved.rawKey != "" && !(am == GlobalAccountManager && resolved.kind == callerAuthNone) {
+			if accID, ok := am.MatchesAccountKey(resolved.rawKey); ok {
+				return resolveAccountBound(accID)
+			}
+			if grp, okGrp := am.MatchesGroupKey(resolved.rawKey); okGrp && hdr != "" {
+				return AccountProfile{}, "group-bound", true, fmt.Errorf("X-Agy-Account %q cannot override API key bound to group %q", hdr, grp.ID)
+			}
+		}
+	} else if reqK := requestKey(r); reqK != "" {
 		if ck, ok := GlobalClientKeys.MatchReadOnly(reqK); ok && ck.Scope == ClientKeyScopeGlobal && hdr != "" {
 			return AccountProfile{}, "client-key-global", true, errors.New("X-Agy-Account header is not permitted for client API keys")
 		}
 		if accID, ok := am.MatchesAccountKey(reqK); ok {
-			if hdr != "" && hdr != accID {
-				return AccountProfile{}, "key-bound", true, fmt.Errorf("X-Agy-Account %q cannot override API key bound to account %q", hdr, accID)
-			}
-			a, exists := am.GetAccount(accID)
-			if !exists || !a.Enabled {
-				return AccountProfile{}, "key-bound", true, fmt.Errorf("account %q bound to this API key is disabled", accID)
-			}
-			if hdrGrp != "" && !a.InGroup(hdrGrp) {
-				return AccountProfile{}, "key-bound", true, fmt.Errorf("X-Agy-Group %q conflicts with API key bound to account %q", hdrGrp, accID)
-			}
-			return a, "key-bound", true, nil
+			return resolveAccountBound(accID)
 		}
 		if grp, okGrp := am.MatchesGroupKey(reqK); okGrp && hdr != "" {
 			return AccountProfile{}, "group-bound", true, fmt.Errorf("X-Agy-Account %q cannot override API key bound to group %q", hdr, grp.ID)
@@ -4184,7 +4480,7 @@ func (am *AccountManager) cancelHoppedSession(oldAccountID, sessionKey string, c
 	}
 	am.mu.RLock()
 	dashPort := 0
-	if p := am.workers[oldAccountID]; p != nil && !p.stopped && p.dashPort > 0 {
+	if p := am.workers[oldAccountID]; p.isReadyForLoopback() && p.dashPort > 0 {
 		dashPort = p.dashPort
 	}
 	am.mu.RUnlock()
@@ -4578,7 +4874,7 @@ func (am *AccountManager) ResolveTargetAccountEx(r *http.Request, canonicalModel
 			continue
 		}
 		boundEnabled = append(boundEnabled, a)
-		if p := am.workers[a.ID]; p != nil && !p.stopped && p.dashPort > 0 {
+		if p := am.workers[a.ID]; p.isReadyForLoopback() && p.dashPort > 0 {
 			dashPorts[a.ID] = p.dashPort
 		}
 	}
@@ -5420,20 +5716,524 @@ func extractSessionKeyFromHeaders(r *http.Request) string {
 	return ""
 }
 
+// --- Zero-Copy Structural JSON Byte Scanner (W2-01) ---
+
+const (
+	jsonScanMaxDepth            = 10000
+	jsonTailScanMaxBytes        = 64 * 1024
+	jsonTailCollectCallIDsLimit = 16
+	jsonTailScanMaxItems        = 64
+)
+
+func skipJSONWS(b []byte, pos int) int {
+	for pos < len(b) {
+		switch b[pos] {
+		case ' ', '\t', '\r', '\n':
+			pos++
+		default:
+			return pos
+		}
+	}
+	return pos
+}
+
+// scanJSONStringEnd advances past a JSON string starting at b[pos] == '"' using SIMD bytes.IndexByte.
+func scanJSONStringEnd(b []byte, pos int) (int, bool) {
+	if pos >= len(b) || b[pos] != '"' {
+		return 0, false
+	}
+	i := pos + 1
+	for i < len(b) {
+		rel := bytes.IndexByte(b[i:], '"')
+		if rel < 0 {
+			return 0, false
+		}
+		q := i + rel
+		bs := 0
+		for j := q - 1; j > pos && b[j] == '\\'; j-- {
+			bs++
+		}
+		if bs&1 == 0 {
+			return q + 1, true
+		}
+		i = q + 1
+	}
+	return 0, false
+}
+
+// scanJSONNumberEnd validates and advances past an RFC 8259 JSON number starting at pos.
+func scanJSONNumberEnd(b []byte, pos int) (int, bool) {
+	i := pos
+	if i < len(b) && b[i] == '-' {
+		i++
+	}
+	if i >= len(b) {
+		return 0, false
+	}
+	if b[i] == '0' {
+		i++
+	} else if b[i] >= '1' && b[i] <= '9' {
+		i++
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	} else {
+		return 0, false
+	}
+	if i < len(b) && b[i] == '.' {
+		i++
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	if i < len(b) && (b[i] == 'e' || b[i] == 'E') {
+		i++
+		if i < len(b) && (b[i] == '+' || b[i] == '-') {
+			i++
+		}
+		if i >= len(b) || b[i] < '0' || b[i] > '9' {
+			return 0, false
+		}
+		for i < len(b) && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+	}
+	return i, true
+}
+
+// skipJSONValue advances past one complete JSON value starting at pos, returning the end offset.
+func skipJSONValue(b []byte, pos int) (int, bool) {
+	pos = skipJSONWS(b, pos)
+	if pos >= len(b) {
+		return 0, false
+	}
+	switch b[pos] {
+	case '"':
+		return scanJSONStringEnd(b, pos)
+	case 't':
+		if pos+4 <= len(b) && b[pos+1] == 'r' && b[pos+2] == 'u' && b[pos+3] == 'e' {
+			return pos + 4, true
+		}
+		return 0, false
+	case 'f':
+		if pos+5 <= len(b) && b[pos+1] == 'a' && b[pos+2] == 'l' && b[pos+3] == 's' && b[pos+4] == 'e' {
+			return pos + 5, true
+		}
+		return 0, false
+	case 'n':
+		if pos+4 <= len(b) && b[pos+1] == 'u' && b[pos+2] == 'l' && b[pos+3] == 'l' {
+			return pos + 4, true
+		}
+		return 0, false
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return scanJSONNumberEnd(b, pos)
+	case '{', '[':
+		var stackBuf [64]byte
+		stack := stackBuf[:0]
+		if b[pos] == '{' {
+			stack = append(stack, '}')
+		} else {
+			stack = append(stack, ']')
+		}
+		prevNonWS := b[pos]
+		i := pos + 1
+		for len(stack) > 0 && i < len(b) {
+			c := b[i]
+			switch c {
+			case ' ', '\t', '\r', '\n':
+				i++
+			case '"':
+				next, ok := scanJSONStringEnd(b, i)
+				if !ok {
+					return 0, false
+				}
+				prevNonWS = '"'
+				i = next
+			case '{':
+				if len(stack) >= jsonScanMaxDepth {
+					return 0, false
+				}
+				stack = append(stack, '}')
+				prevNonWS = '{'
+				i++
+			case '[':
+				if len(stack) >= jsonScanMaxDepth {
+					return 0, false
+				}
+				stack = append(stack, ']')
+				prevNonWS = '['
+				i++
+			case '}':
+				if stack[len(stack)-1] != '}' || prevNonWS == ',' || prevNonWS == ':' {
+					return 0, false
+				}
+				stack = stack[:len(stack)-1]
+				prevNonWS = '}'
+				i++
+			case ']':
+				if stack[len(stack)-1] != ']' || prevNonWS == ',' || prevNonWS == ':' {
+					return 0, false
+				}
+				stack = stack[:len(stack)-1]
+				prevNonWS = ']'
+				i++
+			case ',':
+				if prevNonWS == ',' || prevNonWS == ':' || prevNonWS == '{' || prevNonWS == '[' {
+					return 0, false
+				}
+				prevNonWS = ','
+				i++
+			case ':':
+				if prevNonWS != '"' {
+					return 0, false
+				}
+				prevNonWS = ':'
+				i++
+			default:
+				prevNonWS = c
+				i++
+			}
+		}
+		if len(stack) != 0 {
+			return 0, false
+		}
+		return i, true
+	default:
+		return 0, false
+	}
+}
+
+func decodeJSONKeySlice(rawQuoted []byte) (rawUnescaped []byte, unescapedStr string, hasEscapes bool, ok bool) {
+	if len(rawQuoted) < 2 || rawQuoted[0] != '"' || rawQuoted[len(rawQuoted)-1] != '"' {
+		return nil, "", false, false
+	}
+	inner := rawQuoted[1 : len(rawQuoted)-1]
+	if bytes.IndexByte(inner, '\\') < 0 {
+		return inner, "", false, true
+	}
+	var s string
+	if json.Unmarshal(rawQuoted, &s) != nil {
+		return nil, "", true, false
+	}
+	return nil, s, true, true
+}
+
+// iterJSONObjectFields scans top-level key/value pairs of a JSON object without allocations,
+// yielding zero-copy value sub-slices. If fn returns false, iteration stops early and returns true.
+func iterJSONObjectFields(raw []byte, fn func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool) bool {
+	pos := skipJSONWS(raw, 0)
+	if pos >= len(raw) || raw[pos] != '{' {
+		return false
+	}
+	pos = skipJSONWS(raw, pos+1)
+	if pos >= len(raw) {
+		return false
+	}
+	if raw[pos] == '}' {
+		pos = skipJSONWS(raw, pos+1)
+		return pos == len(raw)
+	}
+	for {
+		if pos >= len(raw) || raw[pos] != '"' {
+			return false
+		}
+		keyEnd, ok := scanJSONStringEnd(raw, pos)
+		if !ok {
+			return false
+		}
+		keyBytes, keyEsc, isEsc, okKey := decodeJSONKeySlice(raw[pos:keyEnd])
+		if !okKey {
+			return false
+		}
+		pos = skipJSONWS(raw, keyEnd)
+		if pos >= len(raw) || raw[pos] != ':' {
+			return false
+		}
+		valStart := skipJSONWS(raw, pos+1)
+		valEnd, ok := skipJSONValue(raw, valStart)
+		if !ok {
+			return false
+		}
+		if !fn(keyBytes, keyEsc, isEsc, raw[valStart:valEnd]) {
+			return true
+		}
+		pos = skipJSONWS(raw, valEnd)
+		if pos >= len(raw) {
+			return false
+		}
+		if raw[pos] == ',' {
+			pos = skipJSONWS(raw, pos+1)
+			continue
+		}
+		if raw[pos] == '}' {
+			pos = skipJSONWS(raw, pos+1)
+			return pos == len(raw)
+		}
+		return false
+	}
+}
+
+// iterJSONArrayElements scans elements of a JSON array from the front without allocations,
+// yielding zero-copy sub-slices. If fn returns false, iteration stops early and returns true.
+func iterJSONArrayElements(raw []byte, fn func(elem []byte) bool) bool {
+	pos := skipJSONWS(raw, 0)
+	if pos >= len(raw) || raw[pos] != '[' {
+		return false
+	}
+	pos = skipJSONWS(raw, pos+1)
+	if pos >= len(raw) {
+		return false
+	}
+	if raw[pos] == ']' {
+		pos = skipJSONWS(raw, pos+1)
+		return pos == len(raw)
+	}
+	for {
+		valStart := skipJSONWS(raw, pos)
+		valEnd, ok := skipJSONValue(raw, valStart)
+		if !ok {
+			return false
+		}
+		if !fn(raw[valStart:valEnd]) {
+			return true
+		}
+		pos = skipJSONWS(raw, valEnd)
+		if pos >= len(raw) {
+			return false
+		}
+		if raw[pos] == ',' {
+			pos = skipJSONWS(raw, pos+1)
+			continue
+		}
+		if raw[pos] == ']' {
+			pos = skipJSONWS(raw, pos+1)
+			return pos == len(raw)
+		}
+		return false
+	}
+}
+
+// scanJSONArrayTailElements walks backwards from the closing ']' of a trimmed JSON array,
+// guaranteeing that up to minGuaranteedItems newest elements are always scanned regardless of
+// individual element byte size (hardFloor = 1), while bounding older elements
+// (minGuaranteedItems+1 .. maxItems) to the trailing maxBytes window.
+// Returns up to maxItems element byte ranges [start, end] newest-first.
+func scanJSONArrayTailElements(arr []byte, maxItems, minGuaranteedItems, maxBytes int, dst [][2]int) [][2]int {
+	if len(arr) < 2 || arr[0] != '[' || arr[len(arr)-1] != ']' || maxItems <= 0 {
+		return dst[:0]
+	}
+	if minGuaranteedItems > maxItems {
+		minGuaranteedItems = maxItems
+	}
+	if minGuaranteedItems < 0 {
+		minGuaranteedItems = 0
+	}
+	out := dst[:0]
+	floor := 1
+	if maxBytes > 0 && len(arr) > maxBytes {
+		floor = len(arr) - maxBytes
+	}
+	const hardFloor = 1
+	depth := 0
+	elemEnd := -1
+	i := len(arr) - 2
+	for i >= hardFloor {
+		if i < floor && len(out) >= minGuaranteedItems {
+			break
+		}
+		c := arr[i]
+		if c == '"' {
+			if depth == 0 && elemEnd < 0 {
+				elemEnd = i + 1
+			}
+			strFloor := hardFloor
+			if len(out) >= minGuaranteedItems {
+				strFloor = floor
+			}
+			q := i - 1
+			foundOpen := false
+			for q >= strFloor {
+				rel := bytes.LastIndexByte(arr[strFloor:q+1], '"')
+				if rel < 0 {
+					break
+				}
+				pos := strFloor + rel
+				bs := 0
+				for j := pos - 1; j >= 1 && arr[j] == '\\'; j-- {
+					bs++
+				}
+				if bs&1 == 0 {
+					i = pos - 1
+					foundOpen = true
+					break
+				}
+				q = pos - 1
+			}
+			if !foundOpen {
+				break
+			}
+			continue
+		}
+		switch c {
+		case ' ', '\t', '\r', '\n':
+			i--
+		case '}', ']':
+			if depth == 0 && elemEnd < 0 {
+				elemEnd = i + 1
+			}
+			depth++
+			i--
+		case '{', '[':
+			depth--
+			if depth < 0 {
+				return out
+			}
+			if depth == 0 && elemEnd > i {
+				out = append(out, [2]int{i, elemEnd})
+				elemEnd = -1
+				if len(out) >= maxItems {
+					return out
+				}
+			}
+			i--
+		case ',':
+			if depth == 0 && elemEnd > i+1 {
+				start := skipJSONWS(arr, i+1)
+				if start < elemEnd {
+					out = append(out, [2]int{start, elemEnd})
+					if len(out) >= maxItems {
+						return out
+					}
+				}
+				elemEnd = -1
+			}
+			i--
+		default:
+			if depth == 0 && elemEnd < 0 {
+				elemEnd = i + 1
+			}
+			i--
+		}
+	}
+	if depth == 0 && elemEnd > 1 && len(out) < maxItems && i < 1 {
+		start := skipJSONWS(arr, 1)
+		if start < elemEnd {
+			out = append(out, [2]int{start, elemEnd})
+		}
+	}
+	return out
+}
+
+type topLevelRoutingFields struct {
+	model              []byte
+	promptCacheKey     []byte
+	previousResponseID []byte
+	metadata           []byte
+	labels             []byte
+	user               []byte
+	system             []byte
+	instructions       []byte
+	systemInstruction  []byte
+	tools              []byte
+	functions          []byte
+	messages           []byte
+	contents           []byte
+	input              []byte
+}
+
+func scanTopLevelRoutingFields(raw []byte) (topLevelRoutingFields, bool) {
+	var f topLevelRoutingFields
+	ok := iterJSONObjectFields(raw, func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+		if !isEsc {
+			switch string(keyBytes) {
+			case "model":
+				f.model = val
+			case "prompt_cache_key":
+				f.promptCacheKey = val
+			case "previous_response_id":
+				f.previousResponseID = val
+			case "metadata":
+				f.metadata = val
+			case "labels":
+				f.labels = val
+			case "user":
+				f.user = val
+			case "system":
+				f.system = val
+			case "instructions":
+				f.instructions = val
+			case "systemInstruction":
+				f.systemInstruction = val
+			case "tools":
+				f.tools = val
+			case "functions":
+				f.functions = val
+			case "messages":
+				f.messages = val
+			case "contents":
+				f.contents = val
+			case "input":
+				f.input = val
+			}
+			return true
+		}
+		switch keyEsc {
+		case "model":
+			f.model = val
+		case "prompt_cache_key":
+			f.promptCacheKey = val
+		case "previous_response_id":
+			f.previousResponseID = val
+		case "metadata":
+			f.metadata = val
+		case "labels":
+			f.labels = val
+		case "user":
+			f.user = val
+		case "system":
+			f.system = val
+		case "instructions":
+			f.instructions = val
+		case "systemInstruction":
+			f.systemInstruction = val
+		case "tools":
+			f.tools = val
+		case "functions":
+			f.functions = val
+		case "messages":
+			f.messages = val
+		case "contents":
+			f.contents = val
+		case "input":
+			f.input = val
+		}
+		return true
+	})
+	return f, ok
+}
+
 func extractArrayFirstAndHasSecond(raw json.RawMessage) (first json.RawMessage, hasSecond bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) < 2 || trimmed[0] != '[' {
 		return nil, false
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('[') || !dec.More() {
+	count := 0
+	ok := iterJSONArrayElements(trimmed, func(elem []byte) bool {
+		if count == 0 {
+			first = elem
+			count = 1
+			return true
+		}
+		hasSecond = true
+		return false
+	})
+	if !ok && count == 0 {
 		return nil, false
 	}
-	if err := dec.Decode(&first); err != nil {
-		return nil, false
-	}
-	return first, dec.More()
+	return first, hasSecond
 }
 
 func extractFirstJSONArrayElement(raw json.RawMessage) json.RawMessage {
@@ -5449,52 +6249,70 @@ func inspectConversationTurns(raw json.RawMessage) (sysLead, firstUser json.RawM
 	if len(trimmed) < 2 || trimmed[0] != '[' {
 		return nil, nil, false
 	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
-		return nil, nil, false
-	}
 	var sysBuf []byte
 	userCount := 0
-	for idx := 0; dec.More() && idx < 64; idx++ {
-		var elem json.RawMessage
-		if err := dec.Decode(&elem); err != nil {
-			break
+	idx := 0
+	iterJSONArrayElements(trimmed, func(elem []byte) bool {
+		if idx >= 64 {
+			return false
 		}
+		idx++
 		eTrim := bytes.TrimSpace(elem)
 		if len(eTrim) == 0 {
-			continue
+			return true
 		}
 		if eTrim[0] != '{' {
 			if len(firstUser) == 0 {
-				firstUser = elem
+				firstUser = eTrim
 			}
 			userCount++
 			if userCount >= 2 {
 				isContinuation = true
-				break
+				return false
 			}
-			continue
+			return true
 		}
-		var lite struct {
-			Role    string          `json:"role"`
-			Type    string          `json:"type"`
-			Content json.RawMessage `json:"content"`
-			Parts   json.RawMessage `json:"parts"`
-		}
-		if json.Unmarshal(eTrim, &lite) != nil {
+		var roleRaw, typeRaw, contentRaw, partsRaw []byte
+		okObj := iterJSONObjectFields(eTrim, func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+			if !isEsc {
+				switch string(keyBytes) {
+				case "role":
+					roleRaw = val
+				case "type":
+					typeRaw = val
+				case "content":
+					contentRaw = val
+				case "parts":
+					partsRaw = val
+				}
+				return true
+			}
+			switch keyEsc {
+			case "role":
+				roleRaw = val
+			case "type":
+				typeRaw = val
+			case "content":
+				contentRaw = val
+			case "parts":
+				partsRaw = val
+			}
+			return true
+		})
+		if !okObj {
 			if len(firstUser) == 0 {
-				firstUser = elem
+				firstUser = eTrim
 			}
-			continue
+			return true
 		}
-		role := strings.ToLower(strings.TrimSpace(lite.Role))
-		typ := strings.ToLower(strings.TrimSpace(lite.Type))
+		role := strings.ToLower(rawJSONString(roleRaw))
+		typ := strings.ToLower(rawJSONString(typeRaw))
 		switch role {
 		case "system", "developer":
 			if len(firstUser) == 0 && len(sysBuf) < 512 {
 				sysBuf = append(sysBuf, clipBytes(eTrim, 512-len(sysBuf))...)
 			}
-			continue
+			return true
 		case "assistant", "model", "tool", "function":
 			isContinuation = true
 		}
@@ -5502,22 +6320,23 @@ func inspectConversationTurns(raw json.RawMessage) (sysLead, firstUser json.RawM
 		case "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "computer_call_output", "reasoning", "item_reference":
 			isContinuation = true
 		}
-		if role == "user" || (role == "" && typ == "message") || (role == "" && len(lite.Parts) > 0) {
+		if role == "user" || (role == "" && typ == "message") || (role == "" && len(partsRaw) > 0) {
 			userCount++
 			if len(firstUser) == 0 {
-				firstUser = elem
+				firstUser = eTrim
 			}
 			if userCount >= 2 {
 				isContinuation = true
 			}
-			if bytes.Contains(lite.Content, []byte(`"tool_result"`)) || bytes.Contains(lite.Parts, []byte(`"functionResponse"`)) || bytes.Contains(lite.Parts, []byte(`"functionCall"`)) {
+			if bytes.Contains(contentRaw, []byte(`"tool_result"`)) || bytes.Contains(partsRaw, []byte(`"functionResponse"`)) || bytes.Contains(partsRaw, []byte(`"functionCall"`)) {
 				isContinuation = true
 			}
 		}
 		if isContinuation && len(firstUser) > 0 {
-			break
+			return false
 		}
-	}
+		return true
+	})
 	if len(firstUser) == 0 && len(sysBuf) > 0 {
 		firstUser = sysBuf
 		sysBuf = nil
@@ -5526,8 +6345,16 @@ func inspectConversationTurns(raw json.RawMessage) (sysLead, firstUser json.RawM
 }
 
 func rawJSONString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return ""
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	if bytes.IndexByte(inner, '\\') < 0 && bytes.IndexByte(inner, '"') < 0 {
+		return strings.TrimSpace(string(inner))
+	}
 	var s string
-	if len(raw) > 0 && json.Unmarshal(raw, &s) == nil {
+	if json.Unmarshal(trimmed, &s) == nil {
 		return strings.TrimSpace(s)
 	}
 	return ""
@@ -5560,7 +6387,17 @@ func (am *AccountManager) isSimpleSinglePrimary(r *http.Request) (string, bool) 
 		if strings.TrimSpace(r.Header.Get("X-Agy-Account")) != "" || strings.TrimSpace(r.Header.Get("X-Agy-Group")) != "" {
 			return "", false
 		}
-		if rawKey := requestKey(r); strings.ContainsAny(rawKey, "@#") {
+		if resolved := resolvedCallerAuthFromContext(r.Context()); resolved != nil {
+			if strings.ContainsAny(resolved.rawKey, "@#") {
+				return "", false
+			}
+			if resolved.hasClientKey && resolved.clientKey.Scope != ClientKeyScopeGlobal {
+				return "", false
+			}
+			if resolved.kind == callerAuthAccountKey || resolved.kind == callerAuthGroupKey {
+				return "", false
+			}
+		} else if rawKey := requestKey(r); strings.ContainsAny(rawKey, "@#") {
 			return "", false
 		} else if ck, ok := GlobalClientKeys.MatchReadOnly(rawKey); ok && ck.Scope != ClientKeyScopeGlobal {
 			return "", false
@@ -5606,16 +6443,41 @@ type requestRoutingHints struct {
 
 func jsonRawHasNonEmptyComposite(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if len(trimmed) < 2 || bytes.Equal(trimmed, []byte("null")) {
 		return false
 	}
 	switch trimmed[0] {
 	case '[':
-		var arr []json.RawMessage
-		return json.Unmarshal(trimmed, &arr) == nil && len(arr) > 0
+		if trimmed[len(trimmed)-1] != ']' {
+			return false
+		}
+		pos := skipJSONWS(trimmed, 1)
+		if pos >= len(trimmed) || trimmed[pos] == ']' {
+			return false
+		}
+		_, ok := skipJSONValue(trimmed, pos)
+		return ok
 	case '{':
-		var obj map[string]json.RawMessage
-		return json.Unmarshal(trimmed, &obj) == nil && len(obj) > 0
+		if trimmed[len(trimmed)-1] != '}' {
+			return false
+		}
+		pos := skipJSONWS(trimmed, 1)
+		if pos >= len(trimmed) || trimmed[pos] == '}' {
+			return false
+		}
+		if trimmed[pos] != '"' {
+			return false
+		}
+		keyEnd, ok := scanJSONStringEnd(trimmed, pos)
+		if !ok {
+			return false
+		}
+		colonPos := skipJSONWS(trimmed, keyEnd)
+		if colonPos >= len(trimmed) || trimmed[colonPos] != ':' {
+			return false
+		}
+		_, okVal := skipJSONValue(trimmed, colonPos+1)
+		return okVal
 	default:
 		return false
 	}
@@ -5623,35 +6485,43 @@ func jsonRawHasNonEmptyComposite(raw json.RawMessage) bool {
 
 func jsonToolsFieldHasTools(raw json.RawMessage, isGemini bool) bool {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) < 2 || trimmed[0] != '[' {
-		return false
-	}
-	var items []json.RawMessage
-	if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 {
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
 		return false
 	}
 	if !isGemini {
-		return true
+		return jsonRawHasNonEmptyComposite(trimmed)
 	}
-	for _, item := range items {
-		var obj map[string]json.RawMessage
-		if json.Unmarshal(item, &obj) != nil || len(obj) == 0 {
-			continue
+	hasTools := false
+	iterJSONArrayElements(trimmed, func(item []byte) bool {
+		it := bytes.TrimSpace(item)
+		if len(it) < 2 || it[0] != '{' {
+			return true
 		}
-		for k, v := range obj {
-			if k == "functionDeclarations" || k == "function_declarations" {
+		iterJSONObjectFields(it, func(keyBytes []byte, keyEsc string, isEsc bool, v []byte) bool {
+			isFuncDecl := false
+			if !isEsc {
+				s := string(keyBytes)
+				isFuncDecl = s == "functionDeclarations" || s == "function_declarations"
+			} else {
+				isFuncDecl = keyEsc == "functionDeclarations" || keyEsc == "function_declarations"
+			}
+			if isFuncDecl {
 				if jsonRawHasNonEmptyComposite(v) {
-					return true
+					hasTools = true
+					return false
 				}
-				continue
+				return true
 			}
 			vt := bytes.TrimSpace(v)
 			if len(vt) > 0 && !bytes.Equal(vt, []byte("null")) && (vt[0] != '[' || jsonRawHasNonEmptyComposite(vt)) {
-				return true
+				hasTools = true
+				return false
 			}
-		}
-	}
-	return false
+			return true
+		})
+		return !hasTools
+	})
+	return hasTools
 }
 
 // inspectConversationToolsAndCallIDs inspects messages/contents/input structurally for
@@ -5660,133 +6530,224 @@ func jsonToolsFieldHasTools(raw json.RawMessage, isGemini bool) bool {
 // even for headerless (fp:) clients.
 func inspectConversationToolsAndCallIDs(raw json.RawMessage) (hasToolContinuation bool, callIDs []string) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) < 2 || trimmed[0] != '[' {
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
 		return false, nil
 	}
-	var items []json.RawMessage
-	if json.Unmarshal(trimmed, &items) != nil || len(items) == 0 {
+	var tailRangesBuf [jsonTailScanMaxItems][2]int
+	tailRanges := scanJSONArrayTailElements(trimmed, jsonTailScanMaxItems, jsonTailCollectCallIDsLimit, jsonTailScanMaxBytes, tailRangesBuf[:0])
+	if len(tailRanges) == 0 {
 		return false, nil
 	}
-	seenID := make(map[string]bool)
+	var seenID map[string]bool
 	addCallID := func(id string) {
 		id = strings.TrimSpace(id)
-		if id != "" && !seenID[id] && len(callIDs) < 16 {
+		if id == "" || len(callIDs) >= jsonTailCollectCallIDsLimit {
+			return
+		}
+		if seenID == nil {
+			seenID = make(map[string]bool, 4)
+		}
+		if !seenID[id] {
 			seenID[id] = true
 			callIDs = append(callIDs, id)
 		}
 	}
-	// Scan from the tail so recent tool_result continuations and active parked call_ids are found first.
-	// Cap full scan at 64 tail items (plus checking up to 64 head items only if not yet found) to stay O(1)-bounded on huge histories.
-	scanItem := func(item json.RawMessage, collectIDs bool) {
+	scanItem := func(item []byte, collectIDs bool) {
 		it := bytes.TrimSpace(item)
 		if len(it) < 2 || it[0] != '{' {
 			return
 		}
-		var lite struct {
-			Role         string          `json:"role"`
-			Type         string          `json:"type"`
-			ToolCallID   string          `json:"tool_call_id"`
-			CallID       string          `json:"call_id"`
-			ToolCalls    json.RawMessage `json:"tool_calls"`
-			FunctionCall json.RawMessage `json:"function_call"`
-			Content      json.RawMessage `json:"content"`
-			Parts        json.RawMessage `json:"parts"`
-		}
-		if json.Unmarshal(it, &lite) != nil {
+		var roleRaw, typeRaw, toolCallIDRaw, callIDRaw, toolCallsRaw, funcCallRaw, contentRaw, partsRaw []byte
+		okObj := iterJSONObjectFields(it, func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+			if !isEsc {
+				switch string(keyBytes) {
+				case "role":
+					roleRaw = val
+				case "type":
+					typeRaw = val
+				case "tool_call_id":
+					toolCallIDRaw = val
+				case "call_id":
+					callIDRaw = val
+				case "tool_calls":
+					toolCallsRaw = val
+				case "function_call":
+					funcCallRaw = val
+				case "content":
+					contentRaw = val
+				case "parts":
+					partsRaw = val
+				}
+				return true
+			}
+			switch keyEsc {
+			case "role":
+				roleRaw = val
+			case "type":
+				typeRaw = val
+			case "tool_call_id":
+				toolCallIDRaw = val
+			case "call_id":
+				callIDRaw = val
+			case "tool_calls":
+				toolCallsRaw = val
+			case "function_call":
+				funcCallRaw = val
+			case "content":
+				contentRaw = val
+			case "parts":
+				partsRaw = val
+			}
+			return true
+		})
+		if !okObj {
 			return
 		}
-		role := strings.ToLower(strings.TrimSpace(lite.Role))
-		typ := strings.ToLower(strings.TrimSpace(lite.Type))
+		role := strings.ToLower(rawJSONString(roleRaw))
+		typ := strings.ToLower(rawJSONString(typeRaw))
+		toolCallID := rawJSONString(toolCallIDRaw)
+		callID := rawJSONString(callIDRaw)
 		if role == "tool" || role == "function" {
 			hasToolContinuation = true
 			if collectIDs {
-				addCallID(lite.ToolCallID)
-				addCallID(lite.CallID)
+				addCallID(toolCallID)
+				addCallID(callID)
 			}
 		}
 		switch typ {
 		case "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "computer_call", "computer_call_output":
 			hasToolContinuation = true
 			if collectIDs && strings.HasSuffix(typ, "_output") {
-				addCallID(lite.CallID)
+				addCallID(callID)
 			}
 		}
-		if jsonRawHasNonEmptyComposite(lite.ToolCalls) || jsonRawHasNonEmptyComposite(lite.FunctionCall) {
+		if jsonRawHasNonEmptyComposite(toolCallsRaw) || jsonRawHasNonEmptyComposite(funcCallRaw) {
 			hasToolContinuation = true
 		}
-		if lite.ToolCallID != "" {
+		if toolCallID != "" {
 			hasToolContinuation = true
 			if collectIDs {
-				addCallID(lite.ToolCallID)
+				addCallID(toolCallID)
 			}
 		}
-		if ct := bytes.TrimSpace(lite.Content); len(ct) > 2 && ct[0] == '[' &&
+		if ct := bytes.TrimSpace(contentRaw); len(ct) > 2 && ct[0] == '[' &&
 			(bytes.Contains(ct, []byte(`"tool_result"`)) || bytes.Contains(ct, []byte(`"tool_use"`))) {
-			var blocks []struct {
-				Type      string `json:"type"`
-				ToolUseID string `json:"tool_use_id"`
-			}
-			if json.Unmarshal(ct, &blocks) == nil {
-				for _, b := range blocks {
-					bt := strings.ToLower(strings.TrimSpace(b.Type))
-					if bt == "tool_result" || bt == "tool_use" {
-						hasToolContinuation = true
-						if collectIDs && bt == "tool_result" {
-							addCallID(b.ToolUseID)
+			iterJSONArrayElements(ct, func(blk []byte) bool {
+				bt := bytes.TrimSpace(blk)
+				if len(bt) < 2 || bt[0] != '{' {
+					return true
+				}
+				var bTypeRaw, bToolUseIDRaw []byte
+				iterJSONObjectFields(bt, func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+					if !isEsc {
+						switch string(keyBytes) {
+						case "type":
+							bTypeRaw = val
+						case "tool_use_id":
+							bToolUseIDRaw = val
 						}
+						return true
+					}
+					switch keyEsc {
+					case "type":
+						bTypeRaw = val
+					case "tool_use_id":
+						bToolUseIDRaw = val
+					}
+					return true
+				})
+				bType := strings.ToLower(rawJSONString(bTypeRaw))
+				if bType == "tool_result" || bType == "tool_use" {
+					hasToolContinuation = true
+					if collectIDs && bType == "tool_result" {
+						addCallID(rawJSONString(bToolUseIDRaw))
 					}
 				}
-			}
+				return true
+			})
 		}
-		if pt := bytes.TrimSpace(lite.Parts); len(pt) > 2 && pt[0] == '[' &&
+		if pt := bytes.TrimSpace(partsRaw); len(pt) > 2 && pt[0] == '[' &&
 			(bytes.Contains(pt, []byte(`"functionResponse"`)) || bytes.Contains(pt, []byte(`"function_response"`)) ||
 				bytes.Contains(pt, []byte(`"functionCall"`)) || bytes.Contains(pt, []byte(`"function_call"`))) {
-			var parts []struct {
-				FunctionResponse *struct {
-					ID string `json:"id"`
-				} `json:"functionResponse"`
-				FunctionResponseSnake *struct {
-					ID string `json:"id"`
-				} `json:"function_response"`
-				FunctionCall      json.RawMessage `json:"functionCall"`
-				FunctionCallSnake json.RawMessage `json:"function_call"`
+			extractRespID := func(rawObj []byte) string {
+				obj := bytes.TrimSpace(rawObj)
+				if len(obj) < 2 || obj[0] != '{' {
+					return ""
+				}
+				var idRaw []byte
+				iterJSONObjectFields(obj, func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+					if (!isEsc && string(keyBytes) == "id") || (isEsc && keyEsc == "id") {
+						idRaw = val
+						return false
+					}
+					return true
+				})
+				return rawJSONString(idRaw)
 			}
-			if json.Unmarshal(pt, &parts) == nil {
-				for _, p := range parts {
-					if p.FunctionResponse != nil {
-						hasToolContinuation = true
-						if collectIDs {
-							addCallID(p.FunctionResponse.ID)
+			iterJSONArrayElements(pt, func(part []byte) bool {
+				pTrim := bytes.TrimSpace(part)
+				if len(pTrim) < 2 || pTrim[0] != '{' {
+					return true
+				}
+				var frCamel, frSnake, fcCamel, fcSnake []byte
+				iterJSONObjectFields(pTrim, func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+					if !isEsc {
+						switch string(keyBytes) {
+						case "functionResponse":
+							frCamel = val
+						case "function_response":
+							frSnake = val
+						case "functionCall":
+							fcCamel = val
+						case "function_call":
+							fcSnake = val
 						}
+						return true
 					}
-					if p.FunctionResponseSnake != nil {
-						hasToolContinuation = true
-						if collectIDs {
-							addCallID(p.FunctionResponseSnake.ID)
-						}
+					switch keyEsc {
+					case "functionResponse":
+						frCamel = val
+					case "function_response":
+						frSnake = val
+					case "functionCall":
+						fcCamel = val
+					case "function_call":
+						fcSnake = val
 					}
-					if jsonRawHasNonEmptyComposite(p.FunctionCall) || jsonRawHasNonEmptyComposite(p.FunctionCallSnake) {
-						hasToolContinuation = true
+					return true
+				})
+				if ft := bytes.TrimSpace(frCamel); len(ft) >= 2 && ft[0] == '{' {
+					hasToolContinuation = true
+					if collectIDs {
+						addCallID(extractRespID(ft))
 					}
 				}
-			}
+				if ft := bytes.TrimSpace(frSnake); len(ft) >= 2 && ft[0] == '{' {
+					hasToolContinuation = true
+					if collectIDs {
+						addCallID(extractRespID(ft))
+					}
+				}
+				if jsonRawHasNonEmptyComposite(fcCamel) || jsonRawHasNonEmptyComposite(fcSnake) {
+					hasToolContinuation = true
+				}
+				return true
+			})
 		}
 	}
 
-	tailStart := len(items) - 16
-	if tailStart < 0 {
-		tailStart = 0
+	collectLimit := len(tailRanges)
+	if collectLimit > jsonTailCollectCallIDsLimit {
+		collectLimit = jsonTailCollectCallIDsLimit
 	}
-	for i := len(items) - 1; i >= tailStart; i-- {
-		scanItem(items[i], true)
+	for i := 0; i < collectLimit; i++ {
+		r := tailRanges[i]
+		scanItem(trimmed[r[0]:r[1]], true)
 	}
-	if !hasToolContinuation && tailStart > 0 {
-		scanStart := tailStart - 48
-		if scanStart < 0 {
-			scanStart = 0
-		}
-		for i := tailStart - 1; i >= scanStart && !hasToolContinuation; i-- {
-			scanItem(items[i], false)
+	if !hasToolContinuation && len(tailRanges) > collectLimit {
+		for i := collectLimit; i < len(tailRanges) && !hasToolContinuation; i++ {
+			r := tailRanges[i]
+			scanItem(trimmed[r[0]:r[1]], false)
 		}
 	}
 	return hasToolContinuation, callIDs
@@ -5815,9 +6776,44 @@ func extractRequestRoutingHintsFull(r *http.Request) (
 	return h.canonicalModel, h.sessionKey, h.isContinuation, h.isNonUpstream, h.invalidPathModel, h.rawBody, h.malformedJSON, h.tooLarge, h.readErr
 }
 
-func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
+func extractRequestRoutingHintsV2(r *http.Request) requestRoutingHints {
+	return extractRequestRoutingHintsV2WithWriter(nil, r)
+}
+
+// extractRequestRoutingHintsV2Cached returns cached routing hints from r.Context() if present,
+// otherwise extracts them once and attaches both preReadBody and cachedRoutingHints to r.Context().
+func extractRequestRoutingHintsV2Cached(w http.ResponseWriter, r *http.Request) (*http.Request, requestRoutingHints) {
+	if cached, ok := cachedRoutingHintsFromContext(r); ok {
+		if cached.rawBody != nil {
+			r.Body = newReleasableBytesReader(cached.rawBody)
+			r.GetBody = nil
+			r.ContentLength = int64(len(cached.rawBody))
+			r.TransferEncoding = nil
+		}
+		return r, cached
+	}
+	h := extractRequestRoutingHintsV2WithWriter(w, r)
+	if r != nil && !h.tooLarge && h.readErr == nil {
+		if h.rawBody != nil {
+			r = withPreReadBody(r, h.rawBody)
+		}
+		r = withCachedRoutingHints(r, h)
+	}
+	return r, h
+}
+
+func extractRequestRoutingHintsV2WithWriter(w http.ResponseWriter, r *http.Request) (h requestRoutingHints) {
 	if r == nil || r.URL == nil {
 		return h
+	}
+	if cached, ok := cachedRoutingHintsFromContext(r); ok {
+		if cached.rawBody != nil {
+			r.Body = newReleasableBytesReader(cached.rawBody)
+			r.GetBody = nil
+			r.ContentLength = int64(len(cached.rawBody))
+			r.TransferEncoding = nil
+		}
+		return cached
 	}
 	h.sessionKey = extractSessionKeyFromHeaders(r)
 	p := cleanGeminiV1BetaPath(r.URL.Path)
@@ -5887,14 +6883,20 @@ func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
 			return h
 		}
 		if r.ContentLength > MaxBodyBytes {
+			_ = r.Body.Close()
 			h.tooLarge = true
 			return h
 		}
 		origBody := r.Body
 		var err error
-		raw, err = io.ReadAll(io.LimitReader(origBody, MaxBodyBytes+1))
+		raw, err = readBoundedRequestBody(w, r, MaxBodyBytes)
 		_ = origBody.Close()
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				h.tooLarge = true
+				return h
+			}
 			h.readErr = err
 			return h
 		}
@@ -5919,12 +6921,12 @@ func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
 		return h
 	}
 
-	var topRaw map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &topRaw); err != nil || topRaw == nil {
+	fields, okTop := scanTopLevelRoutingFields(trimmedRaw)
+	if !okTop {
 		h.malformedJSON = true
 		return h
 	}
-	if mStr := rawJSONString(topRaw["model"]); h.canonicalModel == "" && mStr != "" {
+	if mStr := rawJSONString(fields.model); h.canonicalModel == "" && mStr != "" {
 		if p == "/v1/chat/completions" && isImageGenCanonicalModel(mStr) {
 			h.canonicalModel = imageGenServedModel
 			h.hasTools = false
@@ -5933,12 +6935,12 @@ func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
 		}
 		h.canonicalModel = ResolveRequestedModel(mStr, nil).Model.ID
 	}
-	if prevRespID := rawJSONString(topRaw["previous_response_id"]); prevRespID != "" {
+	if prevRespID := rawJSONString(fields.previousResponseID); prevRespID != "" {
 		h.isContinuation = true
 	}
 
 	if !h.isNonUpstream {
-		if jsonToolsFieldHasTools(topRaw["tools"], isGemini) || jsonToolsFieldHasTools(topRaw["functions"], false) {
+		if jsonToolsFieldHasTools(fields.tools, isGemini) || jsonToolsFieldHasTools(fields.functions, false) {
 			h.hasTools = true
 		}
 	}
@@ -5947,13 +6949,13 @@ func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
 	var firstElem json.RawMessage
 	var arrCont bool
 	var convArr json.RawMessage
-	if len(bytes.TrimSpace(topRaw["messages"])) > 0 {
-		convArr = topRaw["messages"]
+	if len(bytes.TrimSpace(fields.messages)) > 0 {
+		convArr = fields.messages
 		inArrSys, firstElem, arrCont = inspectConversationTurns(convArr)
-	} else if len(bytes.TrimSpace(topRaw["contents"])) > 0 {
-		convArr = topRaw["contents"]
+	} else if len(bytes.TrimSpace(fields.contents)) > 0 {
+		convArr = fields.contents
 		inArrSys, firstElem, arrCont = inspectConversationTurns(convArr)
-	} else if rawInput := bytes.TrimSpace(topRaw["input"]); len(rawInput) > 0 {
+	} else if rawInput := bytes.TrimSpace(fields.input); len(rawInput) > 0 {
 		if rawInput[0] == '[' {
 			convArr = rawInput
 			inArrSys, firstElem, arrCont = inspectConversationTurns(rawInput)
@@ -5975,47 +6977,91 @@ func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
 		}
 	}
 
+	var metaSessionID, metaConvID, metaUID, metaAgentID string
+	if rawMeta := bytes.TrimSpace(fields.metadata); len(rawMeta) >= 2 && rawMeta[0] == '{' {
+		var sidRaw, cidRaw, uidRaw, aidRaw []byte
+		if iterJSONObjectFields(rawMeta, func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+			if !isEsc {
+				switch string(keyBytes) {
+				case "session_id":
+					sidRaw = val
+				case "conversation_id":
+					cidRaw = val
+				case "user_id":
+					uidRaw = val
+				case "agent_id":
+					aidRaw = val
+				}
+				return true
+			}
+			switch keyEsc {
+			case "session_id":
+				sidRaw = val
+			case "conversation_id":
+				cidRaw = val
+			case "user_id":
+				uidRaw = val
+			case "agent_id":
+				aidRaw = val
+			}
+			return true
+		}) {
+			metaSessionID = rawJSONString(sidRaw)
+			metaConvID = rawJSONString(cidRaw)
+			metaUID = rawJSONString(uidRaw)
+			metaAgentID = rawJSONString(aidRaw)
+		}
+	}
+
+	var labelSessionID, labelAgentID string
+	if rawLabels := bytes.TrimSpace(fields.labels); len(rawLabels) >= 2 && rawLabels[0] == '{' {
+		var lSidRaw, lAidRaw []byte
+		if iterJSONObjectFields(rawLabels, func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+			if !isEsc {
+				switch string(keyBytes) {
+				case "session_id":
+					lSidRaw = val
+				case "agent_id":
+					lAidRaw = val
+				}
+				return true
+			}
+			switch keyEsc {
+			case "session_id":
+				lSidRaw = val
+			case "agent_id":
+				lAidRaw = val
+			}
+			return true
+		}) {
+			labelSessionID = rawJSONString(lSidRaw)
+			labelAgentID = rawJSONString(lAidRaw)
+		}
+	}
+
 	if h.sessionKey == "" {
-		if k := rawJSONString(topRaw["prompt_cache_key"]); k != "" {
+		if k := rawJSONString(fields.promptCacheKey); k != "" {
 			h.sessionKey = "pck:" + k
 		} else {
-			var metaObj struct {
-				SessionID      string `json:"session_id"`
-				ConversationID string `json:"conversation_id"`
-				UserID         string `json:"user_id"`
+			if metaSessionID != "" {
+				h.sessionKey = "meta:" + metaSessionID
+			} else if metaConvID != "" {
+				h.sessionKey = "meta:" + metaConvID
 			}
-			metaUID := ""
-			if rawMeta := topRaw["metadata"]; len(rawMeta) > 0 && json.Unmarshal(rawMeta, &metaObj) == nil {
-				if sid := strings.TrimSpace(metaObj.SessionID); sid != "" {
-					h.sessionKey = "meta:" + sid
-				} else if cid := strings.TrimSpace(metaObj.ConversationID); cid != "" {
-					h.sessionKey = "meta:" + cid
-				}
-				metaUID = strings.TrimSpace(metaObj.UserID)
-			}
-			if h.sessionKey == "" {
-				if rawLabels := topRaw["labels"]; len(rawLabels) > 0 {
-					var labelObj struct {
-						SessionID string `json:"session_id"`
-					}
-					if json.Unmarshal(rawLabels, &labelObj) == nil {
-						if sid := strings.TrimSpace(labelObj.SessionID); sid != "" {
-							h.sessionKey = "meta:" + sid
-						}
-					}
-				}
+			if h.sessionKey == "" && labelSessionID != "" {
+				h.sessionKey = "meta:" + labelSessionID
 			}
 			if h.sessionKey == "" {
 				if metaUID != "" && strings.Contains(strings.ToLower(metaUID), "session") {
 					h.sessionKey = "meta:" + metaUID
 				} else {
 					firstMsg := clipBytes(firstElem, 1024)
-					sysPart := clipBytes(topRaw["system"], 512)
+					sysPart := clipBytes(fields.system, 512)
 					if len(sysPart) == 0 {
-						sysPart = clipBytes(topRaw["instructions"], 512)
+						sysPart = clipBytes(fields.instructions, 512)
 					}
 					if len(sysPart) == 0 {
-						sysPart = clipBytes(topRaw["systemInstruction"], 512)
+						sysPart = clipBytes(fields.systemInstruction, 512)
 					}
 					arrSysClip := clipBytes(inArrSys, 512)
 					if len(firstMsg) > 0 || len(sysPart) > 0 || len(arrSysClip) > 0 {
@@ -6028,7 +7074,7 @@ func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
 						h.sessionKey = "fp:" + hex.EncodeToString(sum.Sum(nil))[:16]
 					} else if metaUID != "" {
 						h.sessionKey = "meta:" + metaUID
-					} else if k := rawJSONString(topRaw["user"]); k != "" {
+					} else if k := rawJSONString(fields.user); k != "" {
 						h.sessionKey = "usr:" + k
 					}
 				}
@@ -6046,37 +7092,25 @@ func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
 				}
 			}
 		}
-		if rawMeta := topRaw["metadata"]; len(rawMeta) > 0 {
-			var metaObj struct {
-				AgentID string `json:"agent_id"`
-				UserID  string `json:"user_id"`
-			}
-			if json.Unmarshal(rawMeta, &metaObj) == nil {
-				if v := strings.TrimSpace(metaObj.AgentID); v != "" {
-					return v
+		if metaAgentID != "" {
+			return metaAgentID
+		}
+		if strings.HasPrefix(metaUID, "{") {
+			var uidAidRaw []byte
+			if iterJSONObjectFields([]byte(metaUID), func(keyBytes []byte, keyEsc string, isEsc bool, val []byte) bool {
+				if (!isEsc && string(keyBytes) == "agent_id") || (isEsc && keyEsc == "agent_id") {
+					uidAidRaw = val
+					return false
 				}
-				uidStr := strings.TrimSpace(metaObj.UserID)
-				if strings.HasPrefix(uidStr, "{") {
-					var parsedUID struct {
-						AgentID string `json:"agent_id"`
-					}
-					if json.Unmarshal([]byte(uidStr), &parsedUID) == nil {
-						if v := strings.TrimSpace(parsedUID.AgentID); v != "" {
-							return v
-						}
-					}
+				return true
+			}) {
+				if v := rawJSONString(uidAidRaw); v != "" {
+					return v
 				}
 			}
 		}
-		if rawLabels := topRaw["labels"]; len(rawLabels) > 0 {
-			var labelObj struct {
-				AgentID string `json:"agent_id"`
-			}
-			if json.Unmarshal(rawLabels, &labelObj) == nil {
-				if v := strings.TrimSpace(labelObj.AgentID); v != "" {
-					return v
-				}
-			}
+		if labelAgentID != "" {
+			return labelAgentID
 		}
 		return ""
 	}
@@ -6086,6 +7120,107 @@ func extractRequestRoutingHintsV2(r *http.Request) (h requestRoutingHints) {
 		}
 	}
 	return h
+}
+
+var staticSkipProxyReqHeaders = func() map[string]bool {
+	m := make(map[string]bool, len(hopByHopProxyHeaders)+6)
+	for _, h := range hopByHopProxyHeaders {
+		m[http.CanonicalHeaderKey(h)] = true
+	}
+	m["X-Forwarded-Host"] = true
+	m["X-Forwarded-Proto"] = true
+	m["X-Forwarded-For"] = true
+	m["Authorization"] = true
+	m["X-Goog-Api-Key"] = true
+	m["X-Api-Key"] = true
+	return m
+}()
+
+// buildChildProxyRequest constructs the loopback HTTP request to a child account gateway
+// using http.NewRequestWithContext and a filtered single-pass header copy (avoiding r.Clone
+// + repeated Header.Del calls), stripping hop-by-hop/auth/forwarding headers and ensuring
+// decompressed pre-read bodies never forward Content-Encoding: gzip or a stale Content-Length.
+func buildChildProxyRequest(r *http.Request, gwPort int, rawBody []byte, loopbackKey string) (*http.Request, error) {
+	targetPath := r.URL.Path
+	rawPath := r.URL.RawPath
+	rawQuery := r.URL.RawQuery
+	if strings.HasPrefix(targetPath, "/v1beta/") {
+		if cleanP, pk := extractGeminiPathKey(targetPath); pk != "" {
+			targetPath = cleanP
+			rawPath = ""
+		}
+		if rawQuery != "" && strings.Contains(rawQuery, "key=") {
+			q := r.URL.Query()
+			if q.Has("key") {
+				q.Del("key")
+				rawQuery = q.Encode()
+			}
+		}
+	}
+	targetHost := fmt.Sprintf("127.0.0.1:%d", gwPort)
+	targetURL := &url.URL{
+		Scheme:   "http",
+		Host:     targetHost,
+		Path:     targetPath,
+		RawPath:  rawPath,
+		RawQuery: rawQuery,
+	}
+	var body io.Reader = r.Body
+	if rawBody != nil {
+		body = newReleasableBytesReader(rawBody)
+	}
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, "http://127.0.0.1/", body)
+	if err != nil {
+		return nil, err
+	}
+	outReq.URL = targetURL
+	outReq.Host = targetHost
+	outReq.RequestURI = ""
+	outReq.GetBody = nil
+	if rawBody != nil {
+		outReq.ContentLength = int64(len(rawBody))
+	} else {
+		outReq.ContentLength = r.ContentLength
+	}
+
+	var dynSkip map[string]bool
+	if connVals := r.Header.Values("Connection"); len(connVals) > 0 {
+		for _, connVal := range connVals {
+			for _, tok := range strings.Split(connVal, ",") {
+				if t := strings.TrimSpace(tok); t != "" {
+					if dynSkip == nil {
+						dynSkip = make(map[string]bool, 4)
+					}
+					dynSkip[http.CanonicalHeaderKey(t)] = true
+				}
+			}
+		}
+	}
+	stripGzipCE := rawBody != nil && isGzipContentEncoding(r)
+	dst := make(http.Header, len(r.Header)+1)
+	for k, vals := range r.Header {
+		ck := http.CanonicalHeaderKey(k)
+		if staticSkipProxyReqHeaders[ck] || (dynSkip != nil && dynSkip[ck]) {
+			continue
+		}
+		if rawBody != nil && (ck == "Content-Length" || (stripGzipCE && ck == "Content-Encoding")) {
+			continue
+		}
+		if len(vals) == 1 {
+			dst[k] = []string{vals[0]}
+		} else if len(vals) > 1 {
+			cp := make([]string, len(vals))
+			copy(cp, vals)
+			dst[k] = cp
+		}
+	}
+	if loopbackKey != "" {
+		dst.Set("x-api-key", loopbackKey)
+	} else if len(apiKeys) > 0 && len(apiKeys[0]) > 0 {
+		dst.Set("x-api-key", string(apiKeys[0]))
+	}
+	outReq.Header = dst
+	return outReq, nil
 }
 
 func writeAccountRouteError(w http.ResponseWriter, path string, statusCode int, errType, errCode, msg string) {
@@ -6187,7 +7322,7 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 		finish := func() {
 			release()
 			sc := int(ow.statusCode.Load())
-			if !skipHealth && (meta == nil || !meta.outcomeRecorded.Load()) && !meta.skipHealth.Load() && sc > 0 {
+			if !skipHealth && !ow.wafPrompt429.Load() && (meta == nil || !meta.outcomeRecorded.Load()) && !meta.skipHealth.Load() && sc > 0 {
 				am.RecordAccountOutcome(primaryID, modelID, sc, "", ow.Header().Get("Retry-After"), "")
 			}
 		}
@@ -6212,7 +7347,8 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 		return wrapPrimaryExecution(r, primaryID, "", "primary-fast", fastModel, false, skipFastHealth, nil, 0)
 	}
 
-	hints := extractRequestRoutingHintsV2(r)
+	var hints requestRoutingHints
+	r, hints = extractRequestRoutingHintsV2Cached(w, r)
 	modelID := hints.canonicalModel
 	sessionKey := hints.sessionKey
 	isContinuation := hints.isContinuation
@@ -6233,7 +7369,9 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 		return r, w, noop, true
 	}
 	if rawBody != nil {
-		r = withPreReadBody(r, rawBody)
+		if _, hasPre := preReadBodyFromContext(r); !hasPre {
+			r = withPreReadBody(r, rawBody)
+		}
 	}
 	if invalidPathModel {
 		if _, _, isExplicit, invErr := am.ResolveExplicitAccount(r); isExplicit && invErr != nil {
@@ -6538,42 +7676,11 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 		// Child account worker acquires global burst admission synchronously in reserveWorkerSlot
 		// via POST /api/internal/global-admit only when actually spawning/waking an agy --worker
 		// (never stalling hot sticky_delta / parked_mcp_resume requests at proxy entry).
-		outReq := r.Clone(r.Context())
-		outReq.URL.Scheme = "http"
-		outReq.URL.Host = fmt.Sprintf("127.0.0.1:%d", gwPort)
-		outReq.RequestURI = ""
-		outReq.Host = outReq.URL.Host
-		outReq.GetBody = nil
-		for _, h := range hopByHopProxyHeaders {
-			outReq.Header.Del(h)
-		}
-		outReq.Header.Del("X-Forwarded-Host")
-		outReq.Header.Del("X-Forwarded-Proto")
-		outReq.Header.Del("X-Forwarded-For")
-		if strings.HasPrefix(outReq.URL.Path, "/v1beta/") {
-			if cleanP, pk := extractGeminiPathKey(outReq.URL.Path); pk != "" {
-				outReq.URL.Path = cleanP
-				outReq.URL.RawPath = ""
-			}
-			if outReq.URL.RawQuery != "" {
-				q := outReq.URL.Query()
-				if q.Has("key") {
-					q.Del("key")
-					outReq.URL.RawQuery = q.Encode()
-				}
-			}
-		}
-		outReq.Header.Del("Authorization")
-		outReq.Header.Del("x-goog-api-key")
-		outReq.Header.Del("x-api-key")
-		if am.childLoopbackKey != "" {
-			outReq.Header.Set("x-api-key", am.childLoopbackKey)
-		} else if len(apiKeys) > 0 && len(apiKeys[0]) > 0 {
-			outReq.Header.Set("x-api-key", string(apiKeys[0]))
-		}
-		if rawBody != nil {
-			outReq.Body = newReleasableBytesReader(rawBody)
-			outReq.ContentLength = int64(len(rawBody))
+		outReq, buildErr := buildChildProxyRequest(r, gwPort, rawBody, am.childLoopbackKey)
+		if buildErr != nil {
+			pick.ReleaseFlight()
+			writeAccountRouteError(w, p, http.StatusBadGateway, "account_worker_error", "account_proxy_build_error", "Failed to construct upstream proxy request")
+			return r, w, noop, true
 		}
 
 		resp, rtErr := tr.RoundTrip(outReq)
@@ -6614,9 +7721,12 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 			errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 			_ = resp.Body.Close()
 			effStatus, eType, eMsg := classifyChildErrorBody(resp.StatusCode, errBody)
-			globalSlotFull := isGlobalWorkerSlotError(effStatus, eType, eMsg, resp.Header)
-			localSlotFull := !globalSlotFull && isLocalWorkerSlotError(effStatus, eType, eMsg, resp.Header)
-			if globalSlotFull {
+			wafPrompt429 := hasWafPrompt429ResponseSignal(resp)
+			globalSlotFull := !wafPrompt429 && isGlobalWorkerSlotError(effStatus, eType, eMsg, resp.Header)
+			localSlotFull := !wafPrompt429 && !globalSlotFull && isLocalWorkerSlotError(effStatus, eType, eMsg, resp.Header)
+			if wafPrompt429 {
+				// Prompt-specific upstream WAF 429: never poison account family cooldown or failover-hop to other healthy accounts.
+			} else if globalSlotFull {
 				// Global admission saturation is shared across all accounts; never poison account cooldown or failover-cascade.
 			} else if localSlotFull {
 				am.RecordLocalSlotHint(acc.ID, -1, true, time.Now())
@@ -6628,7 +7738,7 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 				statusCode: resp.StatusCode, headers: resp.Header.Clone(), body: errBody,
 				isStructured: true, failoverCount: attempt,
 			}
-			if allowHop && r.Context().Err() == nil && !globalSlotFull && shouldRetryChildPreStreamFailure(effStatus, eType, eMsg) {
+			if allowHop && r.Context().Err() == nil && !wafPrompt429 && !globalSlotFull && shouldRetryChildPreStreamFailure(effStatus, eType, eMsg) {
 				pick.ReleaseFlight()
 				am.RecordAccountFailoverOut(acc.ID)
 				if excluded == nil {
@@ -6674,14 +7784,20 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 		ctLow := strings.ToLower(resp.Header.Get("Content-Type"))
 		isStreamingResp := strings.Contains(ctLow, "event-stream") || strings.Contains(p, ":streamGenerateContent")
 		completed, midStatus, midType, midMsg := streamProxyBodyAndRecordOutcome(w, resp.Body, !isNonUpstream && isStreamingResp)
-		if occ, okOcc := parseSlotUsageHeader(resp.Trailer.Get(internalSlotUsageHeader)); okOcc {
+		finalSlotRaw := resp.Trailer.Get(internalSlotUsageFinalHeader)
+		if finalSlotRaw == "" {
+			finalSlotRaw = resp.Trailer.Get(internalSlotUsageHeader)
+		}
+		if occ, okOcc := parseSlotUsageHeader(finalSlotRaw); okOcc {
 			am.RecordLocalSlotHint(acc.ID, occ, false, time.Now())
 		}
 		pick.ReleaseFlight()
 		if !isNonUpstream {
 			if isStreamingResp {
 				if completed {
-					if isGlobalWorkerSlotError(midStatus, midType, midMsg, resp.Header) {
+					if hasWafPrompt429ResponseSignal(resp) {
+						// Prompt-specific upstream WAF 429 (header or post-SSE-heartbeat trailer); never poison account cooldown.
+					} else if isGlobalWorkerSlotError(midStatus, midType, midMsg, resp.Header) {
 						// Global admission saturation mid-stream (e.g. after SSE heartbeat); never poison account cooldown.
 					} else if isLocalWorkerSlotError(midStatus, midType, midMsg, resp.Header) {
 						am.RecordLocalSlotHint(acc.ID, -1, true, time.Now())

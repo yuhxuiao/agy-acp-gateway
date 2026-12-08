@@ -33,3 +33,15 @@ func TestDetectAntigravitySoftErrorAndRetryAfter(t *testing.T) {
 		t.Fatalf("expected 135s retry-after, got %q", got)
 	}
 }
+
+func BenchmarkW3_09_ClassifyAgyNotice_CleanChunk(b *testing.B) {
+	chunk := "Here is the updated Go handler implementation with zero-allocation buffer reuse and clean error handling."
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		v, _, _ := ClassifyAgyNotice(chunk, false)
+		if v != NoticeEmit {
+			b.Fatalf("unexpected verdict: %v", v)
+		}
+	}
+}

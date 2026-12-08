@@ -18,6 +18,7 @@ type ToolDef struct {
 	McpName       string         `json:"mcpName"`
 	Description   string         `json:"description"`
 	Parameters    map[string]any `json:"parameters"`
+	cachedDigest  string
 }
 
 // OutboundName returns the sanitized identifier exposed to the upstream model.
@@ -96,6 +97,25 @@ func McpToolName(hostName string) string {
 	return McpToolNameFromNeutral(hostName, cleanroom.NeutralizeToolIdentifier(hostName))
 }
 
+// PopulateToolDefDigests computes and attaches per-tool digests onto cat in-place,
+// then returns the deterministic SHA-256 catalog fingerprint and sorted digests.
+// Callers building read-only cached catalogs should invoke this once on cache fill
+// so subsequent ToolDefDigest / DiffToolCatalogs / ToolCatalogFingerprintAndDigests
+// calls avoid reflection-based json.Marshal.
+func PopulateToolDefDigests(cat []ToolDef) (string, []string) {
+	if len(cat) == 0 {
+		return gwcfg.ShortSHA256(""), nil
+	}
+	parts := make([]string, len(cat))
+	for i := range cat {
+		d := ToolDefDigest(cat[i])
+		cat[i].cachedDigest = d
+		parts[i] = d
+	}
+	sort.Strings(parts)
+	return gwcfg.ShortSHA256(strings.Join(parts, "\n")), parts
+}
+
 // ToolCatalogFingerprintAndDigests computes both the catalog fingerprint and sorted per-tool digests in one pass.
 func ToolCatalogFingerprintAndDigests(cat []ToolDef) (string, []string) {
 	if len(cat) == 0 {
@@ -126,6 +146,17 @@ func LegacyToolFingerprint(cat []ToolDef) string {
 
 // ToolDefDigest produces a deterministic digest string for one ToolDef.
 func ToolDefDigest(t ToolDef) string {
+	if t.cachedDigest != "" {
+		nameLen := len(t.Name)
+		prefixLen := nameLen + 1 + len(t.Description) + 1
+		if len(t.cachedDigest) >= prefixLen &&
+			t.cachedDigest[nameLen] == 0 &&
+			t.cachedDigest[prefixLen-1] == 0 &&
+			t.cachedDigest[:nameLen] == t.Name &&
+			t.cachedDigest[nameLen+1:prefixLen-1] == t.Description {
+			return t.cachedDigest
+		}
+	}
 	schema, _ := json.Marshal(t.Parameters)
 	return t.Name + "\x00" + t.Description + "\x00" + string(schema)
 }
@@ -348,12 +379,20 @@ func AllowedHostToolName(mcpToHost map[string]string, requested string, catalogs
 
 // SystemPromptDelta describes system instruction changes for prompt-tail injection.
 func SystemPromptDelta(oldSys, newSys string, pruneFn func(string) string) string {
+	if oldSys == newSys {
+		return ""
+	}
 	if pruneFn == nil {
 		pruneFn = func(s string) string {
 			return cleanroom.PruneClientSystemPrompt(s, nil, nil)
 		}
 	}
-	oldP, newP := pruneFn(oldSys), pruneFn(newSys)
+	return SystemPromptDeltaPruned(pruneFn(oldSys), pruneFn(newSys))
+}
+
+// SystemPromptDeltaPruned describes system instruction changes between two already-pruned
+// system prompts without running a redundant pruning pass.
+func SystemPromptDeltaPruned(oldP, newP string) string {
 	if oldP == newP {
 		return ""
 	}

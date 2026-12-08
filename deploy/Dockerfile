@@ -6,8 +6,10 @@ RUN apt-get update \
  && useradd -u 10001 -d /data -M -s /bin/bash agy \
  && mkdir -p /data && chown agy:agy /data
 
-COPY bin/agy-acp-900k bin/agy-acp-gateway /app/bin/
-RUN chmod 555 /app/bin/agy-acp-900k && chmod 755 /app/bin/agy-acp-gateway && ln -s /app/bin/agy-acp-900k /usr/local/bin/agy
+COPY bin/agy-acp-900k /app/bin/agy-acp-900k
+RUN chmod 555 /app/bin/agy-acp-900k && ln -s /app/bin/agy-acp-900k /usr/local/bin/agy
+COPY bin/agy-acp-gateway /app/bin/agy-acp-gateway
+RUN chmod 755 /app/bin/agy-acp-gateway
 
 ARG AGY_GW_SHA256=unknown
 ARG AGY_RELEASE_NAME=manual
@@ -41,5 +43,5 @@ ENV HOME=/data \
 USER agy
 WORKDIR /data
 EXPOSE 18890 18891
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s CMD curl -fsS http://127.0.0.1:18890/healthz || exit 1
+HEALTHCHECK --interval=60s --timeout=5s --start-period=15s --retries=3 CMD ["/usr/bin/curl", "-fsS", "--max-time", "3", "http://127.0.0.1:18890/healthz"]
 CMD ["/app/bin/agy-acp-gateway"]

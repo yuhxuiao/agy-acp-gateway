@@ -653,7 +653,7 @@ func waitQuotaRefreshIdle(t *testing.T) {
 		quotaFlightMu.Lock()
 		waitCh := quotaFlightWait
 		quotaFlightMu.Unlock()
-		if !quotaRefreshing.Load() && waitCh == nil {
+		if !quotaRefreshing.Load() && !creditsRefreshing.Load() && waitCh == nil {
 			return
 		}
 		if waitCh != nil {
@@ -1041,7 +1041,8 @@ func TestFetchOfficialQuotaCreditsUpgradeURIProEvenWithCarbonInDescription(t *te
 	usageWithCarbon := `{"command":{"data":{"groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 3.8 Flash","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.68,"reset_time":"` + r5 + `"},{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.91,"reset_time":"` + rw + `"}]},{"name":"the assistant and GPT models","buckets":[{"id":"3p-weekly","window":"weekly","remaining_fraction":0.5,"reset_time":"` + rw + `"}]}]}}}`
 
 	// 1. Live Google AI Pro shape: Gemini Models description includes Carbon, /credits returns upgrade_uri.
-	// Even with a stale AGY_ACCOUNT_PLAN_TIER_HINT=ultra, live /credits upgrade_uri must self-heal to Pro.
+	// With AGY_ACCOUNT_PLAN_TIER_HINT=ultra set, W1-04 fast-path uses the hint immediately without
+	// blocking /usage and refreshes /credits asynchronously in background to self-heal to Pro.
 	dir := t.TempDir()
 	proBin := filepath.Join(dir, "agy-pro-upgrade-uri")
 	proScript := "#!/bin/sh\nif [ \"$2\" = \"/credits\" ]; then\n  echo '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"credits\",\"data\":{\"remaining_credits\":0,\"upgrade_uri\":\"https://antigravity.google/g1-upgrade\"}}}'\n  exit 0\nfi\necho '" + usageWithCarbon + "'\n"
@@ -1050,10 +1051,12 @@ func TestFetchOfficialQuotaCreditsUpgradeURIProEvenWithCarbonInDescription(t *te
 	}
 	t.Setenv("AGY_QUOTA_BIN", proBin)
 	t.Setenv("AGY_ACCOUNT_PLAN_TIER_HINT", "ultra")
+	_ = fetchOfficialQuotaDo()
+	waitQuotaRefreshIdle(t)
 	proSnap := fetchOfficialQuotaDo()
 	proView, _ := buildQuotaView(proSnap, nil, now)
 	if proView.PlanTier != "pro" || proView.PlanLabel != "AI Pro" {
-		t.Fatalf("expected Pro via /credits upgrade_uri despite Carbon in Gemini Models description, got tier=%q label=%q", proView.PlanTier, proView.PlanLabel)
+		t.Fatalf("expected Pro via async /credits upgrade_uri self-heal despite Carbon in Gemini Models description, got tier=%q label=%q", proView.PlanTier, proView.PlanLabel)
 	}
 	if proView.Deduction.Cap5hUsd != 10.0 || proView.Deduction.CapWeeklyUsd != 35.0 || proView.ThirdPartyPool.Cap5hUsd != 2.5 || proView.ThirdPartyPool.CapWeeklyUsd != 5.0 {
 		t.Fatalf("expected Pro caps ($10/$35 & $2.50/$5.00), got gem=%+v tp=%+v", proView.Deduction, proView.ThirdPartyPool)
@@ -1061,6 +1064,7 @@ func TestFetchOfficialQuotaCreditsUpgradeURIProEvenWithCarbonInDescription(t *te
 
 	// 2. Live Google AI Ultra 20x shape: /credits returns SUCCESS with no upgrade_uri.
 	resetCreditsTierCacheForTest()
+	t.Setenv("AGY_ACCOUNT_PLAN_TIER_HINT", "")
 	ultraBin := filepath.Join(dir, "agy-ultra-no-upgrade-uri")
 	ultraScript := "#!/bin/sh\nif [ \"$2\" = \"/credits\" ]; then\n  echo '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"credits\",\"data\":{\"remaining_credits\":0}}}'\n  exit 0\nfi\necho '" + usageWithCarbon + "'\n"
 	if err := os.WriteFile(ultraBin, []byte(ultraScript), 0o755); err != nil {

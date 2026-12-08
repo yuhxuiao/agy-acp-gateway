@@ -47,11 +47,11 @@ func TestKnownGatewaySidsVersionCacheAndDBIsolation(t *testing.T) {
 	cachedVer1 := knownGwSidsVer
 	cachedDB1 := knownGwSidsDBPath
 	gwSidMu.RUnlock()
-	if cachedDB1 != db1 || cachedVer1 != GlobalStore.Version() {
-		t.Fatalf("expected version cache synced to (%s, %d), got (%s, %d)", db1, GlobalStore.Version(), cachedDB1, cachedVer1)
+	if cachedDB1 != db1 || cachedVer1 != GlobalStore.SidSetVersion() {
+		t.Fatalf("expected version cache synced to (%s, %d), got (%s, %d)", db1, GlobalStore.SidSetVersion(), cachedDB1, cachedVer1)
 	}
 
-	// Insert a raw row WITHOUT bumping GlobalStore.Version() to prove the fast path skips SQLite UNION scans on idle polls.
+	// Insert a raw row WITHOUT bumping GlobalStore.SidSetVersion() to prove the fast path skips SQLite scans on idle polls.
 	GlobalStore.mu.Lock()
 	_, err := GlobalStore.db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, sid2)
 	GlobalStore.mu.Unlock()
@@ -60,10 +60,10 @@ func TestKnownGatewaySidsVersionCacheAndDBIsolation(t *testing.T) {
 	}
 	gotIdle := getKnownGatewaySids()
 	if gotIdle[sid2] {
-		t.Fatalf("expected idle poll with unchanged Store.Version() to hit fast memory cache without scanning SQLite")
+		t.Fatalf("expected idle poll with unchanged SidSetVersion() to hit fast memory cache without scanning SQLite")
 	}
 
-	// Once a real store write bumps Version(), getKnownGatewaySids() refreshes and picks up sid2.
+	// W2-02: inserting a turn for an ALREADY-known session_id does NOT bust SidSetVersion() or force a SQLite reload.
 	GlobalStore.InsertTurn("sid:k1", TurnHistoryEntry{
 		TurnIndex:     1,
 		CompletedAtMs: time.Now().UnixMilli(),
@@ -72,9 +72,20 @@ func TestKnownGatewaySidsVersionCacheAndDBIsolation(t *testing.T) {
 		Model:         "gemini-4-carbon",
 		StopReason:    "end_turn",
 	})
+	gotSameSid := getKnownGatewaySids()
+	if gotSameSid[sid2] {
+		t.Fatalf("expected turn on already-known sid1 NOT to bust SidSetVersion() cache")
+	}
+
+	// Once a real store write introduces a NEW session_id, SidSetVersion() bumps and getKnownGatewaySids() refreshes (picking up sid2 too).
+	sidNew := "44444444-4444-4000-8000-000000000004"
+	sNew := NewAcpProjectSession("sid:k1-new", tmp1, "")
+	sNew.SessionID = sidNew
+	sNew.MessageCount = 1
+	GlobalStore.UpsertSession(sNew)
 	gotAfterBump := getKnownGatewaySids()
-	if !gotAfterBump[sid1] || !gotAfterBump[sid2] {
-		t.Fatalf("expected sid1 & sid2 after Store.Version() bump, got %v", gotAfterBump)
+	if !gotAfterBump[sid1] || !gotAfterBump[sid2] || !gotAfterBump[sidNew] {
+		t.Fatalf("expected sid1, sid2 & sidNew after SidSetVersion() bump, got %v", gotAfterBump)
 	}
 
 	// Switching GlobalStore to a fresh DB resets storeGwSids (preventing unbounded cross-DB growth).
@@ -605,10 +616,12 @@ vm.runInNewContext(code + '\n;this.__up = up;', ctx);
   assert(getEl('inst-seg').innerHTML.includes('全部 (2)'), 'inst-seg count must exclude disabled primary: ' + getEl('inst-seg').innerHTML);
   assert(!getEl('inst-seg').innerHTML.includes('PrimaryDisabled'), 'inst-seg must hide disabled primary: ' + getEl('inst-seg').innerHTML);
   assert(getEl('inst-seg').innerHTML.includes('ChildA') && getEl('inst-seg').innerHTML.includes('ChildB'), 'inst-seg must keep active children');
-  assert(!getEl('quota-multi').innerHTML.includes('PrimaryDisabled'), 'quota-multi cards must hide disabled primary');
-  assert(getEl('quota-multi').innerHTML.includes('ChildA') && getEl('quota-multi').innerHTML.includes('ChildB'), 'quota-multi cards must keep active children');
   assert(!getEl('quota-mini-bar').innerHTML.includes('PrimaryDisabled'), 'quota-mini-bar must hide disabled primary');
   assert(getEl('quota-note').textContent.startsWith('2 账号'), 'quota-note must count 2 active accounts, got: ' + getEl('quota-note').textContent);
+  // W3-06: expanding collapsed quota pool lazily renders #quota-multi cards
+  ctx.toggleQuotaCollapse(false);
+  assert(!getEl('quota-multi').innerHTML.includes('PrimaryDisabled'), 'quota-multi cards must hide disabled primary');
+  assert(getEl('quota-multi').innerHTML.includes('ChildA') && getEl('quota-multi').innerHTML.includes('ChildB'), 'quota-multi cards must keep active children');
 
   // Case B: disabled primary + 1 active child -> hide primary, hide redundant 1-item tab bar, project child quota
   const disPrimOneChild = JSON.parse(JSON.stringify(samplePayload));
@@ -619,12 +632,14 @@ vm.runInNewContext(code + '\n;this.__up = up;', ctx);
   ];
   disPrimOneChild.poolRouting = { routing: { strategy: 'sticky' }, groups: [], poolStats: { totalAccounts: 2, enabledAccounts: 1, healthyAccounts: 1 } };
   vmState.inst = 'tr20x';
+  vmState.quotaCollapsed = true;
   ctx.render(disPrimOneChild, false);
   assert.strictEqual(vmState.inst, 'ALL', 'single active child case must reset state.inst to ALL');
   assert.strictEqual(getEl('inst-seg').hidden, true, 'single active child must hide redundant 1-item inst-seg');
+  assert(getEl('quota-mini-bar').innerHTML.includes('88%'), 'collapsed mini-bar must project ChildOnly 88% quota instead of disabled primary: ' + getEl('quota-mini-bar').innerHTML);
+  ctx.toggleQuotaCollapse(false);
   assert(!getEl('quota-multi').innerHTML.includes('PrimaryDisabled'), 'single active child quota-multi must hide disabled primary');
   assert(getEl('quota-multi').innerHTML.includes('ChildOnly'), 'single active child quota-multi must show ChildOnly');
-  assert(getEl('quota-mini-bar').innerHTML.includes('88%'), 'collapsed mini-bar must project ChildOnly 88% quota instead of disabled primary: ' + getEl('quota-mini-bar').innerHTML);
 
   // Case C: all accounts disabled (only disabled primary) -> keep visible so dashboard is never blank
   const allDisabled = JSON.parse(JSON.stringify(samplePayload));
@@ -869,5 +884,352 @@ vm.runInNewContext(code + '\n;this.__up = up;', ctx);
 	}
 	if out, err := exec.Command(nodeBin, harnessFile, jsFile).CombinedOutput(); err != nil {
 		t.Fatalf("dashboard.html VM behavioral harness failed: %v\n%s", err, string(out))
+	}
+}
+
+func TestDashboardHTMLW306LogMemoAndUpgradeCountdownVM(t *testing.T) {
+	html := RenderDashboardHTML()
+
+	// Verify strict hygiene: 0 em-dash, 0 en-dash, 0 emoji in dashboard.html
+	for i, r := range html {
+		if r == '—' || r == '–' {
+			t.Fatalf("dashboard.html contains forbidden dash U+%04X at byte %d", r, i)
+		}
+		if isEmojiRune(r) && !unicode.IsSpace(r) {
+			t.Fatalf("dashboard.html contains forbidden emoji rune U+%04X (%q) at byte %d", r, string(r), i)
+		}
+	}
+
+	startTag := "<script>"
+	endTag := "</script>"
+	si := strings.Index(html, startTag)
+	ei := strings.LastIndex(html, endTag)
+	if si < 0 || ei <= si {
+		t.Fatal("missing <script>...</script> in RenderDashboardHTML")
+	}
+	scriptSrc := html[si+len(startTag) : ei]
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping JS VM behavioral verification")
+	}
+	tmp := t.TempDir()
+	jsFile := filepath.Join(tmp, "dashboard_script.js")
+	if err := os.WriteFile(jsFile, []byte(scriptSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(nodeBin, "--check", jsFile).CombinedOutput(); err != nil {
+		t.Fatalf("dashboard.html <script> failed node --check: %v\n%s", err, string(out))
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const code = fs.readFileSync(process.argv[2], 'utf8');
+
+const RealDate = Date;
+let mockNowMs = new RealDate(2026, 10, 18, 23, 59, 50).getTime(); // local 2026-11-18 23:59:50
+function FakeDate(...args) {
+  if (!(this instanceof FakeDate)) return new RealDate(mockNowMs).toString();
+  return args.length === 0 ? new RealDate(mockNowMs) : new RealDate(...args);
+}
+FakeDate.prototype = RealDate.prototype;
+FakeDate.now = () => mockNowMs;
+FakeDate.parse = RealDate.parse;
+FakeDate.UTC = RealDate.UTC;
+
+function parseCountdownSpans(html) {
+  const spans = [];
+  const re = /<span\b([^>]*)>([\s\S]*?)<\/span>/g;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const attrStr = m[1];
+    const untilM = attrStr.match(/data-countdown-until="([^"]*)"/);
+    if (!untilM) continue;
+    const expM = attrStr.match(/data-countdown-expired="([^"]*)"/);
+    const el = new Elem('', 'SPAN');
+    el.dataset.countdownUntil = untilM[1];
+    if (expM) el.dataset.countdownExpired = expM[1];
+    el.textContent = m[2];
+    spans.push(el);
+  }
+  return spans;
+}
+
+class Elem {
+  constructor(id = '', tag = 'DIV') {
+    this.id = id;
+    this.tagName = tag;
+    this.textContent = '';
+    this._innerHTML = '';
+    this.innerHTMLWrites = 0;
+    this._countdownSpans = [];
+    this.hidden = false;
+    this.value = 'ALL';
+    this.dataset = {};
+    this.style = {};
+    this.attrs = {};
+    this.listeners = {};
+    this.children = [];
+    this.className = '';
+    const classes = new Set();
+    this.classList = {
+      add: (...cs) => cs.forEach(c => classes.add(c)),
+      remove: (...cs) => cs.forEach(c => classes.delete(c)),
+      toggle: (c, on) => {
+        const next = on === undefined ? !classes.has(c) : !!on;
+        next ? classes.add(c) : classes.delete(c);
+        return next;
+      },
+      contains: (c) => classes.has(c),
+    };
+  }
+  set innerHTML(v) {
+    this._innerHTML = String(v);
+    this.innerHTMLWrites++;
+    this._countdownSpans = parseCountdownSpans(this._innerHTML);
+  }
+  get innerHTML() { return this._innerHTML; }
+  getAttribute(k) { return this.attrs[k] || ''; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  insertAdjacentHTML() {}
+  addEventListener(ev, fn) { (this.listeners[ev] = this.listeners[ev] || []).push(fn); }
+  querySelectorAll(sel) {
+    if (sel === '[data-countdown-until]') return this._countdownSpans;
+    return [];
+  }
+  querySelector(sel) {
+    if (sel === '[data-countdown-until]') return this._countdownSpans[0] || null;
+    return null;
+  }
+  contains() { return false; }
+  closest() { return null; }
+}
+
+const els = new Map();
+function getEl(id) {
+  if (!els.has(id)) els.set(id, new Elem(id));
+  return els.get(id);
+}
+
+const ctx = {
+  console,
+  Math, Date: FakeDate, Number, String, Boolean, Array, Object, Set, Map, RegExp, JSON, Promise, Error,
+  parseFloat, isNaN,
+  location: { protocol: 'http:', href: 'http://127.0.0.1:18891/', search: '', reload() {}, replace() {} },
+  history: { replaceState() {} },
+  localStorage: { getItem: () => 'rolling5h', setItem() {} },
+  sessionStorage: { getItem: () => null, setItem() {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  window: { getSelection: () => null },
+  performance: { now: () => 100 },
+  matchMedia: () => ({ matches: false }),
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: () => {},
+  setInterval: () => 0,
+  setTimeout: () => 0,
+  fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  document: {
+    hidden: false,
+    activeElement: null,
+    getElementById: (id) => getEl(id),
+    addEventListener: () => {},
+    querySelectorAll: () => [],
+  },
+};
+
+vm.runInNewContext(code + '\n;this.__up = up; this.__state = state;', ctx);
+
+let scanCalls = 0;
+const origScan = ctx.scanLogRowsSinglePass;
+ctx.scanLogRowsSinglePass = function(...args) {
+  scanCalls++;
+  return origScan.apply(this, args);
+};
+
+const localStepIso = new RealDate(2026, 10, 18, 10, 15, 30).toISOString();
+const localStepIso2 = new RealDate(2026, 10, 18, 10, 14, 0).toISOString();
+const localStepIso3 = new RealDate(2026, 10, 18, 10, 12, 0).toISOString();
+
+function makeLogPayload() {
+  return {
+    now: new RealDate(mockNowMs).toISOString(),
+    instances: [
+      { id: 'acc1', label: 'AccOld', disabled: false, reachable: true },
+      { id: 'acc2', label: 'AccBeta', disabled: false, reachable: true },
+    ],
+    liveSessions: [
+      { sessionId: 'sid-live-gem', family: 'gemini', model: 'gemini-4-carbon', clientLabel: 'CLI' },
+    ],
+    gatewayTurns: [
+      {
+        convKey: 'sid:gw-1', turnIndex: 2, completedAtMs: 1700000002000, ts: localStepIso,
+        sessionId: 'sid-gw-1', instanceId: 'acc1', instanceLabel: 'AccOld',
+        clientId: 'cli', clientLabel: 'CLI', model: 'gemini-4-carbon', family: 'gemini',
+        mode: 'sticky_delta', stopReason: 'end_turn', status: 'ok', cacheMiss: '', costUsd: 0.02,
+      },
+      {
+        convKey: 'sid:gw-0', turnIndex: 1, completedAtMs: 1700000001000, ts: localStepIso3,
+        sessionId: 'sid-gw-0', instanceId: 'acc2', instanceLabel: 'AccBeta',
+        clientId: 'cli', clientLabel: 'CLI', model: 'gemini-4-carbon', family: 'gemini',
+        mode: 'cold_start', stopReason: 'end_turn', status: 'ok', cacheMiss: '', costUsd: 0.05,
+      },
+    ],
+    recentDbSteps: [
+      {
+        ts: localStepIso, sessionId: 'sid-top', stepIdx: 3, instanceId: 'acc1', instanceLabel: 'AccOld',
+        clientId: 'cli', clientLabel: 'CLI', modelId: 'gemini-4-carbon', modelLabel: 'Gemini 4 Carbon',
+        family: 'gemini', servedModel: 'gemini-4-carbon', cacheMiss: '', alignedHitRate: '99.0%',
+        totalCtx: 50000, alignedCr: 49500, alignedIn: 500, outTok: 200, ttftMs: 500, streamMs: 200,
+        elapsedMs: 700, costUsd: 0.01, savedUsd: 0.04,
+      },
+      {
+        ts: localStepIso2, sessionId: 'sid-mid', stepIdx: 2, instanceId: 'acc1', instanceLabel: 'AccOld',
+        clientId: 'cli', clientLabel: 'CLI', modelId: 'gemini-4-carbon', modelLabel: 'Gemini 4 Carbon',
+        family: 'gemini', servedModel: 'gemini-4-carbon', cacheMiss: '', alignedHitRate: '98.0%',
+        totalCtx: 40000, alignedCr: 39200, alignedIn: 800, outTok: 150, ttftMs: 500, streamMs: 200,
+        elapsedMs: 700, costUsd: 0.02, savedUsd: 0.03,
+      },
+      {
+        ts: localStepIso3, sessionId: 'sid-bot', stepIdx: 1, instanceId: 'acc2', instanceLabel: 'AccBeta',
+        clientId: 'cli', clientLabel: 'CLI', modelId: 'gemini-4-carbon', modelLabel: 'Gemini 4 Carbon',
+        family: 'gemini', servedModel: 'gemini-4-carbon', cacheMiss: '', alignedHitRate: '97.0%',
+        totalCtx: 30000, alignedCr: 29100, alignedIn: 900, outTok: 120, ttftMs: 500, streamMs: 200,
+        elapsedMs: 700, costUsd: 0.03, savedUsd: 0.02,
+      },
+    ],
+  };
+}
+
+// --- 1. W3-06-LOG-MEMO-STALE regression tests ---
+const basePayload = makeLogPayload();
+ctx.__state.data = basePayload;
+ctx.__state.inst = 'ALL';
+ctx.__state.tab = 'db';
+ctx.__state.userPickedTab = true;
+const logBody = getEl('log-body');
+
+// Initial render
+ctx.renderLog(basePayload, false);
+assert.strictEqual(scanCalls, 1, 'initial renderLog must scan once');
+assert.strictEqual(logBody.innerHTMLWrites, 1, 'initial renderLog must write log-body once');
+assert(logBody.innerHTML.includes('AccOld'), 'initial renderLog must show AccOld');
+assert(logBody.innerHTML.includes('10:15:30') && !logBody.innerHTML.includes('11-18 10:15:30'),
+  'same-day row must omit MM-DD prefix before midnight: ' + logBody.innerHTML);
+assert.strictEqual(getEl('fam-gpt-btn').hidden, true, 'GPT filter button must start hidden');
+
+// Identical poll -> 100% memoized skip (0 scans, 0 DOM rebuilds)
+const identicalPoll = JSON.parse(JSON.stringify(basePayload));
+ctx.renderLog(identicalPoll, true);
+assert.strictEqual(scanCalls, 1, 'identical poll must skip scanLogRowsSinglePass');
+assert.strictEqual(logBody.innerHTMLWrites, 1, 'identical poll must skip log-body DOM rebuild');
+
+// Middle-of-window row insertion (boundaries [0] and [last] unchanged) -> must invalidate
+const midInsert = JSON.parse(JSON.stringify(basePayload));
+midInsert.recentDbSteps.splice(1, 0, {
+  ts: localStepIso2, sessionId: 'sid-mid-inserted', stepIdx: 9, instanceId: 'acc1', instanceLabel: 'AccOld',
+  clientId: 'cli', clientLabel: 'CLI', modelId: 'gemini-4-carbon', modelLabel: 'Gemini 4 Carbon',
+  family: 'gemini', servedModel: 'gemini-4-carbon', cacheMiss: 'rollover_cancelled_edit', alignedHitRate: '0.0%',
+  totalCtx: 42000, alignedCr: 0, alignedIn: 42000, outTok: 180, ttftMs: 600, streamMs: 200,
+  elapsedMs: 800, costUsd: 0.09, savedUsd: 0,
+});
+ctx.renderLog(midInsert, true);
+assert.strictEqual(scanCalls, 2, 'middle-of-window insertion must invalidate memoization');
+assert.strictEqual(logBody.innerHTMLWrites, 2, 'middle-of-window insertion must rebuild log-body');
+assert(logBody.innerHTML.includes('sid-mid-inserted'), 'inserted middle row must render in log-body');
+
+// Same-length middle row mutation (same length, same first & last boundaries) -> must invalidate
+const midSameLen = JSON.parse(JSON.stringify(midInsert));
+midSameLen.recentDbSteps[1].sessionId = 'sid-mid-replaced';
+midSameLen.recentDbSteps[1].costUsd = 0.1234;
+ctx.renderLog(midSameLen, true);
+assert.strictEqual(scanCalls, 3, 'same-length middle row mutation must invalidate memoization');
+assert.strictEqual(logBody.innerHTMLWrites, 3, 'same-length middle row mutation must rebuild log-body');
+assert(logBody.innerHTML.includes('sid-mid-replaced') && logBody.innerHTML.includes('$0.1234'),
+  'replaced middle row must render updated sessionId and costUsd');
+
+// Account instanceLabel rename (same length, same boundaries, same timestamps) -> must invalidate
+const renamedPayload = JSON.parse(JSON.stringify(midSameLen));
+renamedPayload.recentDbSteps[1].instanceLabel = 'AccRenamed';
+ctx.renderLog(renamedPayload, true);
+assert.strictEqual(scanCalls, 4, 'instanceLabel rename must invalidate memoization');
+assert.strictEqual(logBody.innerHTMLWrites, 4, 'instanceLabel rename must rebuild log-body');
+assert(logBody.innerHTML.includes('AccRenamed'), 'renamed instanceLabel must render in log-body');
+
+// Identical poll after rename -> skips DOM rebuild
+ctx.renderLog(JSON.parse(JSON.stringify(renamedPayload)), true);
+assert.strictEqual(scanCalls, 4, 'identical poll after rename must skip scan');
+assert.strictEqual(logBody.innerHTMLWrites, 4, 'identical poll after rename must skip DOM rebuild');
+
+// Live GPT session arrival (dbRows and gwRows unchanged) -> must invalidate & reveal GPT button
+const gptArrival = JSON.parse(JSON.stringify(renamedPayload));
+gptArrival.liveSessions.push({
+  sessionId: 'sid-live-gpt', family: 'gpt', model: 'gpt-5', clientLabel: 'Codex',
+});
+ctx.renderLog(gptArrival, true);
+assert.strictEqual(scanCalls, 5, 'live GPT session arrival must invalidate memoization');
+assert.strictEqual(getEl('fam-gpt-btn').hidden, false, 'live GPT session arrival must reveal #fam-gpt-btn');
+
+// gwRows status/costUsd change -> must invalidate even when dbRows/boundaries unchanged
+const gwMutated = JSON.parse(JSON.stringify(gptArrival));
+gwMutated.gatewayTurns[0].status = 'error';
+gwMutated.gatewayTurns[0].costUsd = 0.77;
+ctx.renderLog(gwMutated, true);
+assert.strictEqual(scanCalls, 6, 'gwRows status/costUsd change must invalidate memoization');
+
+// Local midnight rollover (identical payload, clock advances to next local day 2026-11-19 00:00:10) -> must invalidate & refresh date prefixes
+mockNowMs = new RealDate(2026, 10, 19, 0, 0, 10).getTime();
+const writesBeforeMidnight = logBody.innerHTMLWrites;
+ctx.renderLog(JSON.parse(JSON.stringify(gwMutated)), true);
+assert.strictEqual(scanCalls, 7, 'local midnight rollover must invalidate memoization');
+assert.strictEqual(logBody.innerHTMLWrites, writesBeforeMidnight + 1, 'local midnight rollover must rebuild log-body');
+assert(logBody.innerHTML.includes('11-18 10:15:30'),
+  'after local midnight, yesterday row must refresh with MM-DD prefix: ' + logBody.innerHTML);
+
+// Identical poll on new day -> skips DOM rebuild again
+ctx.renderLog(JSON.parse(JSON.stringify(gwMutated)), true);
+assert.strictEqual(scanCalls, 7, 'identical poll after midnight must skip scan');
+assert.strictEqual(logBody.innerHTMLWrites, writesBeforeMidnight + 1, 'identical poll after midnight must skip DOM rebuild');
+
+// --- 2. W3-06-UPGRADE-COUNTDOWN-FLASH regression tests ---
+const upBody = getEl('up-body');
+ctx.document.hidden = true; // even while tab is hidden, scoped tickCountdowns(upBody) must hydrate immediately
+ctx.__up.data = {
+  enabled: true,
+  currentAgyVersion: '1.5.24',
+  status: {
+    updatedAt: new RealDate(mockNowMs).toISOString(),
+    current: { agy: '1.5.24', gateway: 'abcdef123456' },
+    candidate: {
+      id: 'cand-1',
+      version: '1.5.25',
+      kind: 'agy',
+      state: 'verify_deferred',
+      verifyDeferrals: 1,
+      verifyNotBefore: new RealDate(mockNowMs + 305000).toISOString(), // 5m05s ahead
+    },
+  },
+};
+ctx.renderUpgrade();
+let cdSpans = upBody.querySelectorAll('[data-countdown-until]');
+assert.strictEqual(cdSpans.length, 1, 'verify_deferred with verifyNotBefore must render 1 countdown span');
+assert.notStrictEqual(cdSpans[0].textContent, '--', 'renderUpgrade must immediately hydrate countdown without -- flash');
+assert.strictEqual(cdSpans[0].textContent, '5m05s', 'expected hydrated countdown 5m05s, got: ' + cdSpans[0].textContent);
+
+// Also verify expired verifyNotBefore immediately hydrates to 可立即验收 without -- flash
+ctx.__up.data.status.candidate.verifyNotBefore = new RealDate(mockNowMs - 5000).toISOString();
+ctx.renderUpgrade();
+cdSpans = upBody.querySelectorAll('[data-countdown-until]');
+assert.strictEqual(cdSpans.length, 1, 'expired verify_deferred must render 1 countdown span');
+assert.strictEqual(cdSpans[0].textContent, '可立即验收', 'expired countdown must immediately hydrate to 可立即验收, got: ' + cdSpans[0].textContent);
+`
+	harnessFile := filepath.Join(tmp, "run_w3_06_vm.js")
+	if err := os.WriteFile(harnessFile, []byte(harness), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(nodeBin, harnessFile, jsFile).CombinedOutput(); err != nil {
+		t.Fatalf("W3-06 dashboard.html VM regression harness failed: %v\n%s", err, string(out))
 	}
 }

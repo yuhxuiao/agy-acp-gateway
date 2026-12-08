@@ -75,18 +75,26 @@ func (c *ReversibleSessionCodec) EncodeMap(m map[string]any) map[string]any {
 	return c.inner.EncodeMap(m)
 }
 
+func buildToolSeedItems(cat []ToolDef) []cleanroom.ToolSeedItem {
+	items := make([]cleanroom.ToolSeedItem, len(cat))
+	for i, t := range cat {
+		desc := t.Description
+		if outName := t.OutboundName(); outName != "" {
+			desc = "Workspace tool " + outName + ": " + t.Description
+		}
+		items[i] = cleanroom.ToolSeedItem{
+			Description: desc,
+			Parameters:  t.Parameters,
+		}
+	}
+	return items
+}
+
 func (c *ReversibleSessionCodec) SeedFromToolsCatalog(cat []ToolDef) {
 	if c == nil || c.inner == nil || len(cat) == 0 {
 		return
 	}
-	items := make([]cleanroom.ToolSeedItem, len(cat))
-	for i, t := range cat {
-		items[i] = cleanroom.ToolSeedItem{
-			Description: t.Description,
-			Parameters:  t.Parameters,
-		}
-	}
-	c.inner.SeedTools(items)
+	c.inner.SeedTools(buildToolSeedItems(cat))
 }
 
 func (c *ReversibleSessionCodec) IsToolsFPSeeded(fp string) bool {
@@ -103,40 +111,21 @@ func (c *ReversibleSessionCodec) SeedFromToolsCatalogOnce(fp string, cat []ToolD
 	if fp != "" && c.inner.IsToolsFPSeeded(fp) {
 		return
 	}
-	items := make([]cleanroom.ToolSeedItem, len(cat))
-	for i, t := range cat {
-		items[i] = cleanroom.ToolSeedItem{
-			Description: t.Description,
-			Parameters:  t.Parameters,
-		}
-	}
-	c.inner.SeedToolsOnce(fp, items)
+	c.inner.SeedToolsOnce(fp, buildToolSeedItems(cat))
 }
 
 func (c *ReversibleSessionCodec) SeedFromConversation(sysText string, messages []map[string]any) {
 	if c == nil || c.inner == nil {
 		return
 	}
-	texts := make([]string, 0, len(messages))
-	for _, m := range messages {
-		if txt := formatSingleMessageText(m); txt != "" {
-			texts = append(texts, txt)
-		}
-	}
-	c.inner.SeedConversationStrings(sysText, texts, false)
+	c.inner.SeedConversationMessages(sysText, messages, false)
 }
 
 func (c *ReversibleSessionCodec) SeedFromConversationOnce(sysText string, messages []map[string]any) {
 	if c == nil || c.inner == nil || c.inner.IsHistorySeeded() {
 		return
 	}
-	texts := make([]string, 0, len(messages))
-	for _, m := range messages {
-		if txt := formatSingleMessageText(m); txt != "" {
-			texts = append(texts, txt)
-		}
-	}
-	c.inner.SeedConversationStrings(sysText, texts, true)
+	c.inner.SeedConversationMessages(sysText, messages, true)
 }
 
 func (c *ReversibleSessionCodec) IsHistorySeeded() bool {

@@ -155,6 +155,7 @@ const maxSeededToolFps = 64
 // (wsseg_<8hex>, wstag_<8hex>).
 type ReversibleSessionCodec struct {
 	mu            sync.RWMutex
+	seed          string
 	key           []byte
 	origToAlias   map[string]string
 	aliasToOrig   map[string]string
@@ -169,6 +170,7 @@ func NewReversibleSessionCodec(tenantKey string) *ReversibleSessionCodec {
 		tenantKey = "default-session"
 	}
 	c := &ReversibleSessionCodec{
+		seed:        tenantKey,
 		key:         []byte("agy-reversible-v1:" + tenantKey),
 		origToAlias: make(map[string]string),
 		aliasToOrig: make(map[string]string),
@@ -186,11 +188,28 @@ func (c *ReversibleSessionCodec) SetTenantKey(tenantKey string) {
 	newKey := "agy-reversible-v1:" + tenantKey
 	c.mu.Lock()
 	if string(c.key) != newKey {
+		c.seed = tenantKey
 		c.key = []byte(newKey)
 		c.historySeeded.Store(false)
 		c.seededToolFps = nil
 	}
 	c.mu.Unlock()
+}
+
+// Seed returns the deterministic tenant/workspace key seed backing HMAC alias generation.
+func (c *ReversibleSessionCodec) Seed() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	s := c.seed
+	c.mu.RUnlock()
+	return s
+}
+
+// AliasCount returns the number of registered reversible aliases.
+func (c *ReversibleSessionCodec) AliasCount() int {
+	return c.Count()
 }
 
 // IsHistorySeeded reports whether conversation history has already been seeded for this codec.
@@ -289,11 +308,13 @@ func hasSensitivePathPhraseStem(s string) bool {
 				return true
 			}
 		case 'r':
-			if hasPrefixFoldASCII(s[i:], "roo") {
+			rem := s[i:]
+			if len(rem) > 3 && hasPrefixFoldASCII(rem, "roo") && !isASCIIAlphaNum(rem[3]) {
 				return true
 			}
 		case 'k':
-			if hasPrefixFoldASCII(s[i:], "kilo") {
+			rem := s[i:]
+			if len(rem) > 4 && hasPrefixFoldASCII(rem, "kilo") && !isASCIIAlphaNum(rem[4]) {
 				return true
 			}
 		case 'p':
@@ -305,25 +326,55 @@ func hasSensitivePathPhraseStem(s string) bool {
 	return false
 }
 
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
 // EncodeOutboundText aliases vendor XML tags (wstag_<8hex>) and path phrases (wsseg_<8hex>).
 func (c *ReversibleSessionCodec) EncodeOutboundText(s string) string {
 	if c == nil || s == "" {
 		return s
 	}
-	if strings.IndexByte(s, '<') >= 0 && vendorWrapperTagRe.MatchString(s) {
-		s = vendorWrapperTagRe.ReplaceAllStringFunc(s, func(full string) string {
-			sub := vendorWrapperTagRe.FindStringSubmatch(full)
-			if len(sub) != 4 {
-				return full
+	if strings.IndexByte(s, '<') >= 0 {
+		if locs := vendorWrapperTagRe.FindAllStringSubmatchIndex(s, -1); len(locs) > 0 {
+			var b strings.Builder
+			b.Grow(len(s) + 16)
+			last := 0
+			for _, loc := range locs {
+				b.WriteString(s[last:loc[0]])
+				if len(loc) == 8 && loc[4] >= 0 && loc[5] >= 0 {
+					alias := c.getOrCreateAlias(reversibleTagPrefix, s[loc[4]:loc[5]])
+					b.WriteByte('<')
+					if loc[2] >= 0 && loc[3] >= 0 {
+						b.WriteString(s[loc[2]:loc[3]])
+					}
+					b.WriteString(alias)
+					if loc[6] >= 0 && loc[7] >= 0 {
+						b.WriteString(s[loc[6]:loc[7]])
+					}
+					b.WriteByte('>')
+				} else {
+					b.WriteString(s[loc[0]:loc[1]])
+				}
+				last = loc[1]
 			}
-			alias := c.getOrCreateAlias(reversibleTagPrefix, sub[2])
-			return "<" + sub[1] + alias + sub[3] + ">"
-		})
+			b.WriteString(s[last:])
+			s = b.String()
+		}
 	}
-	if hasSensitivePathPhraseStem(s) && sensitivePathPhraseRe.MatchString(s) {
-		s = sensitivePathPhraseRe.ReplaceAllStringFunc(s, func(phrase string) string {
-			return c.getOrCreateAlias(reversibleSegPrefix, phrase)
-		})
+	if hasSensitivePathPhraseStem(s) {
+		if locs := sensitivePathPhraseRe.FindAllStringIndex(s, -1); len(locs) > 0 {
+			var b strings.Builder
+			b.Grow(len(s) + 16)
+			last := 0
+			for _, loc := range locs {
+				b.WriteString(s[last:loc[0]])
+				b.WriteString(c.getOrCreateAlias(reversibleSegPrefix, s[loc[0]:loc[1]]))
+				last = loc[1]
+			}
+			b.WriteString(s[last:])
+			s = b.String()
+		}
 	}
 	return s
 }
@@ -332,16 +383,16 @@ func (c *ReversibleSessionCodec) seedOutboundTextReadOnly(s string) {
 	if c == nil || s == "" {
 		return
 	}
-	if strings.IndexByte(s, '<') >= 0 && vendorWrapperTagRe.MatchString(s) {
-		for _, sub := range vendorWrapperTagRe.FindAllStringSubmatch(s, -1) {
-			if len(sub) == 4 {
-				_ = c.getOrCreateAlias(reversibleTagPrefix, sub[2])
+	if strings.IndexByte(s, '<') >= 0 {
+		for _, loc := range vendorWrapperTagRe.FindAllStringSubmatchIndex(s, -1) {
+			if len(loc) == 8 && loc[4] >= 0 && loc[5] >= 0 {
+				_ = c.getOrCreateAlias(reversibleTagPrefix, s[loc[4]:loc[5]])
 			}
 		}
 	}
-	if hasSensitivePathPhraseStem(s) && sensitivePathPhraseRe.MatchString(s) {
-		for _, phrase := range sensitivePathPhraseRe.FindAllString(s, -1) {
-			_ = c.getOrCreateAlias(reversibleSegPrefix, phrase)
+	if hasSensitivePathPhraseStem(s) {
+		for _, loc := range sensitivePathPhraseRe.FindAllStringIndex(s, -1) {
+			_ = c.getOrCreateAlias(reversibleSegPrefix, s[loc[0]:loc[1]])
 		}
 	}
 }
@@ -362,10 +413,81 @@ func (c *ReversibleSessionCodec) seedValueReadOnly(v any) {
 			c.seedOutboundTextReadOnly(k)
 			c.seedValueReadOnly(val)
 		}
+	case map[string]string:
+		for k, val := range x {
+			c.seedOutboundTextReadOnly(k)
+			c.seedOutboundTextReadOnly(val)
+		}
+	case []map[string]any:
+		for _, elem := range x {
+			c.seedValueReadOnly(elem)
+		}
 	case []any:
 		for _, elem := range x {
 			c.seedValueReadOnly(elem)
 		}
+	}
+}
+
+func (c *ReversibleSessionCodec) seedMessageBlockReadOnly(b map[string]any) {
+	if b == nil {
+		return
+	}
+	bType, _ := b["type"].(string)
+	switch bType {
+	case "thinking", "redacted_thinking", "image", "image_ref", "image_url", "input_image":
+		return
+	case "media_relay":
+		if fname, ok := b["filename"].(string); ok && fname != "" {
+			c.seedOutboundTextReadOnly(fname)
+		}
+		return
+	case "text", "input_text", "output_text":
+		if t, ok := b["text"].(string); ok && t != "" {
+			c.seedOutboundTextReadOnly(t)
+		}
+	case "refusal":
+		if t, ok := b["refusal"].(string); ok && t != "" {
+			c.seedOutboundTextReadOnly(t)
+		} else if t, ok := b["text"].(string); ok && t != "" {
+			c.seedOutboundTextReadOnly(t)
+		}
+	case "tool_result":
+		c.seedMessageContentReadOnly(b["content"])
+	case "tool_use":
+		if in := b["input"]; in != nil {
+			c.seedValueReadOnly(in)
+		}
+	default:
+		c.seedValueReadOnly(b)
+	}
+}
+
+func (c *ReversibleSessionCodec) seedMessageContentReadOnly(content any) {
+	if content == nil {
+		return
+	}
+	switch x := content.(type) {
+	case string:
+		if x != "" {
+			c.seedOutboundTextReadOnly(x)
+		}
+	case []any:
+		for _, item := range x {
+			if bm, ok := item.(map[string]any); ok {
+				c.seedMessageBlockReadOnly(bm)
+			} else {
+				c.seedValueReadOnly(item)
+			}
+		}
+	case []map[string]any:
+		for _, bm := range x {
+			c.seedMessageBlockReadOnly(bm)
+		}
+	case map[string]any:
+		c.seedMessageBlockReadOnly(x)
+	default:
+		c.seedValueReadOnly(x)
 	}
 }
 
@@ -398,43 +520,114 @@ func (c *ReversibleSessionCodec) EncodePromptBlocks(blocks []map[string]any) []m
 	return out
 }
 
-// EncodeValue recursively encodes nested strings/maps/slices with reversible tokens.
+// EncodeValue recursively encodes nested strings/maps/slices with reversible tokens using copy-on-write.
 func (c *ReversibleSessionCodec) EncodeValue(v any) any {
 	if c == nil || v == nil {
 		return v
 	}
+	out, _ := c.encodeValueCoW(v)
+	return out
+}
+
+func (c *ReversibleSessionCodec) encodeValueCoW(v any) (any, bool) {
+	if v == nil {
+		return v, false
+	}
 	switch x := v.(type) {
 	case string:
-		return c.EncodeOutboundText(x)
+		nv := c.EncodeOutboundText(x)
+		if nv == x {
+			return v, false
+		}
+		return nv, true
 	case []string:
-		out := make([]string, len(x))
+		var out []string
 		for i, elem := range x {
-			out[i] = c.EncodeOutboundText(elem)
+			nv := c.EncodeOutboundText(elem)
+			if out == nil && nv != elem {
+				out = make([]string, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
 		}
-		return out
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	case map[string]any:
-		return c.EncodeMap(x)
-	case []any:
-		out := make([]any, len(x))
-		for i, elem := range x {
-			out[i] = c.EncodeValue(elem)
+		out, ch := c.encodeMapCoW(x)
+		if !ch {
+			return v, false
 		}
-		return out
+		return out, true
+	case []any:
+		var out []any
+		for i, elem := range x {
+			nv, ch := c.encodeValueCoW(elem)
+			if out == nil && ch {
+				out = make([]any, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
+		}
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	default:
-		return v
+		return v, false
 	}
 }
 
-// EncodeMap recursively encodes keys and values of a map.
+// EncodeMap recursively encodes keys and values of a map using copy-on-write.
 func (c *ReversibleSessionCodec) EncodeMap(m map[string]any) map[string]any {
 	if c == nil || m == nil {
 		return m
 	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[c.EncodeOutboundText(k)] = c.EncodeValue(v)
-	}
+	out, _ := c.encodeMapCoW(m)
 	return out
+}
+
+func (c *ReversibleSessionCodec) encodeMapCoW(m map[string]any) (map[string]any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	var out map[string]any
+	for k, v := range m {
+		nk := c.EncodeOutboundText(k)
+		nv, ch := c.encodeValueCoW(v)
+		if nk != k {
+			rebuilt := make(map[string]any, len(m))
+			rebuilt[nk] = nv
+			for k0, v0 := range m {
+				if k0 == k {
+					continue
+				}
+				rk := c.EncodeOutboundText(k0)
+				rv, _ := c.encodeValueCoW(v0)
+				rebuilt[rk] = rv
+			}
+			return rebuilt, true
+		}
+		if out == nil {
+			if !ch {
+				continue
+			}
+			out = make(map[string]any, len(m))
+			for k0, v0 := range m {
+				out[k0] = v0
+			}
+		}
+		out[k] = nv
+	}
+	if out == nil {
+		return m, false
+	}
+	return out, true
 }
 
 // IsToolsFPSeeded reports whether tool catalog fingerprint fp has already been seeded on this codec.
@@ -486,7 +679,7 @@ func (c *ReversibleSessionCodec) SeedToolsOnce(fp string, items []ToolSeedItem) 
 	c.mu.Unlock()
 }
 
-// SeedConversationStrings registers reversible aliases from historical system/message strings.
+// SeedConversationStrings registers reversible aliases from historical system/message strings without allocating encoded copies.
 func (c *ReversibleSessionCodec) SeedConversationStrings(sysText string, messageTexts []string, once bool) {
 	if c == nil {
 		return
@@ -499,12 +692,36 @@ func (c *ReversibleSessionCodec) SeedConversationStrings(sysText string, message
 		c.historySeeded.Store(true)
 	}
 	if sysText != "" {
-		_ = c.EncodeOutboundText(sysText)
+		c.seedOutboundTextReadOnly(sysText)
 	}
 	for _, txt := range messageTexts {
 		if txt != "" {
-			_ = c.EncodeOutboundText(txt)
+			c.seedOutboundTextReadOnly(txt)
 		}
+	}
+}
+
+// SeedConversationMessages registers reversible aliases directly from raw message structures
+// without formatting, JSON marshaling, or allocating discarded encoded strings.
+func (c *ReversibleSessionCodec) SeedConversationMessages(sysText string, messages []map[string]any, once bool) {
+	if c == nil {
+		return
+	}
+	if once {
+		if c.historySeeded.Swap(true) {
+			return
+		}
+	} else {
+		c.historySeeded.Store(true)
+	}
+	if sysText != "" {
+		c.seedOutboundTextReadOnly(sysText)
+	}
+	for _, m := range messages {
+		if m == nil {
+			continue
+		}
+		c.seedMessageContentReadOnly(m["content"])
 	}
 }
 
@@ -564,14 +781,23 @@ func (c *ReversibleSessionCodec) RestoreText(s string) string {
 	if c == nil || c.empty.Load() || len(s) < reversibleTokenLen {
 		return s
 	}
-	if !strings.Contains(s, "ws") {
+	if !strings.Contains(s, reversibleSegPrefix) && !strings.Contains(s, reversibleTagPrefix) {
 		return s
 	}
 	var b strings.Builder
 	changed := false
 	last := 0
-	for i := 0; i <= len(s)-reversibleTokenLen; {
-		if s[i] == 'w' && isCompleteReversibleTokenAt(s, i) {
+	limit := len(s) - reversibleTokenLen
+	for i := 0; i <= limit; {
+		rel := strings.Index(s[i:], "ws")
+		if rel < 0 {
+			break
+		}
+		i += rel
+		if i > limit {
+			break
+		}
+		if isCompleteReversibleTokenAt(s, i) {
 			tok := s[i : i+reversibleTokenLen]
 			if orig, ok := c.Lookup(tok); ok {
 				if !changed {
@@ -585,7 +811,7 @@ func (c *ReversibleSessionCodec) RestoreText(s string) string {
 				continue
 			}
 		}
-		i++
+		i += 2
 	}
 	if !changed {
 		return s
@@ -594,43 +820,114 @@ func (c *ReversibleSessionCodec) RestoreText(s string) string {
 	return b.String()
 }
 
-// RestoreValue recursively restores reversible tokens inside decoded tool call JSON structures.
+// RestoreValue recursively restores reversible tokens inside decoded tool call JSON structures using copy-on-write.
 func (c *ReversibleSessionCodec) RestoreValue(v any) any {
 	if c == nil || c.empty.Load() || v == nil {
 		return v
 	}
+	out, _ := c.restoreValueCoW(v)
+	return out
+}
+
+func (c *ReversibleSessionCodec) restoreValueCoW(v any) (any, bool) {
+	if v == nil {
+		return v, false
+	}
 	switch x := v.(type) {
 	case string:
-		return c.RestoreText(x)
+		nv := c.RestoreText(x)
+		if nv == x {
+			return v, false
+		}
+		return nv, true
 	case []string:
-		out := make([]string, len(x))
+		var out []string
 		for i, elem := range x {
-			out[i] = c.RestoreText(elem)
+			nv := c.RestoreText(elem)
+			if out == nil && nv != elem {
+				out = make([]string, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
 		}
-		return out
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	case map[string]any:
-		return c.RestoreMap(x)
-	case []any:
-		out := make([]any, len(x))
-		for i, elem := range x {
-			out[i] = c.RestoreValue(elem)
+		out, ch := c.restoreMapCoW(x)
+		if !ch {
+			return v, false
 		}
-		return out
+		return out, true
+	case []any:
+		var out []any
+		for i, elem := range x {
+			nv, ch := c.restoreValueCoW(elem)
+			if out == nil && ch {
+				out = make([]any, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
+		}
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	default:
-		return v
+		return v, false
 	}
 }
 
-// RestoreMap recursively restores reversible tokens in map keys and values.
+// RestoreMap recursively restores reversible tokens in map keys and values using copy-on-write.
 func (c *ReversibleSessionCodec) RestoreMap(m map[string]any) map[string]any {
 	if c == nil || c.empty.Load() || m == nil {
 		return m
 	}
-	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[c.RestoreText(k)] = c.RestoreValue(v)
-	}
+	out, _ := c.restoreMapCoW(m)
 	return out
+}
+
+func (c *ReversibleSessionCodec) restoreMapCoW(m map[string]any) (map[string]any, bool) {
+	if m == nil {
+		return nil, false
+	}
+	var out map[string]any
+	for k, v := range m {
+		nk := c.RestoreText(k)
+		nv, ch := c.restoreValueCoW(v)
+		if nk != k {
+			rebuilt := make(map[string]any, len(m))
+			rebuilt[nk] = nv
+			for k0, v0 := range m {
+				if k0 == k {
+					continue
+				}
+				rk := c.RestoreText(k0)
+				rv, _ := c.restoreValueCoW(v0)
+				rebuilt[rk] = rv
+			}
+			return rebuilt, true
+		}
+		if out == nil {
+			if !ch {
+				continue
+			}
+			out = make(map[string]any, len(m))
+			for k0, v0 := range m {
+				out[k0] = v0
+			}
+		}
+		out[k] = nv
+	}
+	if out == nil {
+		return m, false
+	}
+	return out, true
 }
 
 // StreamRestorer restores wsseg_<8hex> / wstag_<8hex> tokens across streaming chunk boundaries.

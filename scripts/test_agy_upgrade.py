@@ -1600,5 +1600,160 @@ class UpgradeGateTests(unittest.TestCase):
             self.assertEqual(snap["official"]["agent_mode"], "default")
             self.assertFalse(snap["official"]["blocked"])
 
+    def test_prod_upgrader_cgroup_bounds_stage_cleanup_and_compose_limits(self):
+        import importlib.util
+        import types
+
+        repo_root = Path(__file__).resolve().parents[1]
+        upgrader_path = repo_root / "deploy" / "prod-upgrader" / "agy_prod_upgrader.py"
+        spec = importlib.util.spec_from_file_location("agy_prod_upgrader_bounds_test", upgrader_path)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. patch_g2 unlinks stage/agy-official immediately after patching succeeds
+        stage_ok = self.root / "stage-g2-unlink"
+        stage_ok.mkdir()
+        (stage_ok / "agy-official").write_bytes(b"official-bin-payload")
+        with patch.object(mod, "run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")):
+            mod.patch_g2(stage_ok)
+        self.assertTrue((stage_ok / "agy-acp-900k").is_file())
+        self.assertFalse((stage_ok / "agy-official").exists())
+
+        # 2. G4 test_container applies 768m memory+swap, 1.0 CPU, 1 live worker, 128MiB GOMEMLIMIT
+        fake_root = self.root / "prod-bounds"
+        fake_data = fake_root / "data"
+        tok = fake_data / ".gemini/antigravity-cli/antigravity-oauth-token"
+        tok.parent.mkdir(parents=True)
+        tok.write_text('{"token":{"access_token":"tok"}}', encoding="utf-8")
+        stage_ctr = self.root / "stage-ctr-bounds"
+        stage_ctr.mkdir()
+        cand_bin = stage_ctr / "agy-acp-900k"
+        cand_bin.write_bytes(b"bin")
+        seen_cmds = []
+
+        def fake_run(cmd, **kw):
+            seen_cmds.append([str(c) for c in cmd])
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        class OkResp:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(mod, "ROOT", fake_root), \
+                patch.object(mod, "DATA", fake_data), \
+                patch.object(mod, "TOKEN", tok), \
+                patch.object(mod, "run", side_effect=fake_run), \
+                patch.object(mod, "_detect_candidate_agy_version", return_value="1.5.16"), \
+                patch.object(mod.urllib.request, "urlopen", return_value=OkResp()):
+            with mod.test_container(cand_bin, stage_ctr, (tok, "")):
+                pass
+        docker_runs = [c for c in seen_cmds if c[:2] == ["docker", "run"]]
+        self.assertEqual(len(docker_runs), 1)
+        dcmd = docker_runs[0]
+        self.assertEqual(dcmd[dcmd.index("--memory") + 1], "768m")
+        self.assertEqual(dcmd[dcmd.index("--memory-swap") + 1], "768m")
+        self.assertEqual(dcmd[dcmd.index("--cpus") + 1], "1.0")
+        self.assertIn("AGY_MAX_LIVE_WORKERS=1", dcmd)
+        self.assertIn("GOMEMLIMIT=128MiB", dcmd)
+
+        # 3. systemd upgrader check unit enforces MemoryHigh/MemoryMax/CPUQuota/IOSchedulingClass
+        svc = (repo_root / "deploy/prod-upgrader/systemd/agy-upgrader-check.service").read_text(encoding="utf-8")
+        for line in ("MemoryHigh=900M", "MemoryMax=1200M", "CPUQuota=80%", "IOSchedulingClass=idle"):
+            self.assertIn(line, svc)
+
+        # 4. docker-compose.yml sets mem_limit/memswap_limit/mem_swappiness and auto-scaled worker defaults
+        compose = (repo_root / "deploy/docker-compose.yml").read_text(encoding="utf-8")
+        for expected in (
+            "mem_limit: ${AGY_MEM_LIMIT:-6144m}",
+            "memswap_limit: ${AGY_MEM_LIMIT:-6144m}",
+            "mem_swappiness: 0",
+            'AGY_MAX_LIVE_WORKERS: "${AGY_MAX_LIVE_WORKERS:-14}"',
+            'AGY_GLOBAL_IDLE_TARGET: "${AGY_GLOBAL_IDLE_TARGET:-0}"',
+        ):
+            self.assertIn(expected, compose)
+        self.assertNotIn('AGY_IDLE_WORKER_TTL_SEC: "${AGY_IDLE_WORKER_TTL_SEC:-180}"', compose)
+
+    def test_w3_06_dashboard_dom_stabilization_style_and_js_syntax(self):
+        import re
+        import shutil
+
+        repo_root = Path(__file__).resolve().parent.parent
+        html_path = repo_root / "go-gateway" / "webui" / "dashboard.html"
+        html = html_path.read_text(encoding="utf-8")
+
+        # 1. Strict UI style red line: 0 em-dash, 0 en-dash, 0 emoji
+        self.assertEqual(html.count("—"), 0, "dashboard.html must contain 0 em-dashes (U+2014)")
+        self.assertEqual(html.count("–"), 0, "dashboard.html must contain 0 en-dashes (U+2013)")
+        emoji_re = re.compile(r"[\U0001F300-\U0001F9FF\U0001FA00-\U0001FAFF☀-⛿✀-➿️]")
+        self.assertEqual(emoji_re.findall(html), [], "dashboard.html must contain 0 emojis")
+
+        # 2. Valid inline JS syntax via node --check when available
+        scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+        self.assertGreaterEqual(len(scripts), 1)
+        if shutil.which("node"):
+            for sc in scripts:
+                tmp_js = self.root / "dashboard_check.js"
+                tmp_js.write_text(sc, encoding="utf-8")
+                res = subprocess.run(["node", "--check", str(tmp_js)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+        # 3. W3-06 stabilization invariants
+        self.assertIn("if (el.querySelector('[data-countdown-until]')) tickCountdowns(el);", html)
+        self.assertIn("if (state.quotaCollapsed) return;", html)
+        self.assertIn("if (!state.quotaCollapsed && !isMultiAll) {", html)
+        self.assertIn("function scanLogRowsSinglePass(", html)
+        self.assertIn("if (renderSig === lastLogRenderSig) return;", html)
+        self.assertIn("sessionFallbackUntilMap", html)
+        self.assertIn("await loadAccounts({ includeKeys: true });", html)
+        # Startup block must NOT eagerly invoke loadAccounts()
+        tail_boot = html[html.index("hydrateIcons();"):]
+        self.assertNotIn("loadAccounts()", tail_boot)
+
+    def test_w3_08_gw_sh_log_rotation_and_proc_stat_zombie_check(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        gw_sh = repo_root / "scripts" / "gw.sh"
+        src = gw_sh.read_text(encoding="utf-8")
+
+        res = subprocess.run(["bash", "-n", str(gw_sh)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # Direct /proc/$pid/stat read in is_zombie() and no ps -o stat= inside stop_one()
+        self.assertIn('if [[ -r "/proc/$pid/stat" ]]; then', src)
+        stop_one_block = src[src.index("stop_one() {"):src.index("stop() {")]
+        self.assertNotIn("ps -o stat=", stop_one_block)
+        self.assertIn("rotate_out_log", src)
+
+        # Functional test of rotate_out_log() at >= 10 MiB threshold
+        log_dir = self.root / "gw-logs"
+        log_dir.mkdir()
+        out_log = log_dir / "go-gateway.out"
+        with out_log.open("wb") as f:
+            f.truncate(10 * 1024 * 1024 + 64)
+        rot_fn = src[src.index("rotate_out_log() {"):src.index("owned_pid() {")]
+        r1 = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f"{rot_fn}\nrotate_out_log \"$1\"", "bash", str(out_log)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r1.returncode, 0, r1.stderr)
+        self.assertFalse(out_log.exists())
+        self.assertTrue((log_dir / "go-gateway.out.1").is_file())
+        self.assertEqual((log_dir / "go-gateway.out.1").stat().st_size, 10 * 1024 * 1024 + 64)
+
+        # Second rotation shifts .1 -> .2 and new -> .1
+        with out_log.open("wb") as f:
+            f.truncate(10 * 1024 * 1024 + 128)
+        r2 = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f"{rot_fn}\nrotate_out_log \"$1\"", "bash", str(out_log)],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertEqual((log_dir / "go-gateway.out.1").stat().st_size, 10 * 1024 * 1024 + 128)
+        self.assertEqual((log_dir / "go-gateway.out.2").stat().st_size, 10 * 1024 * 1024 + 64)
+
 if __name__ == "__main__":
     unittest.main()

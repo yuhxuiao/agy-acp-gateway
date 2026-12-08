@@ -2,13 +2,12 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
+	"hash/maphash"
 	"io"
 	"math"
 	"net/http"
@@ -702,38 +701,85 @@ func isThinkingBlockMap(m map[string]any) bool {
 	return t == "thinking" || t == "redacted_thinking"
 }
 
-type canonicalFpWriter struct {
-	h      hash.Hash
+type lazyReqFpKey struct{}
+
+// withLazyRequestFingerprint attaches a lazily evaluated ephemeral request fingerprint
+// provider to ctx so uncontended turns skip hashing unless soft-detach or coalesce handoff needs it.
+func withLazyRequestFingerprint(ctx context.Context, fn func() string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, lazyReqFpKey{}, fn)
+}
+
+func hasLazyRequestFingerprint(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	fn, _ := ctx.Value(lazyReqFpKey{}).(func() string)
+	return fn != nil
+}
+
+// resolveRequestFingerprintFromContext returns an eager request fingerprint when present,
+// otherwise evaluates any lazy request fingerprint provider attached to ctx.
+func resolveRequestFingerprintFromContext(ctx context.Context) string {
+	if fp := requestFingerprintFromContext(ctx); fp != "" {
+		return fp
+	}
+	if ctx == nil {
+		return ""
+	}
+	if fn, _ := ctx.Value(lazyReqFpKey{}).(func() string); fn != nil {
+		return fn()
+	}
+	return ""
+}
+
+var (
+	ephemeralFpSeed1 = maphash.MakeSeed()
+	ephemeralFpSeed2 = maphash.MakeSeed()
+)
+
+// ephemeralFpWriter hashes canonical request/message structures into a 128-bit
+// process-seeded hex digest (32 hex chars) using dual-seed hash/maphash and zero-copy
+// WriteString. STRICTLY for ephemeral in-memory per-process keys (reqFp, cancelledHistoryFp);
+// NEVER use for SQLite-persisted history_fp (computeFirstUserFingerprint) or tool_fp.
+type ephemeralFpWriter struct {
+	h1     maphash.Hash
+	h2     maphash.Hash
 	hdr    [9]byte
 	numBuf [64]byte
-	strBuf [512]byte
 }
 
-func newCanonicalFpWriter() *canonicalFpWriter {
-	return &canonicalFpWriter{h: sha256.New()}
+func (cw *ephemeralFpWriter) init() {
+	cw.h1.SetSeed(ephemeralFpSeed1)
+	cw.h2.SetSeed(ephemeralFpSeed2)
 }
 
-func (cw *canonicalFpWriter) writeByte(b byte) {
-	cw.hdr[0] = b
-	_, _ = cw.h.Write(cw.hdr[:1])
+func (cw *ephemeralFpWriter) writeByte(b byte) {
+	_ = cw.h1.WriteByte(b)
+	_ = cw.h2.WriteByte(b)
 }
 
-func (cw *canonicalFpWriter) writeString(tag byte, s string) {
+func (cw *ephemeralFpWriter) writeString(tag byte, s string) {
 	cw.hdr[0] = tag
 	binary.LittleEndian.PutUint64(cw.hdr[1:], uint64(len(s)))
-	_, _ = cw.h.Write(cw.hdr[:])
-	for off := 0; off < len(s); {
-		n := copy(cw.strBuf[:], s[off:])
-		_, _ = cw.h.Write(cw.strBuf[:n])
-		off += n
-	}
+	_, _ = cw.h1.Write(cw.hdr[:])
+	_, _ = cw.h2.Write(cw.hdr[:])
+	_, _ = cw.h1.WriteString(s)
+	_, _ = cw.h2.WriteString(s)
 }
 
-func (cw *canonicalFpWriter) writeBytes(tag byte, b []byte) {
+func (cw *ephemeralFpWriter) writeBytes(tag byte, b []byte) {
 	cw.hdr[0] = tag
 	binary.LittleEndian.PutUint64(cw.hdr[1:], uint64(len(b)))
-	_, _ = cw.h.Write(cw.hdr[:])
-	_, _ = cw.h.Write(b)
+	_, _ = cw.h1.Write(cw.hdr[:])
+	_, _ = cw.h2.Write(cw.hdr[:])
+	_, _ = cw.h1.Write(b)
+	_, _ = cw.h2.Write(b)
 }
 
 func normalizeHistoryFpString(s string) string {
@@ -747,7 +793,7 @@ func normalizeHistoryFpString(s string) string {
 	return s
 }
 
-func (cw *canonicalFpWriter) writeValue(v any, filterVolatile, normalizeHistory bool) {
+func (cw *ephemeralFpWriter) writeValue(v any, filterVolatile, normalizeHistory bool) {
 	switch x := v.(type) {
 	case nil:
 		cw.writeByte('N')
@@ -866,16 +912,19 @@ func (cw *canonicalFpWriter) writeValue(v any, filterVolatile, normalizeHistory 
 		}
 		cw.writeByte(']')
 	default:
-		cw.writeByte('J')
-		enc := json.NewEncoder(cw.h)
-		enc.SetEscapeHTML(false)
-		_ = enc.Encode(v)
+		if b, err := json.Marshal(v); err == nil {
+			cw.writeBytes('J', b)
+		} else {
+			cw.writeByte('J')
+		}
 	}
 }
 
-func (cw *canonicalFpWriter) sumHex() string {
-	var sum [sha256.Size]byte
-	return hex.EncodeToString(cw.h.Sum(sum[:0]))
+func (cw *ephemeralFpWriter) sumHex() string {
+	var sum [16]byte
+	binary.BigEndian.PutUint64(sum[:8], cw.h1.Sum64())
+	binary.BigEndian.PutUint64(sum[8:], cw.h2.Sum64())
+	return hex.EncodeToString(sum[:])
 }
 
 func computeTurnRequestFingerprint(modelID, tier, sysText string, tools []ToolDef, messages []map[string]any) string {
@@ -896,7 +945,8 @@ func computeTurnRequestFingerprintPrecomputed(modelID, tier, cwd string, toolDig
 }
 
 func computeTurnRequestFingerprintPrecomputedClean(modelID, tier, cwd string, toolDigests []string, cleanMsgs []map[string]any, directiveToken string) string {
-	cw := newCanonicalFpWriter()
+	var cw ephemeralFpWriter
+	cw.init()
 	cw.writeString('M', modelID)
 	cw.writeString('T', tier)
 	cw.writeString('C', cwd)
@@ -914,7 +964,8 @@ func computeMessagesSliceFingerprint(messages []map[string]any) string {
 	if len(messages) == 0 {
 		return ""
 	}
-	cw := newCanonicalFpWriter()
+	var cw ephemeralFpWriter
+	cw.init()
 	cw.writeValue(messages, true, true)
 	return cw.sumHex()
 }
@@ -1389,7 +1440,14 @@ func (s *AcpProjectSession) finalizeCompletedTurnWithTarget(ctx context.Context,
 	if err := failedNoticeError(res); err != nil {
 		return TurnResult{}, err
 	}
-	s.recordRecentCompletedTurn(requestFingerprintFromContext(ctx), res)
+	if len(res.ToolCalls) == 0 && res.FailedNotice == "" {
+		s.mu.Lock()
+		needsCoalesce := s.coalesceHandoff
+		s.mu.Unlock()
+		if needsCoalesce {
+			s.recordRecentCompletedTurn(resolveRequestFingerprintFromContext(ctx), res)
+		}
+	}
 	return res, nil
 }
 
@@ -1427,7 +1485,11 @@ func (s *AcpProjectSession) JoinDetachedTurnWithCompaction(ctx context.Context, 
 		s.mu.Lock()
 		s.leaveStreamingTurnLocked()
 		s.LastUsedAt = time.Now()
+		hasDetached := s.detachedTurn != nil
 		s.mu.Unlock()
+		if !hasDetached {
+			s.closeReadOnlyDB()
+		}
 		triggerPendingAgentModeDrain(s)
 	}()
 
@@ -3254,6 +3316,7 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 			turn.failed = true
 			turn.mu.Unlock()
 			s.advanceUsageWatermarks(sid)
+			s.closeReadOnlyDB()
 			turn.CancelContext()
 			turn.closeDelta()
 			if turn.releaseSem != nil {
@@ -3298,6 +3361,7 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 		turn.closeDelta()
 		emitted := int(turn.emittedDeltas.Load())
 		usage := s.normalizeTurnUsageAsync(parsed.Usage, false, promptChars, len(txt)+len(thk))
+		s.closeReadOnlyDB()
 		if turn.releaseSem != nil {
 			turn.releaseOnce.Do(turn.releaseSem)
 		}
@@ -3330,15 +3394,17 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 		stopDBWatcher()
 		turn.MarkResultConsumed()
 		turn.DrainAndDetachSubscriber(ctx)
+		s.closeReadOnlyDB()
 		return res, nil
 	case err := <-turn.errChan:
 		stopDBWatcher()
 		turn.MarkResultConsumed()
 		turn.CleanupSubscriber()
+		s.closeReadOnlyDB()
 		return TurnResult{}, err
 	case <-ctx.Done():
 		if contDepth == 0 {
-			reqFp := requestFingerprintFromContext(ctx)
+			reqFp := resolveRequestFingerprintFromContext(ctx)
 			meta := turnDetachMetaFromContext(ctx)
 			sidDet := sid
 			modeDet := "cold_start"
@@ -3450,8 +3516,36 @@ func (s *AcpProjectSession) resumeParkedTurn(ctx context.Context, matched []Tool
 	return s.resumeParkedTurnTimed(ctx, matched, messages, wrapDeltaFirstTimer(onDelta, &firstDeltaNs), t0, &firstDeltaNs)
 }
 
+func prunedSystemPromptDelta(oldSys, newSys string) string {
+	if oldSys == newSys {
+		return ""
+	}
+	if len(loadDynamicWafRules()) == 0 {
+		return protocol.SystemPromptDeltaPruned(oldSys, newSys)
+	}
+	return protocol.SystemPromptDelta(oldSys, newSys, ApplyDynamicWafRules)
+}
+
+const parkedMcpPreboundHeadroomBytes = 2048
+
 func formatParkedToolResultText(tr ToolResultInput, codec *ReversibleSessionCodec, emptyFallback string) string {
-	body := stripRedundantSystemReminders(tr.Content)
+	return formatParkedToolResultTextWithBound(tr, codec, emptyFallback, 0)
+}
+
+func formatParkedToolResultTextWithBound(tr ToolResultInput, codec *ReversibleSessionCodec, emptyFallback string, maxRawBytes int) string {
+	raw := tr.Content
+	if raw != "" {
+		if strings.IndexByte(raw, '<') >= 0 {
+			raw = sysReminderDumpRe.ReplaceAllString(raw, "")
+		}
+		if strings.Contains(raw, "data:image/") {
+			raw = inlineBase64ImgRe.ReplaceAllString(raw, "[base64 image omitted]")
+		}
+		if maxRawBytes > 0 && len(raw) > maxRawBytes {
+			raw, _ = preboundMcpToolText(raw, maxRawBytes)
+		}
+	}
+	body := SanitizeOutboundText(raw)
 	if body == "" && emptyFallback != "" {
 		body = emptyFallback
 	}
@@ -3693,9 +3787,13 @@ func (s *AcpProjectSession) resumeParkedTurnInternal(ctx context.Context, matche
 	}
 	var preformattedTexts []string
 	if len(abortContentBlocks) == 0 && len(matched) > 0 {
+		preboundMax := 0
+		if maxBytes := effectiveMcpToolResultMaxBytes(); maxBytes > 0 {
+			preboundMax = maxBytes + parkedMcpPreboundHeadroomBytes
+		}
 		preformattedTexts = make([]string, len(matched))
 		for i, tr := range matched {
-			preformattedTexts[i] = formatParkedToolResultText(tr, codec, "OK")
+			preformattedTexts[i] = formatParkedToolResultTextWithBound(tr, codec, "OK", preboundMax)
 		}
 	}
 	turn := newActiveTurnStateWithCodec(onDelta, releaseSem, codec)
@@ -3907,7 +4005,7 @@ func (s *AcpProjectSession) resumeParkedTurnInternal(ctx context.Context, matche
 		s.preserveOrHibernateOnTurnError(err, toolResultsHaveImages(matched) || promptBlocksContainImage(abortContentBlocks))
 		return TurnResult{}, err
 	case <-ctx.Done():
-		reqFp := requestFingerprintFromContext(ctx)
+		reqFp := resolveRequestFingerprintFromContext(ctx)
 		turnStartDet := t0
 		firstFpDet := currentFirstFp
 		isCompDet := isCompactionReq
@@ -4054,14 +4152,15 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		}
 	}
 	s.mu.Unlock()
-	if requestFingerprintFromContext(ctx) == "" {
+	if requestFingerprintFromContext(ctx) == "" && !hasLazyRequestFingerprint(ctx) {
 		fpModel := initModel
 		if sel != nil && sel.Model != nil && sel.Model.ID != "" {
 			fpModel = sel.Model.ID
 		}
-		if fp := computeTurnRequestFingerprintWithDirective(fpModel, thoughtLevel, initSys, toolsCatalog, messages, turnDir.FingerprintToken()); fp != "" {
-			ctx = withRequestFingerprint(ctx, fp)
-		}
+		dirTok := turnDir.FingerprintToken()
+		ctx = withLazyRequestFingerprint(ctx, sync.OnceValue(func() string {
+			return computeTurnRequestFingerprintWithDirective(fpModel, thoughtLevel, initSys, toolsCatalog, messages, dirTok)
+		}))
 	}
 	if codec != nil {
 		if len(initTools) > 0 {
@@ -4099,7 +4198,11 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		s.mu.Lock()
 		s.leaveStreamingTurnLocked()
 		s.LastUsedAt = time.Now()
+		hasDetached := s.detachedTurn != nil
 		s.mu.Unlock()
+		if !hasDetached {
+			s.closeReadOnlyDB()
+		}
 		triggerPendingAgentModeDrain(s)
 	}()
 
@@ -4347,7 +4450,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 							sid := s.SessionID
 							s.mu.Unlock()
 							if oldSysForDelta != newSysForDelta {
-								parkedSysDelta = protocol.SystemPromptDelta(oldSysForDelta, newSysForDelta, ApplyDynamicWafRules)
+								parkedSysDelta = prunedSystemPromptDelta(oldSysForDelta, newSysForDelta)
 							}
 
 							appendSystemTail := func(extra string) {
@@ -4750,7 +4853,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	}
 	s.mu.Unlock()
 	if oldSysForDelta != newSysForDelta {
-		systemDelta = protocol.SystemPromptDelta(oldSysForDelta, newSysForDelta, ApplyDynamicWafRules)
+		systemDelta = prunedSystemPromptDelta(oldSysForDelta, newSysForDelta)
 	}
 	if systemDelta != "" {
 		if hasPersistedSession {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	gwcfg "agy-acp-gateway-go/internal/config"
@@ -62,6 +64,7 @@ var (
 	PromptIdleTimeout              = bootSnap.PromptIdleTimeout
 	PromptMaxDuration              = bootSnap.PromptMaxDuration
 	IdleWorkerTtl                  = bootSnap.IdleWorkerTtl
+	idleWorkerTtlBoot              = bootSnap.IdleWorkerTtl
 	ParkedTtl                      = bootSnap.ParkedTtl
 	MaxToolRelays                  = bootSnap.MaxToolRelays
 	MaxBodyBytes                   = bootSnap.MaxBodyBytes
@@ -147,36 +150,35 @@ func autoGlobalMaxLiveWorkers(memLimitMB int) int {
 	return n
 }
 
-// autoGlobalIdleTarget returns the steady-state cross-account warm worker target (default 8 on >=3 GiB hosts).
+// autoGlobalIdleTarget returns the steady-state cross-account warm worker target:
+// clamp((memLimitMB - 1100) / 360, 4, 16) (yielding 14 on 6144m), falling back to 8 when unknown.
 func autoGlobalIdleTarget(memLimitMB int) int {
 	if memLimitMB <= 0 {
 		return 8
 	}
-	if memLimitMB < 3072 {
-		n := (memLimitMB - 900) / 280
-		if n < 4 {
-			return 4
-		}
-		if n > 8 {
-			return 8
-		}
-		return n
+	n := (memLimitMB - 1100) / 360
+	if n < 4 {
+		return 4
 	}
-	return 8
+	if n > 16 {
+		return 16
+	}
+	return n
 }
 
 // autoGlobalBurstMaxLiveWorkers derives the hard cross-account burst live worker cap from
-// container/host memory in MB: 6144m -> 18, clamped to [max(4, idleTarget), 32].
+// container/host memory in MB: clamp((memLimitMB - 1100) / 250, max(4, idleTarget), 22)
+// (yielding 20 on 6144m), always respecting an explicit idleTarget floor.
 func autoGlobalBurstMaxLiveWorkers(memLimitMB, idleTarget int) int {
-	n := 18
+	n := 20
 	if memLimitMB > 0 {
-		n = (memLimitMB - 1100) / 280
+		n = (memLimitMB - 1100) / 250
 	}
 	if n < 4 {
 		n = 4
 	}
-	if n > 32 {
-		n = 32
+	if n > 22 {
+		n = 22
 	}
 	if idleTarget > 0 && n < idleTarget {
 		n = idleTarget
@@ -480,15 +482,30 @@ func acquirePromptSlot(ctx context.Context) (func(), error) {
 		sem := promptSem
 		select {
 		case sem <- struct{}{}:
+			recordMonitorTripActivity("")
 			var once sync.Once
 			return func() {
-				once.Do(func() { <-sem })
+				once.Do(func() {
+					<-sem
+					recordMonitorTripActivity("")
+				})
 			}, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
-	return promptLimiter.Acquire(ctx)
+	rel, err := promptLimiter.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	recordMonitorTripActivity("")
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			rel()
+			recordMonitorTripActivity("")
+		})
+	}, nil
 }
 
 // syncPrimaryPromptLimitLive resizes the Primary process's dynamic prompt limiter immediately
@@ -559,6 +576,7 @@ func initConfig() {
 	PromptStreamIdleTimeout = s.PromptStreamIdleTimeout
 	PromptToolStreamIdleTimeout = s.PromptToolStreamIdleTimeout
 	IdleWorkerTtl = s.IdleWorkerTtl
+	idleWorkerTtlBoot = s.IdleWorkerTtl
 	ParkedTtl = s.ParkedTtl
 	MaxToolRelays = s.MaxToolRelays
 	MaxBodyBytes = s.MaxBodyBytes
@@ -666,6 +684,12 @@ func envIntAllowSigned(k string, def int) int { return gwcfg.EnvIntAllowSigned(k
 
 func envBool(k string, def bool) bool { return gwcfg.EnvBool(k, def) }
 
+// EffectiveWafRulesFile returns the resolved path to waf_rewrite_rules.json so parent
+// processes (e.g. account_manager.go) can pass AGY_WAF_RULES_FILE to child gateways.
+func EffectiveWafRulesFile() string {
+	return effectiveWafRulesFile()
+}
+
 func effectiveWafRulesFile() string {
 	if p := strings.TrimSpace(WafRewriteRulesFile); p != "" {
 		return p
@@ -693,19 +717,166 @@ func effectiveParkedTtl() time.Duration {
 	return ParkedTtl
 }
 
-var (
-	logMu         sync.Mutex
-	logFileHandle *os.File
-	logFilePath   string
-	logFileSize   int64
-	LogMaxBytes   = int64(envInt("AGY_LOG_MAX_MB", 20)) * 1024 * 1024
+const (
+	logWriterBufSize     = 32 * 1024 // 32 KiB bufio.Writer
+	logWriterFlushThresh = 24 * 1024 // flush proactively when buffered >= 24 KiB
 )
 
-func rotateLogFileLocked(path string) {
+var (
+	logMu                   sync.Mutex
+	logFileHandle           *os.File
+	logFileWriter           *bufio.Writer
+	logFilePath             string
+	logFileSize             int64
+	tmpLogFileHandle        *os.File
+	tmpLogFileWriter        *bufio.Writer
+	tmpLogFilePath          string
+	tmpLogFileInfo          os.FileInfo
+	tmpLogLastStat          time.Time
+	logFlushTimer           *time.Timer
+	logFlushTimerGen        uint64
+	logFlushInterval        = 1 * time.Second
+	tmpLogStatInterval      = 1 * time.Second
+	logBufferedInTest       atomic.Bool // tests default to immediate flush for determinism; set true to test buffered mode
+	logStdoutWriterOverride func(string)
+	LogMaxBytes             = int64(envInt("AGY_LOG_MAX_MB", 20)) * 1024 * 1024
+)
+
+func logCategoryContainsFold(s, upperSub string) bool {
+	subLen := len(upperSub)
+	if subLen == 0 || len(s) < subLen {
+		return false
+	}
+	limit := len(s) - subLen
+	first := upperSub[0]
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'a' && c <= 'z' {
+			c -= 0x20
+		}
+		if c != first {
+			continue
+		}
+		match := true
+		for j := 1; j < subLen; j++ {
+			b := s[i+j]
+			if b >= 'a' && b <= 'z' {
+				b -= 0x20
+			}
+			if b != upperSub[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func isUrgentLogCategory(category string) bool {
+	if category == "" {
+		return false
+	}
+	return logCategoryContainsFold(category, "ERROR") ||
+		logCategoryContainsFold(category, "FATAL") ||
+		logCategoryContainsFold(category, "CRIT") ||
+		logCategoryContainsFold(category, "PANIC") ||
+		logCategoryContainsFold(category, "SHUTDOWN") ||
+		logCategoryContainsFold(category, "TOS_") ||
+		logCategoryContainsFold(category, "_ERR") ||
+		strings.EqualFold(category, "ERR")
+}
+
+func stopLogFlushTimerLocked() {
+	if logFlushTimer != nil {
+		logFlushTimer.Stop()
+		logFlushTimer = nil
+	}
+	logFlushTimerGen++
+}
+
+func armLogFlushTimerLocked() {
+	if logFlushTimer != nil {
+		return
+	}
+	logFlushTimerGen++
+	gen := logFlushTimerGen
+	interval := logFlushInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	logFlushTimer = time.AfterFunc(interval, func() {
+		logMu.Lock()
+		defer logMu.Unlock()
+		if logFlushTimerGen != gen {
+			return
+		}
+		logFlushTimer = nil
+		flushWritersOnlyLocked()
+	})
+}
+
+func closeGatewayLogLocked() {
+	if logFileWriter != nil {
+		_ = logFileWriter.Flush()
+		logFileWriter = nil
+	}
 	if logFileHandle != nil {
 		_ = logFileHandle.Close()
 		logFileHandle = nil
 	}
+	logFilePath = ""
+	logFileSize = 0
+}
+
+func closeTmpLogLocked() {
+	if tmpLogFileWriter != nil {
+		_ = tmpLogFileWriter.Flush()
+		tmpLogFileWriter = nil
+	}
+	if tmpLogFileHandle != nil {
+		_ = tmpLogFileHandle.Close()
+		tmpLogFileHandle = nil
+	}
+	tmpLogFilePath = ""
+	tmpLogFileInfo = nil
+	tmpLogLastStat = time.Time{}
+}
+
+func flushWritersOnlyLocked() {
+	if logFileWriter != nil && logFileWriter.Buffered() > 0 {
+		if err := logFileWriter.Flush(); err != nil {
+			closeGatewayLogLocked()
+		}
+	}
+	if tmpLogFileWriter != nil && tmpLogFileWriter.Buffered() > 0 {
+		if err := tmpLogFileWriter.Flush(); err != nil {
+			closeTmpLogLocked()
+		}
+	}
+}
+
+func flushLogsLocked() {
+	stopLogFlushTimerLocked()
+	flushWritersOnlyLocked()
+}
+
+// FlushLogs flushes buffered gateway and temporary log files to disk and cancels any pending flush timer.
+func FlushLogs() {
+	logMu.Lock()
+	flushLogsLocked()
+	logMu.Unlock()
+}
+
+// FlushLogBuffer flushes buffered gateway and temporary log files immediately for callers/tests reading disk logs.
+func FlushLogBuffer() {
+	FlushLogs()
+}
+
+func rotateLogFileLocked(path string) {
+	closeGatewayLogLocked()
 	for i := 4; i >= 1; i-- {
 		src := fmt.Sprintf("%s.%d", path, i)
 		dst := fmt.Sprintf("%s.%d", path, i+1)
@@ -717,13 +888,15 @@ func rotateLogFileLocked(path string) {
 	logFileSize = 0
 }
 
-func writeGatewayLogLocked(line string) {
+func writeGatewayLogLocked(line string, flushNow bool) bool {
 	if GatewayLogFile == "" {
-		return
+		if logFileHandle != nil {
+			closeGatewayLogLocked()
+		}
+		return false
 	}
 	if logFileHandle != nil && logFilePath != GatewayLogFile {
-		_ = logFileHandle.Close()
-		logFileHandle = nil
+		closeGatewayLogLocked()
 	}
 	if logFileHandle != nil && LogMaxBytes > 0 && logFileSize+int64(len(line)) > LogMaxBytes {
 		rotateLogFileLocked(GatewayLogFile)
@@ -732,6 +905,7 @@ func writeGatewayLogLocked(line string) {
 		_ = os.MkdirAll(filepath.Dir(GatewayLogFile), 0700)
 		if f, err := openPrivateLog(GatewayLogFile); err == nil {
 			logFileHandle = f
+			logFileWriter = bufio.NewWriterSize(f, logWriterBufSize)
 			logFilePath = GatewayLogFile
 			if st, errS := f.Stat(); errS == nil {
 				logFileSize = st.Size()
@@ -740,32 +914,129 @@ func writeGatewayLogLocked(line string) {
 			}
 		}
 	}
-	if logFileHandle != nil {
-		if n, err := logFileHandle.WriteString(line); err == nil {
-			logFileSize += int64(n)
+	if logFileHandle == nil || logFileWriter == nil {
+		return false
+	}
+	n, err := logFileWriter.WriteString(line)
+	if err != nil {
+		closeGatewayLogLocked()
+		return false
+	}
+	logFileSize += int64(n)
+	if flushNow || logFileWriter.Buffered() >= logWriterFlushThresh {
+		if err := logFileWriter.Flush(); err != nil {
+			closeGatewayLogLocked()
+			return false
 		}
+		if tmpLogFileWriter == nil || tmpLogFileWriter.Buffered() == 0 {
+			stopLogFlushTimerLocked()
+		}
+	} else if logFileWriter.Buffered() > 0 {
+		armLogFlushTimerLocked()
+	}
+	return true
+}
+
+func openTmpLogLocked(now time.Time) bool {
+	f, err := openPrivateLog(TmpLogFile)
+	if err != nil {
+		return false
+	}
+	tmpLogFileHandle = f
+	tmpLogFileWriter = bufio.NewWriterSize(f, logWriterBufSize)
+	tmpLogFilePath = TmpLogFile
+	tmpLogFileInfo, _ = f.Stat()
+	tmpLogLastStat = now
+	return true
+}
+
+func writeTmpLogLocked(line string, flushNow bool) {
+	if TmpLogFile == "" {
+		if tmpLogFileHandle != nil {
+			closeTmpLogLocked()
+		}
+		return
+	}
+	if tmpLogFileHandle != nil && tmpLogFilePath != TmpLogFile {
+		closeTmpLogLocked()
+	}
+	now := time.Now()
+	if tmpLogFileHandle != nil && now.Sub(tmpLogLastStat) >= tmpLogStatInterval {
+		tmpLogLastStat = now
+		if st, err := os.Stat(TmpLogFile); err != nil || tmpLogFileInfo == nil || !os.SameFile(tmpLogFileInfo, st) {
+			closeTmpLogLocked()
+		}
+	}
+	if tmpLogFileHandle == nil {
+		if !openTmpLogLocked(now) {
+			return
+		}
+	}
+	if tmpLogFileWriter == nil {
+		return
+	}
+	if _, err := tmpLogFileWriter.WriteString(line); err != nil {
+		closeTmpLogLocked()
+		if !openTmpLogLocked(now) {
+			return
+		}
+		if _, err2 := tmpLogFileWriter.WriteString(line); err2 != nil {
+			closeTmpLogLocked()
+			return
+		}
+	}
+	if flushNow || tmpLogFileWriter.Buffered() >= logWriterFlushThresh {
+		if err := tmpLogFileWriter.Flush(); err != nil {
+			closeTmpLogLocked()
+			return
+		}
+		if logFileWriter == nil || logFileWriter.Buffered() == 0 {
+			stopLogFlushTimerLocked()
+		}
+	} else if tmpLogFileWriter.Buffered() > 0 {
+		armLogFlushTimerLocked()
 	}
 }
 
 func LogEvent(category, message string, meta map[string]any) {
 	ts := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
-	metaStr := ""
+	var metaBytes []byte
 	if len(meta) > 0 {
 		if b, err := redactLogJSON(meta); err == nil {
-			metaStr = " " + string(b)
+			metaBytes = b
 		}
 	}
-	line := redactSecretsInString(fmt.Sprintf("[%s] [%s] %s%s\n", ts, category, message, metaStr))
-	os.Stdout.WriteString(line)
+	safeMsg := redactSecretsInString(message)
+	var lb strings.Builder
+	lb.Grow(len(ts) + len(category) + len(safeMsg) + len(metaBytes) + 8)
+	lb.WriteByte('[')
+	lb.WriteString(ts)
+	lb.WriteString("] [")
+	lb.WriteString(category)
+	lb.WriteString("] ")
+	lb.WriteString(safeMsg)
+	if len(metaBytes) > 0 {
+		lb.WriteByte(' ')
+		lb.Write(metaBytes)
+	}
+	lb.WriteByte('\n')
+	line := lb.String()
+
+	flushNow := isUrgentLogCategory(category) || (testing.Testing() && !logBufferedInTest.Load())
+
 	logMu.Lock()
-	writeGatewayLogLocked(line)
-	if TmpLogFile != "" {
-		if f, err := openPrivateLog(TmpLogFile); err == nil {
-			_, _ = f.WriteString(line)
-			_ = f.Close()
+	wroteGatewayLog := writeGatewayLogLocked(line, flushNow)
+	writeTmpLogLocked(line, flushNow)
+	stdoutFn := logStdoutWriterOverride
+	logMu.Unlock()
+
+	if !isChildAccountWorker() || !wroteGatewayLog {
+		if stdoutFn != nil {
+			stdoutFn(line)
+		} else {
+			_, _ = os.Stdout.WriteString(line)
 		}
 	}
-	logMu.Unlock()
 }
 
 func randomHex(nBytes int) string {

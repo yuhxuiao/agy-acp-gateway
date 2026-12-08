@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -219,7 +220,7 @@ func dashboardAuthMode() string {
 }
 
 func dashboardPasswordMatches(candidate string) bool {
-	if candidate == "" || dashboardCreds.err != nil {
+	if candidate == "" || dashboardCreds.err != nil || len(dashboardCreds.digests) == 0 || looksLikeClientKey(candidate) {
 		return false
 	}
 	sum := sha256.Sum256([]byte(candidate))
@@ -228,6 +229,98 @@ func dashboardPasswordMatches(candidate string) bool {
 		ok |= subtle.ConstantTimeCompare(sum[:], d)
 	}
 	return ok == 1
+}
+
+type callerAuthKind uint8
+
+const (
+	callerAuthNone callerAuthKind = iota
+	callerAuthMaster
+	callerAuthClientKey
+	callerAuthAccountKey
+	callerAuthGroupKey
+)
+
+// resolvedCallerAuth holds the immutable per-request auth resolution cached in r.Context()
+// by checkAPIAuth so downstream callers (enforceClientKeyModelAllowlist,
+// TryRouteAPIRequestWithFinish, account_scheduler, etc.) read it with 0 extra SHA-256
+// hashes, 0 header parses, and 0 mutex locks.
+type resolvedCallerAuth struct {
+	rawKey       string
+	scopeDigest  string
+	kind         callerAuthKind
+	isMaster     bool
+	hasClientKey bool
+	clientKey    ClientAPIKey
+	accountID    string
+	hasAccount   bool
+	group        AccountGroup
+	hasGroup     bool
+}
+
+type resolvedCallerAuthCtxKey struct{}
+
+// withResolvedCallerAuth attaches an immutable *resolvedCallerAuth to ctx.
+func withResolvedCallerAuth(ctx context.Context, auth *resolvedCallerAuth) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if auth == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, resolvedCallerAuthCtxKey{}, auth)
+}
+
+// resolvedCallerAuthFromContext retrieves the cached *resolvedCallerAuth from ctx, if present.
+func resolvedCallerAuthFromContext(ctx context.Context) *resolvedCallerAuth {
+	if ctx == nil {
+		return nil
+	}
+	auth, _ := ctx.Value(resolvedCallerAuthCtxKey{}).(*resolvedCallerAuth)
+	return auth
+}
+
+func computeCallerScopeDigest(rawKey string) string {
+	rk := strings.TrimSpace(rawKey)
+	if rk == "" {
+		return "anon"
+	}
+	if base, _, ok := splitKeyGroupSuffix(rk); ok {
+		rk = base
+	} else if base, _, ok := splitKeyAccountSuffix(rk); ok {
+		rk = base
+	}
+	sum := sha256.Sum256([]byte(rk))
+	return hex.EncodeToString(sum[:4])
+}
+
+func buildResolvedClientKeyAuth(candidate string, ck ClientAPIKey) *resolvedCallerAuth {
+	scopeDigest := ""
+	if len(ck.Hash) >= 8 {
+		scopeDigest = ck.Hash[:8]
+	} else {
+		scopeDigest = computeCallerScopeDigest(candidate)
+	}
+	auth := &resolvedCallerAuth{
+		rawKey:       candidate,
+		scopeDigest:  scopeDigest,
+		kind:         callerAuthClientKey,
+		hasClientKey: true,
+		clientKey:    ck,
+	}
+	switch ck.Scope {
+	case ClientKeyScopeAccount:
+		auth.accountID = ck.ScopeID
+		auth.hasAccount = true
+	case ClientKeyScopeGroup:
+		if GlobalAccountManager != nil {
+			if grp, exists := GlobalAccountManager.GetGroup(ck.ScopeID); exists {
+				auth.group = grp
+				auth.hasGroup = true
+			}
+		}
+	}
+	return auth
 }
 
 // dashboardPeerCredential is the credential presented to federated peer dashboards.
@@ -286,14 +379,15 @@ func extractGeminiPathKey(path string) (cleanPath, pathKey string) {
 	return path[:idx], strings.TrimSpace(tail)
 }
 
-// requestKey extracts a client key from Bearer / x-api-key / x-goog-api-key / Basic (password),
-// plus ?key= and trailing /key= strictly scoped to /v1beta/* Gemini routes.
-func requestKey(r *http.Request) string {
+func extractRawRequestKey(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
 	if h := r.Header.Get("Authorization"); h != "" {
-		if strings.HasPrefix(strings.ToLower(h), "bearer ") {
+		if len(h) >= 7 && strings.EqualFold(h[:7], "bearer ") {
 			return strings.TrimSpace(h[7:])
 		}
-		if strings.HasPrefix(strings.ToLower(h), "basic ") {
+		if len(h) >= 6 && strings.EqualFold(h[:6], "basic ") {
 			if dec, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[6:])); err == nil {
 				if i := strings.IndexByte(string(dec), ':'); i >= 0 {
 					return string(dec[i+1:])
@@ -307,7 +401,7 @@ func requestKey(r *http.Request) string {
 	if k := r.Header.Get("x-goog-api-key"); k != "" {
 		return k
 	}
-	if r != nil && r.URL != nil && strings.HasPrefix(r.URL.Path, "/v1beta/") {
+	if r.URL != nil && strings.HasPrefix(r.URL.Path, "/v1beta/") {
 		if qk := strings.TrimSpace(r.URL.Query().Get("key")); qk != "" {
 			return qk
 		}
@@ -318,20 +412,138 @@ func requestKey(r *http.Request) string {
 	return ""
 }
 
-// checkAPIAuth guards /v1/* and /v1beta/*. Returns false after writing a 401.
-func checkAPIAuth(w http.ResponseWriter, r *http.Request) bool {
-	candidate := requestKey(r)
-	if authConfigErr == nil && GlobalClientKeys.LoadError() == nil && !dashboardPasswordMatches(candidate) &&
-		((!dataPlaneAuthEnabled() && !looksLikeClientKey(candidate)) || keyMatches(candidate)) {
-		return true
+// requestKey extracts a client key from Bearer / x-api-key / x-goog-api-key / Basic (password),
+// plus ?key= and trailing /key= strictly scoped to /v1beta/* Gemini routes.
+// Reuses resolvedCallerAuth from r.Context() when checkAPIAuth already resolved the request.
+func requestKey(r *http.Request) string {
+	if r == nil {
+		return ""
 	}
+	if resolved := resolvedCallerAuthFromContext(r.Context()); resolved != nil {
+		return resolved.rawKey
+	}
+	return extractRawRequestKey(r)
+}
+
+// resolveAPIAuth performs single-pass data-plane authentication for r and returns an
+// immutable *resolvedCallerAuth on success.
+func resolveAPIAuth(r *http.Request) (*resolvedCallerAuth, bool) {
+	if r != nil {
+		if existing := resolvedCallerAuthFromContext(r.Context()); existing != nil {
+			return existing, true
+		}
+	}
+	if authConfigErr != nil || GlobalClientKeys.LoadError() != nil {
+		return nil, false
+	}
+	candidate := extractRawRequestKey(r)
+	if dashboardPasswordMatches(candidate) {
+		return nil, false
+	}
+
+	clientKeyChecked := false
+	if looksLikeClientKey(candidate) {
+		clientKeyChecked = true
+		if ck, ok := GlobalClientKeys.Match(candidate); ok {
+			return buildResolvedClientKeyAuth(candidate, ck), true
+		}
+	}
+
+	if !dataPlaneAuthEnabled() && !looksLikeClientKey(candidate) {
+		auth := &resolvedCallerAuth{
+			rawKey:      candidate,
+			scopeDigest: "anon",
+			kind:        callerAuthNone,
+		}
+		if candidate != "" {
+			auth.scopeDigest = computeCallerScopeDigest(candidate)
+			if GlobalAccountManager != nil {
+				if accID, ok := GlobalAccountManager.MatchesAccountKey(candidate); ok {
+					auth.kind = callerAuthAccountKey
+					auth.accountID = accID
+					auth.hasAccount = true
+				} else if grp, ok := GlobalAccountManager.MatchesGroupKey(candidate); ok {
+					auth.kind = callerAuthGroupKey
+					auth.group = grp
+					auth.hasGroup = true
+				}
+			}
+		}
+		return auth, true
+	}
+
+	if rawMasterKeyMatches(candidate) {
+		return &resolvedCallerAuth{
+			rawKey:      candidate,
+			scopeDigest: computeCallerScopeDigest(candidate),
+			kind:        callerAuthMaster,
+			isMaster:    true,
+		}, true
+	}
+	if !clientKeyChecked {
+		if ck, ok := GlobalClientKeys.Match(candidate); ok {
+			return buildResolvedClientKeyAuth(candidate, ck), true
+		}
+	}
+	if GlobalAccountManager != nil {
+		if accID, ok := GlobalAccountManager.MatchesAccountKey(candidate); ok {
+			return &resolvedCallerAuth{
+				rawKey:      candidate,
+				scopeDigest: computeCallerScopeDigest(candidate),
+				kind:        callerAuthAccountKey,
+				accountID:   accID,
+				hasAccount:  true,
+			}, true
+		}
+		if grp, ok := GlobalAccountManager.MatchesGroupKey(candidate); ok {
+			return &resolvedCallerAuth{
+				rawKey:      candidate,
+				scopeDigest: computeCallerScopeDigest(candidate),
+				kind:        callerAuthGroupKey,
+				group:       grp,
+				hasGroup:    true,
+			}, true
+		}
+	}
+	return nil, false
+}
+
+func writeAPIAuthUnauthorized(w http.ResponseWriter, r *http.Request) {
 	if r != nil && r.URL != nil && strings.HasPrefix(r.URL.Path, "/v1beta/") {
 		writeGeminiError(w, http.StatusUnauthorized, "invalid or missing API key")
-		return false
+		return
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusUnauthorized)
 	_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid or missing API key"}}`))
+}
+
+// checkAPIAuthWithRequest guards /v1/* and /v1beta/*, resolving caller auth once and returning
+// a request whose context carries *resolvedCallerAuth. Returns (r, false) after writing a 401.
+func checkAPIAuthWithRequest(w http.ResponseWriter, r *http.Request) (*http.Request, bool) {
+	auth, ok := resolveAPIAuth(r)
+	if ok {
+		if r != nil && resolvedCallerAuthFromContext(r.Context()) == nil {
+			r = r.WithContext(withResolvedCallerAuth(r.Context(), auth))
+		}
+		return r, true
+	}
+	writeAPIAuthUnauthorized(w, r)
+	return r, false
+}
+
+// checkAPIAuth guards /v1/* and /v1beta/*. Returns false after writing a 401.
+// Resolves caller auth once and stores *resolvedCallerAuth in r's context so downstream
+// handlers, allowlists, and schedulers read it with 0 extra SHA-256 hashes and 0 locks.
+func checkAPIAuth(w http.ResponseWriter, r *http.Request) bool {
+	auth, ok := resolveAPIAuth(r)
+	if ok {
+		if r != nil && resolvedCallerAuthFromContext(r.Context()) == nil {
+			*r = *r.WithContext(withResolvedCallerAuth(r.Context(), auth))
+		}
+		return true
+	}
+	writeAPIAuthUnauthorized(w, r)
 	return false
 }
 

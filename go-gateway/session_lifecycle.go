@@ -2,7 +2,10 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -102,6 +105,7 @@ func summarizeToolCallArgs(input map[string]any) string {
 type sessionBlobSig struct {
 	sid              string
 	tenantKey        string
+	codecKey         string
 	cwd              string
 	modelID          string
 	tier             string
@@ -131,6 +135,8 @@ type AcpProjectSession struct {
 	parkedImageLabels             map[[32]byte]struct{}
 	ConvKey                       string
 	TenantKey                     string
+	CodecKey                      string
+	hasExplicitCwd                bool
 	Cwd                           string
 	RawSystemText                 string
 	SystemText                    string
@@ -250,10 +256,19 @@ type AcpProjectSession struct {
 	roDBSid                       string
 	roDBPath                      string
 	onBeforeSpawn                 func(*AcpProjectSession) error
+	onGaugeChange                 func(*AcpProjectSession, sessionGaugeContrib, uint64)
+	evictedFromPool               atomic.Bool
+	gaugeSeq                      uint64
+	lastGaugeContrib              sessionGaugeContrib
+	hasLastGaugeContrib           bool
 	admitCtx                      context.Context
 	spawning                      bool
 	closing                       bool
 	closingDone                   chan struct{}
+	asyncClosingDone              chan struct{}
+	asyncClosingSid               string
+	asyncClosingFinish            func()
+	closeWaitTimeoutOverride      time.Duration
 	phase                         SessionPhase
 	phaseTransitions              uint64
 	Engine                        acp.Engine
@@ -481,12 +496,40 @@ func (s *AcpProjectSession) persistSession() {
 	}
 }
 
+func (s *AcpProjectSession) captureGaugeContribLocked() (sessionGaugeContrib, uint64) {
+	c := computeSessionGaugeContribLocked(s)
+	s.lastGaugeContrib = c
+	s.hasLastGaugeContrib = true
+	s.gaugeSeq++
+	return c, s.gaugeSeq
+}
+
+// notifyGaugeChangeLocked pushes updated atomic gauge contributions to the pool hook whenever
+// any gauge-relevant field changed. Caller holds s.mu; the hook acquires only leaf gs.gaugeMu
+// (strict acyclic lock order: gs.mu -> s.mu -> gs.gaugeMu).
+func (s *AcpProjectSession) notifyGaugeChangeLocked() {
+	if s == nil || s.onGaugeChange == nil {
+		return
+	}
+	next := computeSessionGaugeContribLocked(s)
+	if s.hasLastGaugeContrib && next == s.lastGaugeContrib {
+		return
+	}
+	s.lastGaugeContrib = next
+	s.hasLastGaugeContrib = true
+	s.gaugeSeq++
+	s.onGaugeChange(s, next, s.gaugeSeq)
+}
+
 func (s *AcpProjectSession) persistSessionAsync() {
 	if s == nil {
 		return
 	}
 	st := s.store()
 	if !st.IsReady() {
+		s.mu.Lock()
+		s.notifyGaugeChangeLocked()
+		s.mu.Unlock()
 		return
 	}
 	if snap, ok := captureSessionSnapshot(s); ok {
@@ -502,18 +545,156 @@ func (s *AcpProjectSession) persistTurnAndSession(entry TurnHistoryEntry) {
 	s.store().InsertTurnWithSnapshot(snap, hasSnap, s.ConvKey, entry)
 }
 
+type accountCodecSecretProvider interface {
+	GetOrCreateAccountCodecSecret() string
+}
+
+type accountCodecSecretErrProvider interface {
+	GetOrCreateAccountCodecSecret() (string, error)
+}
+
+var (
+	processFallbackCodecSecretOnce sync.Once
+	processFallbackCodecSecretVal  string
+)
+
+func getProcessFallbackCodecSecret() string {
+	processFallbackCodecSecretOnce.Do(func() {
+		processFallbackCodecSecretVal = randomHex(32)
+	})
+	return processFallbackCodecSecretVal
+}
+
+func resolveAccountCodecSecret(st gwstore.SessionStore) string {
+	if st != nil && st.IsReady() {
+		if p, ok := st.(accountCodecSecretProvider); ok {
+			if sec := strings.TrimSpace(p.GetOrCreateAccountCodecSecret()); sec != "" {
+				return sec
+			}
+		}
+		if p, ok := st.(accountCodecSecretErrProvider); ok {
+			if sec, err := p.GetOrCreateAccountCodecSecret(); err == nil && strings.TrimSpace(sec) != "" {
+				return strings.TrimSpace(sec)
+			}
+		}
+	}
+	return getProcessFallbackCodecSecret()
+}
+
+// normalizeWorkspaceKey canonicalizes a workspace directory path for deterministic
+// HMAC-SHA256 codec key derivation across sessions in the same workspace.
+func normalizeWorkspaceKey(cwd string) string {
+	trimmed := strings.TrimSpace(cwd)
+	if trimmed == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	cleaned := filepath.Clean(normalized)
+	if cleaned == "." {
+		return ""
+	}
+	return cleaned
+}
+
+// deriveWorkspaceCodecKey derives a deterministic 24-hex-char ReversibleSessionCodec key
+// via HMAC-SHA256(secret, normalizeWorkspaceKey(cwd) + "|" + clientID) when cwd and secret
+// are non-empty, falling back to fallbackTenantKey when cwd or secret is empty.
+func deriveWorkspaceCodecKey(secret, cwd, clientID, fallbackTenantKey string) string {
+	normCwd := normalizeWorkspaceKey(cwd)
+	sec := strings.TrimSpace(secret)
+	if normCwd == "" || sec == "" {
+		return fallbackTenantKey
+	}
+	mac := hmac.New(sha256.New, []byte(sec))
+	_, _ = mac.Write([]byte(normCwd))
+	_, _ = mac.Write([]byte("|"))
+	_, _ = mac.Write([]byte(strings.TrimSpace(clientID)))
+	sum := mac.Sum(nil)
+	return hex.EncodeToString(sum[:12])
+}
+
+func (s *AcpProjectSession) canRecomputeUnbootedCodecKeyLocked() bool {
+	if s == nil || !s.hasExplicitCwd {
+		return false
+	}
+	if s.SessionID != "" || s.HibernatedSessionID != "" || s.MessageCount > 0 || s.persistedInDB || s.InitialAppendPrompt != "" {
+		return false
+	}
+	if s.Codec != nil && !s.Codec.IsEmpty() {
+		return false
+	}
+	return true
+}
+
+func (s *AcpProjectSession) refreshWorkspaceCodecKeyLocked() {
+	secret := resolveAccountCodecSecret(s.store())
+	ck := deriveWorkspaceCodecKey(secret, s.Cwd, s.ClientID, s.TenantKey)
+	if ck == "" {
+		ck = s.TenantKey
+	}
+	if ck == s.CodecKey && s.Codec != nil {
+		return
+	}
+	s.CodecKey = ck
+	if s.Codec == nil {
+		s.Codec = NewReversibleSessionCodec(ck)
+	} else {
+		s.Codec.SetTenantKey(ck)
+	}
+}
+
+// ApplyRestoredCodecKey applies persisted tenantKey and codecKey onto a restored session,
+// falling back to tenantKey when persisted codecKey is empty (legacy pre-W2 rows).
+func (s *AcpProjectSession) ApplyRestoredCodecKey(codecKey, tenantKey string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tenantKey != "" {
+		s.TenantKey = tenantKey
+	}
+	effectiveCodecKey := strings.TrimSpace(codecKey)
+	if effectiveCodecKey == "" {
+		effectiveCodecKey = s.TenantKey
+	}
+	s.CodecKey = effectiveCodecKey
+	if s.Codec == nil {
+		s.Codec = NewReversibleSessionCodec(effectiveCodecKey)
+	} else {
+		s.Codec.SetTenantKey(effectiveCodecKey)
+	}
+}
+
 func NewAcpProjectSession(convKey, cwd, systemText string) *AcpProjectSession {
+	return NewAcpProjectSessionWithStore(convKey, cwd, systemText, "", GlobalStore)
+}
+
+// NewAcpProjectSessionWithStore constructs a session using st to obtain the account codec
+// secret (falling back to a process-level secret if st is nil or not ready).
+func NewAcpProjectSessionWithStore(convKey, cwd, systemText, clientID string, st gwstore.SessionStore) *AcpProjectSession {
+	rawCwd := strings.TrimSpace(cwd)
+	hasExplicitCwd := normalizeWorkspaceKey(rawCwd) != ""
 	if cwd == "" {
 		cwd = DefaultCwd
 	}
 	tk := randomHex(12)
+	secret := resolveAccountCodecSecret(st)
+	ck := deriveWorkspaceCodecKey(secret, rawCwd, clientID, tk)
+	var injectedStore gwstore.SessionStore
+	if st != nil && st != GlobalStore {
+		injectedStore = st
+	}
 	return &AcpProjectSession{
 		ConvKey:             convKey,
 		TenantKey:           tk,
+		CodecKey:            ck,
+		hasExplicitCwd:      hasExplicitCwd,
 		Cwd:                 cwd,
+		ClientID:            strings.TrimSpace(clientID),
 		SystemText:          systemText,
 		InitialSystemText:   systemText,
-		Codec:               NewReversibleSessionCodec(tk),
+		Codec:               NewReversibleSessionCodec(ck),
 		McpToHostMap:        make(map[string]string),
 		ParkedCalls:         make(map[string]*ParkedMcpCall),
 		reportedToolCalls:   make(map[string]reportedToolIdentity),
@@ -526,6 +707,7 @@ func NewAcpProjectSession(convKey, cwd, systemText string) *AcpProjectSession {
 		ModelID:             DefaultModelID,
 		ThoughtLevel:        "medium",
 		queueSem:            make(chan struct{}, 1),
+		Store:               injectedStore,
 	}
 }
 
@@ -561,6 +743,7 @@ func (s *AcpProjectSession) claimTurnLocked() {
 	s.turnClaimCount++
 	s.turnClaimed = true
 	s.syncPhaseLocked()
+	recordMonitorTripActivity("")
 }
 
 func (s *AcpProjectSession) releaseTurnClaimLocked() {
@@ -572,6 +755,7 @@ func (s *AcpProjectSession) releaseTurnClaimLocked() {
 	}
 	s.turnClaimed = s.turnClaimCount > 0
 	s.syncPhaseLocked()
+	recordMonitorTripActivity("")
 }
 
 func (s *AcpProjectSession) releaseTurnClaim() {
@@ -701,6 +885,38 @@ func (s *AcpProjectSession) closeReadOnlyDB() {
 		_ = db.Close()
 	}
 	s.roDBMu.Unlock()
+}
+
+// CloseIdleReadOnlyDB closes any open per-session read-only SQLite handle when the
+// session is not actively streaming or spawning, releasing off-heap modernc.org/memory
+// mmap arenas and WAL read locks across idle/parked periods. The handle re-opens lazily
+// on demand on the next usage read. Returns true if an open handle was closed.
+func (s *AcpProjectSession) CloseIdleReadOnlyDB() bool {
+	if s == nil {
+		return false
+	}
+	s.roDBMu.RLock()
+	hasDB := s.roDB != nil
+	s.roDBMu.RUnlock()
+	if !hasDB {
+		return false
+	}
+	s.mu.Lock()
+	busy := s.IsBusy || s.spawning || s.activeTurn != nil
+	s.mu.Unlock()
+	if busy {
+		return false
+	}
+	s.roDBMu.Lock()
+	db := s.roDB
+	s.roDB = nil
+	s.roDBSid = ""
+	s.roDBPath = ""
+	if db != nil {
+		_ = db.Close()
+	}
+	s.roDBMu.Unlock()
+	return db != nil
 }
 
 func (s *AcpProjectSession) touchPromptActivity() {
@@ -891,9 +1107,10 @@ func parseConfigOptionValues(rawRes json.RawMessage) map[string]string {
 }
 
 // parseAdvertisedModelCount counts how many models session/new (or session/resume) advertised
-// in configOptions[id=="model"] (counting non-empty options entries, or 1 when currentValue is
-// non-empty) or legacy models.availableModels. Returns 0 when upstream returned no models
-// (e.g. an acp-worker booted during a transient upstream loadCodeAssist 503).
+// in configOptions[id=="model"] (counting ONLY non-empty options entries — never falling back to
+// currentValue when options is empty) or legacy models.availableModels. Returns 0 when upstream
+// returned no selectable models (e.g. an acp-worker booted during a transient upstream
+// loadCodeAssist 503 where currentValue still echoes a default model ID while options is []).
 func parseAdvertisedModelCount(rawRes json.RawMessage) int {
 	if len(rawRes) == 0 {
 		return 0
@@ -924,13 +1141,7 @@ func parseAdvertisedModelCount(rawRes json.RawMessage) int {
 				n++
 			}
 		}
-		if n > 0 {
-			return n
-		}
-		if opt.CurrentValue != nil && strings.TrimSpace(fmt.Sprint(opt.CurrentValue)) != "" {
-			return 1
-		}
-		return 0
+		return n
 	}
 	if parsed.Models != nil {
 		if len(parsed.Models.AvailableModels) > 0 {
@@ -941,6 +1152,135 @@ func parseAdvertisedModelCount(rawRes json.RawMessage) int {
 		}
 	}
 	return 0
+}
+
+// advertisedModelsContain reports whether session/new (or session/resume) explicitly advertised
+// modelID in configOptions[id=="model"].options or legacy models.availableModels. It intentionally
+// ignores currentValue/currentModelId so a worker whose catalog failed to populate (options: [])
+// or only partially populated is not mistaken for a healthy catalog containing modelID.
+func advertisedModelsContain(rawRes json.RawMessage, modelID string) bool {
+	target := strings.TrimSpace(modelID)
+	if len(rawRes) == 0 || target == "" {
+		return false
+	}
+	var parsed struct {
+		ConfigOptions []struct {
+			ID      string `json:"id"`
+			Options []struct {
+				Value any `json:"value"`
+			} `json:"options"`
+		} `json:"configOptions"`
+		Models *struct {
+			AvailableModels []json.RawMessage `json:"availableModels"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(rawRes, &parsed) != nil {
+		return false
+	}
+	for _, opt := range parsed.ConfigOptions {
+		if opt.ID != "model" {
+			continue
+		}
+		for _, item := range opt.Options {
+			if item.Value != nil && strings.TrimSpace(fmt.Sprint(item.Value)) == target {
+				return true
+			}
+		}
+		return false
+	}
+	if parsed.Models != nil {
+		for _, rawItem := range parsed.Models.AvailableModels {
+			var strVal string
+			if json.Unmarshal(rawItem, &strVal) == nil {
+				if strings.TrimSpace(strVal) == target {
+					return true
+				}
+				continue
+			}
+			var obj struct {
+				ID      string `json:"id"`
+				ModelID string `json:"modelId"`
+				Value   any    `json:"value"`
+			}
+			if json.Unmarshal(rawItem, &obj) == nil {
+				if strings.TrimSpace(obj.ID) == target || strings.TrimSpace(obj.ModelID) == target {
+					return true
+				}
+				if obj.Value != nil && strings.TrimSpace(fmt.Sprint(obj.Value)) == target {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+type processPerSessionEngine interface {
+	IsProcessPerSession() bool
+}
+
+// IsProcessPerSession reports whether this SharedAcpEngine runs with --process-per-session
+// (primary ws-bridge engine, where each session/new or session/resume spawns an isolated worker
+// subprocess with its own model catalog cache). Auxiliary engines (ws-media, ws-imagegen) omit
+// --process-per-session and share a single process.
+func (e *SharedAcpEngine) IsProcessPerSession() bool {
+	if e == nil {
+		return false
+	}
+	agentName := e.agentName
+	if agentName == "" {
+		agentName = McpBridgeName
+	}
+	return !e.auxiliary && agentName != ImageGenAgentName && agentName != MediaRelayAgentName
+}
+
+func engineIsProcessPerSession(eng acp.Engine) bool {
+	if eng == nil {
+		return false
+	}
+	if pps, ok := eng.(processPerSessionEngine); ok {
+		return pps.IsProcessPerSession()
+	}
+	return false
+}
+
+type emptyModelCatalogStreak struct {
+	gen   uint64
+	count int
+}
+
+var (
+	emptyModelCatalogMu     sync.Mutex
+	emptyModelCatalogCounts = map[acp.Engine]emptyModelCatalogStreak{}
+)
+
+func recordEmptyModelCatalogSpawn(eng acp.Engine, gen uint64) int {
+	if eng == nil {
+		return 1
+	}
+	emptyModelCatalogMu.Lock()
+	defer emptyModelCatalogMu.Unlock()
+	if len(emptyModelCatalogCounts) > 64 {
+		clear(emptyModelCatalogCounts)
+	}
+	cur := emptyModelCatalogCounts[eng]
+	if cur.gen != gen {
+		cur = emptyModelCatalogStreak{gen: gen, count: 0}
+	}
+	cur.count++
+	emptyModelCatalogCounts[eng] = cur
+	return cur.count
+}
+
+func resetEmptyModelCatalogStreak(eng acp.Engine, gen uint64) {
+	if eng == nil {
+		return
+	}
+	emptyModelCatalogMu.Lock()
+	if cur, ok := emptyModelCatalogCounts[eng]; ok && (gen == 0 || cur.gen == gen) {
+		delete(emptyModelCatalogCounts, eng)
+	}
+	emptyModelCatalogMu.Unlock()
 }
 
 func verifyConfigOptionAck(rawRes json.RawMessage, configID, expectedValue string) error {
@@ -1020,6 +1360,7 @@ func (s *AcpProjectSession) pinSessionConfigWithInitial(sid string, m *ModelInfo
 		}
 	}
 	if err == nil {
+		resetEmptyModelCatalogStreak(eng, engGen)
 		return applied, curOpts, nil
 	}
 	_ = eng.CloseSession(sid)
@@ -1030,25 +1371,36 @@ func (s *AcpProjectSession) pinSessionConfigWithInitial(sid string, m *ModelInfo
 		s.syncPhaseLocked()
 	}
 	s.mu.Unlock()
-	if modelPinFailed && parseAdvertisedModelCount(initialRaw) == 0 && isTransientColdStartModelPinErr("model", m.ID, err) {
+	if modelPinFailed && isTransientColdStartModelPinErr("model", m.ID, err) && !advertisedModelsContain(initialRaw, m.ID) {
+		advCount := parseAdvertisedModelCount(initialRaw)
+		isPPS := engineIsProcessPerSession(eng)
+		consec := recordEmptyModelCatalogSpawn(eng, engGen)
+		shouldPoison := !isPPS || consec >= 2
 		stopped, pending := false, false
-		if se, ok := eng.(*SharedAcpEngine); ok && se != nil {
-			stopped, pending = se.MarkPoisonedForRecycle(engGen, s)
-		} else if eng != nil && eng.IsAlive() {
-			eng.StopEngine()
-			stopped = true
+		if shouldPoison {
+			if se, ok := eng.(*SharedAcpEngine); ok && se != nil {
+				stopped, pending = se.MarkPoisonedForRecycle(engGen, s)
+			} else if eng != nil && eng.IsAlive() {
+				eng.StopEngine()
+				stopped = true
+			}
+			resetEmptyModelCatalogStreak(eng, engGen)
 		}
-		LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ACP engine advertised 0 models and rejected active model %s with -32602; recycling poisoned engine", m.ID), map[string]any{
-			"convKey":      s.ConvKey,
-			"sessionId":    sid,
-			"model":        m.ID,
-			"thoughtLevel": tier,
-			"engineGen":    engGen,
-			"stoppedNow":   stopped,
-			"pendingDrain": pending,
-			"error":        err.Error(),
+		LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ACP engine advertised %d models (missing %s) and rejected active model %s with -32602", advCount, m.ID, m.ID), map[string]any{
+			"convKey":                s.ConvKey,
+			"sessionId":              sid,
+			"model":                  m.ID,
+			"thoughtLevel":           tier,
+			"engineGen":              engGen,
+			"advertisedModelCount":   advCount,
+			"processPerSession":      isPPS,
+			"consecutiveEmptySpawns": consec,
+			"poisoned":               shouldPoison,
+			"stoppedNow":             stopped,
+			"pendingDrain":           pending,
+			"error":                  err.Error(),
 		})
-		msg := fmt.Sprintf("ACP engine booted with empty model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); recycling engine, retry shortly", m.ID)
+		msg := fmt.Sprintf("ACP engine booted with empty/partial model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); retry shortly", m.ID)
 		return "", nil, &emptyModelCacheBootError{
 			ModelID: m.ID,
 			Tier:    tier,
@@ -1208,6 +1560,7 @@ func (s *AcpProjectSession) clearCapacityFallbackLocked(resetStrikes bool) {
 		s.capacityFallbackStrikes = 0
 		s.capacityFallbackStrikeSid = ""
 	}
+	s.notifyGaugeChangeLocked()
 }
 
 // armCapacityFallbackLocked arms lower-tier capacity fallback with exponential backoff cooldown.
@@ -1249,6 +1602,7 @@ func (s *AcpProjectSession) armCapacityFallbackLocked(sid, tier, reason string, 
 		s.capacityFallbackUntil = now.Add(cooldown)
 	}
 	capacityFallbackEventsTotal.Add(1)
+	s.notifyGaugeChangeLocked()
 	return s.capacityFallbackStrikes, cooldown
 }
 
@@ -1491,7 +1845,7 @@ func (s *AcpProjectSession) addCompactionPendingLease(sid string, ttl time.Durat
 	}
 	now := time.Now()
 	s.mu.Lock()
-	if s.SessionID != sid || s.closing || s.spawning {
+	if s.SessionID != sid || s.isClosingOrAsyncLocked() || s.spawning {
 		s.mu.Unlock()
 		return nil
 	}
@@ -1567,9 +1921,9 @@ func (s *AcpProjectSession) supersedeAsCompactionTarget(sid string, markSidRollo
 	if s.HibernateIfSession(sid, reason) {
 		return true
 	}
-	// Wait if the target session is mid-PhaseClosing (e.g. compaction_pending_relay_pause or
+	// Wait if the target session is mid-PhaseClosing or async-closing (e.g. compaction_pending_relay_pause or
 	// Pass-1b compaction_pending_preempt calling eng.CloseSession) so we never drop supersede.
-	s.waitIfClosing(5 * time.Second)
+	s.waitIfClosing(s.effectiveCloseWaitTimeout())
 	if s.HibernateIfSession(sid, reason) {
 		return true
 	}
@@ -1578,7 +1932,7 @@ func (s *AcpProjectSession) supersedeAsCompactionTarget(sid string, markSidRollo
 	// and restarts never retain the superseded conversation.
 	var releasedRefs []*compactionTargetRef
 	s.mu.Lock()
-	if s.SessionID != "" || s.closing || s.spawning || s.IsBusy || s.turnClaimed || s.HibernatedSessionID != sid {
+	if s.SessionID != "" || s.isClosingOrAsyncLocked() || s.spawning || s.IsBusy || s.turnClaimed || s.HibernatedSessionID != sid {
 		s.mu.Unlock()
 		return false
 	}
@@ -1633,6 +1987,14 @@ func (s *AcpProjectSession) HibernateWorker(reason string, force bool) bool {
 	return s.hibernateWorker(reason, force, "")
 }
 
+// HibernateWorkerAsync transitions an eligible live session to PhaseHibernated immediately
+// under s.mu (clearing SessionID, saving HibernatedSessionID, updating phase/gauges, closing
+// roDB) and dispatches the blocking engine CloseSession work to asyncCloseFn instead of
+// blocking admission for 200-1500ms. If asyncCloseFn is nil, falls back to synchronous close.
+func (s *AcpProjectSession) HibernateWorkerAsync(reason string, force bool, asyncCloseFn func(eng acp.Engine, sid string, runClose func())) bool {
+	return s.hibernateWorkerWithClose(reason, force, "", asyncCloseFn)
+}
+
 // HibernateIfSession force-closes the worker only if it still runs ACP session sid and no new
 // request has claimed it. Delayed cleanup must use this so it can never close a session that a
 // later turn opened or is using.
@@ -1641,6 +2003,26 @@ func (s *AcpProjectSession) HibernateIfSession(sid, reason string) bool {
 		return false
 	}
 	return s.hibernateWorker(reason, true, sid)
+}
+
+// HibernateIfSessionAsync is the non-blocking capacity-eviction counterpart to HibernateIfSession:
+// it transitions the session to PhaseHibernated immediately under s.mu and hands engine
+// CancelSession/CloseSession execution to asyncCloseFn. If asyncCloseFn is nil, falls back to
+// synchronous close.
+func (s *AcpProjectSession) HibernateIfSessionAsync(sid, reason string, asyncCloseFn func(eng acp.Engine, sid string, runClose func())) bool {
+	if sid == "" {
+		return false
+	}
+	return s.hibernateWorkerWithClose(reason, true, sid, asyncCloseFn)
+}
+
+// hibernateWorkerAsyncClose is a package helper for non-forced idle capacity eviction that
+// transitions s to PhaseHibernated immediately and dispatches engine close work to asyncCloseFn.
+func hibernateWorkerAsyncClose(s *AcpProjectSession, reason string, asyncCloseFn func(eng acp.Engine, sid string, runClose func())) bool {
+	if s == nil {
+		return false
+	}
+	return s.HibernateWorkerAsync(reason, false, asyncCloseFn)
 }
 
 const hibernatedTurnHistoryMax = 16
@@ -1690,9 +2072,13 @@ func (s *AcpProjectSession) trimHibernatedTransientMemoryLocked(reason string, k
 }
 
 func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid string) bool {
+	return s.hibernateWorkerWithClose(reason, force, expectSid, nil)
+}
+
+func (s *AcpProjectSession) hibernateWorkerWithClose(reason string, force bool, expectSid string, asyncCloseFn func(eng acp.Engine, sid string, runClose func())) bool {
 	s.mu.Lock()
 	pNow := s.syncPhaseLocked()
-	if s.SessionID == "" || pNow == PhaseSpawning || pNow == PhaseClosing {
+	if s.SessionID == "" || pNow == PhaseSpawning || pNow == PhaseClosing || s.asyncClosingDone != nil {
 		s.mu.Unlock()
 		return false
 	}
@@ -1790,8 +2176,42 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 	}
 	sid := s.SessionID
 	prevGen := s.engineGen
-	doneCh := make(chan struct{})
-	s.beginCloseLocked(doneCh)
+	var doneCh chan struct{}
+	var asyncDone chan struct{}
+	var finishAsyncClose func()
+	if asyncCloseFn != nil {
+		asyncDone = make(chan struct{})
+		var finishAsyncOnce sync.Once
+		finishAsyncClose = func() {
+			finishAsyncOnce.Do(func() {
+				s.mu.Lock()
+				if s.asyncClosingDone == asyncDone {
+					s.asyncClosingDone = nil
+					s.asyncClosingSid = ""
+					s.asyncClosingFinish = nil
+				}
+				s.mu.Unlock()
+				close(asyncDone)
+			})
+		}
+		s.closing = false
+		s.closingDone = nil
+		s.asyncClosingDone = asyncDone
+		s.asyncClosingSid = sid
+		s.asyncClosingFinish = finishAsyncClose
+		s.SessionID = ""
+		s.engineGen = 0
+		s.PromptInFlight = false
+		s.PendingThoughtLevel = ""
+		if !s.IsBusy {
+			s.activeTurnToolChoice = TurnToolChoice{}
+		}
+		s.reportedToolCalls = nil
+		s.ParkedSince = time.Time{}
+	} else {
+		doneCh = make(chan struct{})
+		s.beginCloseLocked(doneCh)
+	}
 	s.orphanRelayHops = 0
 	s.lastOrphanRelayAt = time.Time{}
 	s.orphanCapLogged = false
@@ -1836,6 +2256,11 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 	if trimmedRefs := s.trimHibernatedTransientMemoryLocked(reason, keepResumeState); len(trimmedRefs) > 0 {
 		releasedRefs = append(releasedRefs, trimmedRefs...)
 	}
+	if asyncCloseFn != nil {
+		s.syncPhaseLocked()
+	} else {
+		s.notifyGaugeChangeLocked()
+	}
 	s.mu.Unlock()
 	if cancelPrompt != nil {
 		cancelPrompt()
@@ -1865,8 +2290,81 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 		}
 	}
 
-	var closeErr error
 	eng := s.engine()
+	if asyncCloseFn != nil {
+		notifyGlobalWorkerSlotFreed()
+		s.persistSessionAsync()
+		s.mu.Lock()
+		if s.SessionID == "" && !s.IsBusy && !s.spawning {
+			s.cachedInitToolsJSON = ""
+			s.cachedCurToolsJSON = ""
+		}
+		s.mu.Unlock()
+		LogEvent("ACP_HIBERNATE", fmt.Sprintf("Queued async close for idle session in shared engine for %s", s.ConvKey), map[string]any{
+			"reason":          reason,
+			"closedSessionId": sid,
+			"asyncClose":      true,
+		})
+		var closeOnce sync.Once
+		runClose := func() {
+			closeOnce.Do(func() {
+				defer finishAsyncClose()
+				// Defense-in-depth: acquire s.mu BEFORE CancelSession/CloseSession and abort
+				// if sid has already been re-established as live on s so a resumed session can
+				// never be cancelled or closed mid-stream.
+				s.mu.Lock()
+				reusedLive := s.SessionID == sid
+				s.mu.Unlock()
+				if reusedLive {
+					LogEvent("ACP_CLOSE_ABORTED", "Skipped async close because session was already resumed as live", map[string]any{
+						"convKey":   s.ConvKey,
+						"reason":    reason,
+						"sessionId": sid,
+					})
+					return
+				}
+				if prevGen == 0 || prevGen == eng.CurrentGen() {
+					if hasPendingParked {
+						eng.CancelSession(sid)
+					}
+					if closeErr := eng.CloseSession(sid); closeErr != nil {
+						s.mu.Lock()
+						liveNow := s.SessionID == sid
+						s.mu.Unlock()
+						if !liveNow {
+							eng.UnregisterSession(sid)
+							LogEvent("ACP_CLOSE_ERR", "Async close of hibernated worker failed; unregistered session", map[string]any{
+								"convKey":   s.ConvKey,
+								"reason":    reason,
+								"sessionId": sid,
+								"error":     closeErr.Error(),
+							})
+						}
+					}
+				} else {
+					s.mu.Lock()
+					liveNow := s.SessionID == sid
+					s.mu.Unlock()
+					if !liveNow {
+						eng.UnregisterSession(sid)
+					}
+				}
+				for _, ch := range pendingResultChans {
+					select {
+					case ch <- map[string]any{
+						"content": []map[string]any{{"type": "text", "text": "Session hibernated."}},
+						"isError": true,
+					}:
+					default:
+					}
+				}
+			})
+		}
+		asyncCloseFn(eng, sid, runClose)
+		return true
+	}
+
+	var closeErr error
 	if prevGen == 0 || prevGen == eng.CurrentGen() {
 		if hasPendingParked {
 			eng.CancelSession(sid)
@@ -1909,17 +2407,14 @@ func (s *AcpProjectSession) hibernateWorker(reason string, force bool, expectSid
 	}
 	notifyGlobalWorkerSlotFreed()
 	s.persistSession()
-	// Release cached serialized tool JSON strings while hibernated (recomputed lazily on next persist).
+	// Release cached serialized tool JSON strings while hibernated (recomputed lazily only when a
+	// full blob persist needs them). Preserve cachedInitToolsPtr/Len/Fp and cachedCurToolsPtr/Len/Fp
+	// so wake/restore and session_runner.go keep cached fingerprints without forcing redundant
+	// conversations-table rewrites.
 	s.mu.Lock()
 	if s.SessionID == "" && !s.IsBusy && !s.spawning {
 		s.cachedInitToolsJSON = ""
-		s.cachedInitToolsPtr = nil
-		s.cachedInitToolsLen = 0
-		s.cachedInitToolsFp = ""
 		s.cachedCurToolsJSON = ""
-		s.cachedCurToolsPtr = nil
-		s.cachedCurToolsLen = 0
-		s.cachedCurToolsFp = ""
 	}
 	s.mu.Unlock()
 	LogEvent("ACP_HIBERNATE", fmt.Sprintf("Closed idle session in shared engine for %s", s.ConvKey), map[string]any{
@@ -2576,18 +3071,64 @@ func (s *AcpProjectSession) HandleSessionTextChunk(updType, text string) {
 	}
 }
 
+const defaultSessionCloseWaitTimeout = 12 * time.Second
+
+func (s *AcpProjectSession) effectiveCloseWaitTimeout() time.Duration {
+	if s != nil {
+		s.mu.Lock()
+		d := s.closeWaitTimeoutOverride
+		s.mu.Unlock()
+		if d > 0 {
+			return d
+		}
+	}
+	return defaultSessionCloseWaitTimeout
+}
+
+func (s *AcpProjectSession) isClosingOrAsyncLocked() bool {
+	return s.closing || s.closingDone != nil || s.asyncClosingDone != nil
+}
+
 func (s *AcpProjectSession) waitIfClosing(maxWait time.Duration) {
+	if s == nil {
+		return
+	}
 	s.mu.Lock()
 	ch := s.closingDone
+	asyncCh := s.asyncClosingDone
 	s.mu.Unlock()
-	if ch == nil {
+	if ch == nil && asyncCh == nil {
+		return
+	}
+	if maxWait <= 0 {
 		return
 	}
 	t := time.NewTimer(maxWait)
 	defer t.Stop()
-	select {
-	case <-ch:
-	case <-t.C:
+	for {
+		if ch != nil {
+			select {
+			case <-ch:
+			case <-t.C:
+				return
+			}
+		}
+		if asyncCh != nil {
+			select {
+			case <-asyncCh:
+			case <-t.C:
+				return
+			}
+		}
+		s.mu.Lock()
+		nextCh := s.closingDone
+		nextAsyncCh := s.asyncClosingDone
+		s.mu.Unlock()
+		if (nextCh == nil || nextCh == ch) && (nextAsyncCh == nil || nextAsyncCh == asyncCh) {
+			return
+		}
+		ch = nextCh
+		asyncCh = nextAsyncCh
 	}
 }
 
@@ -2599,7 +3140,7 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 	if len(toolsCatalog) > 0 && !eng.Capabilities().McpHTTP {
 		return errors.New("upstream does not advertise required HTTP MCP transport")
 	}
-	s.waitIfClosing(5 * time.Second)
+	s.waitIfClosing(s.effectiveCloseWaitTimeout())
 	curGen := eng.CurrentGen()
 	demotedStaleGen := false
 	s.mu.Lock()
@@ -2622,7 +3163,7 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 	oldAgentMode := s.SessionAgentMode
 	msgCnt := s.MessageCount
 	cb := s.onBeforeSpawn
-	closing := s.closing
+	closing := s.closing || s.asyncClosingDone != nil
 	s.mu.Unlock()
 	if demotedStaleGen {
 		s.closeReadOnlyDB()
@@ -2772,17 +3313,26 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 	s.reportedToolCalls = nil
 	if s.InitialToolsCatalog == nil && (s.ToolFingerprint == "" || s.ToolFingerprint == toolCatalogFingerprint(toolsCatalog) || s.ToolFingerprint == legacyToolFingerprint(toolsCatalog)) {
 		// Legacy session restored from gateway.db without init_tools_json whose fingerprint matched toolsCatalog.
-		s.InitialToolsCatalog = append([]ToolDef(nil), toolsCatalog...)
-		s.DeclaredMcpTools = make(map[string]bool, len(toolsCatalog))
-		for _, t := range toolsCatalog {
+		internedCatalog, toolFp := internToolCatalog(toolsCatalog)
+		s.InitialToolsCatalog = internedCatalog
+		s.DeclaredMcpTools = make(map[string]bool, len(internedCatalog))
+		for _, t := range internedCatalog {
 			s.DeclaredMcpTools[t.Name] = true
 		}
-		s.ToolsCatalog = append([]ToolDef(nil), toolsCatalog...)
-		s.McpToHostMap = make(map[string]string, len(toolsCatalog))
-		for _, t := range toolsCatalog {
+		s.ToolsCatalog = internedCatalog
+		s.McpToHostMap = make(map[string]string, len(internedCatalog))
+		for _, t := range internedCatalog {
 			s.McpToHostMap[t.McpName] = t.Name
 		}
-		s.ToolFingerprint = toolCatalogFingerprint(toolsCatalog)
+		s.ToolFingerprint = toolFp
+		if len(internedCatalog) > 0 {
+			s.cachedInitToolsPtr = toolSliceDataPtr(internedCatalog)
+			s.cachedInitToolsLen = len(internedCatalog)
+			s.cachedInitToolsFp = toolFp
+			s.cachedCurToolsPtr = toolSliceDataPtr(internedCatalog)
+			s.cachedCurToolsLen = len(internedCatalog)
+			s.cachedCurToolsFp = toolFp
+		}
 	}
 	if s.Codec != nil {
 		s.Codec.SeedFromToolsCatalog(s.InitialToolsCatalog)
@@ -2838,84 +3388,130 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 			},
 		},
 	}
-	caps := eng.Capabilities()
-	wakeMethod := ""
-	var rawWakeRes json.RawMessage
-	var err error = errors.New("upstream does not advertise session recovery")
-	if caps.Resume {
-		wakeMethod = "session/resume"
-		rawWakeRes, err = eng.RPC(wakeMethod, params, 60*time.Second)
+	maxWakeAttempts := 1
+	if engineIsProcessPerSession(eng) {
+		maxWakeAttempts = 2
 	}
-	if err != nil && !isSessionNotFoundRPCError(err) && caps.Load {
-		wakeMethod = "session/load"
-		rawWakeRes, err = eng.RPC(wakeMethod, params, 90*time.Second)
-	}
-	if err != nil {
-		return err
-	}
-	rpcWakeMs := time.Since(t0).Milliseconds()
-
 	s.mu.Lock()
 	prevHibParked := s.HibernatedParkedCallIDs
 	prevHibMeta := s.HibernatedParkedCalls
-	s.SessionID = hibSid
-	s.HibernatedSessionID = ""
-	s.clearHibernatedParkedCallsLocked()
-	s.LastWakeMethod = wakeMethod
-	s.syncPhaseLocked()
-	needGenWatermark := s.LastSeenGenMetaIdx < 0
-	needStepWatermark := s.LastSeenDbStepIdx < 0
 	s.mu.Unlock()
 
-	if needGenWatermark {
-		if maxGen := s.readMaxSessionGenMetadataIdx(hibSid); maxGen >= 0 {
+	var (
+		wakeMethod  string
+		rpcWakeMs   int64
+		pinMs       int64
+		mInfo       *ModelInfo
+		appliedTier string
+		curOpts     map[string]string
+	)
+	for attempt := 0; attempt < maxWakeAttempts; attempt++ {
+		if attempt > 0 {
+			if err := eng.EnsureStarted(); err != nil {
+				return err
+			}
+		}
+		tAttempt := time.Now()
+		caps := eng.Capabilities()
+		wakeMethod = ""
+		var rawWakeRes json.RawMessage
+		var err error = errors.New("upstream does not advertise session recovery")
+		if caps.Resume {
+			wakeMethod = "session/resume"
+			rawWakeRes, err = eng.RPC(wakeMethod, params, 60*time.Second)
+		}
+		if err != nil && !isSessionNotFoundRPCError(err) && caps.Load {
+			wakeMethod = "session/load"
+			rawWakeRes, err = eng.RPC(wakeMethod, params, 90*time.Second)
+		}
+		if err != nil {
+			return err
+		}
+		rpcWakeMs = time.Since(tAttempt).Milliseconds()
+
+		s.mu.Lock()
+		s.SessionID = hibSid
+		s.HibernatedSessionID = ""
+		s.clearHibernatedParkedCallsLocked()
+		s.LastWakeMethod = wakeMethod
+		s.syncPhaseLocked()
+		needGenWatermark := s.LastSeenGenMetaIdx < 0
+		needStepWatermark := s.LastSeenDbStepIdx < 0
+		if !needGenWatermark && !needStepWatermark {
+			if s.LastPlannerBatchIdx < s.LastSeenDbStepIdx {
+				s.LastPlannerBatchIdx = s.LastSeenDbStepIdx
+			}
+			s.LastPlannerBatchNextPos = 0
+			s.LastPlannerBatchTotal = 0
+		}
+		s.mu.Unlock()
+
+		// Defer opening s.roDB on session/resume wake whenever both watermarks are already known.
+		if needGenWatermark || needStepWatermark {
+			if needGenWatermark {
+				if maxGen := s.readMaxSessionGenMetadataIdx(hibSid); maxGen >= 0 {
+					s.mu.Lock()
+					if s.LastSeenGenMetaIdx < maxGen {
+						s.LastSeenGenMetaIdx = maxGen
+					}
+					s.mu.Unlock()
+				}
+			}
+			if maxStep := s.readMaxSessionStepIdx(hibSid); maxStep >= 0 {
+				s.mu.Lock()
+				if needStepWatermark && s.LastSeenDbStepIdx < maxStep {
+					s.LastSeenDbStepIdx = maxStep
+				}
+				if s.LastPlannerBatchIdx < maxStep {
+					s.LastPlannerBatchIdx = maxStep
+				}
+				s.LastPlannerBatchNextPos = 0
+				s.LastPlannerBatchTotal = 0
+				s.mu.Unlock()
+			} else {
+				s.mu.Lock()
+				s.LastPlannerBatchNextPos = 0
+				s.LastPlannerBatchTotal = 0
+				s.mu.Unlock()
+			}
+		}
+
+		eng.RegisterListener(hibSid, s)
+		mInfo = ModelOrDefault(modelID)
+		tPin := time.Now()
+		appliedTier, curOpts, err = s.pinSessionConfigWithInitial(hibSid, mInfo, thoughtLevel, rawWakeRes)
+		pinMs = time.Since(tPin).Milliseconds()
+		if err != nil {
 			s.mu.Lock()
-			if s.LastSeenGenMetaIdx < maxGen {
-				s.LastSeenGenMetaIdx = maxGen
+			if !isSessionNotFoundRPCError(err) && s.SessionID == "" && s.HibernatedSessionID == "" {
+				s.HibernatedSessionID = hibSid
+				s.HibernatedParkedCallIDs = prevHibParked
+				s.HibernatedParkedCalls = prevHibMeta
+				s.syncPhaseLocked()
+			} else if s.SessionID == "" {
+				s.LastWakeMethod = ""
+				s.syncPhaseLocked()
 			}
 			s.mu.Unlock()
+			var emptyCacheErr *emptyModelCacheBootError
+			if attempt+1 < maxWakeAttempts && errors.As(err, &emptyCacheErr) {
+				LogEvent("SESSION_RESUME_EMPTY_MODEL_CACHE_RETRY", fmt.Sprintf("Retrying %s on fresh worker after transient empty/partial model catalog for %s", wakeMethod, mInfo.ID), map[string]any{
+					"convKey":      s.ConvKey,
+					"sessionId":    hibSid,
+					"method":       wakeMethod,
+					"model":        mInfo.ID,
+					"thoughtLevel": thoughtLevel,
+					"attempt":      attempt + 1,
+				})
+				continue
+			}
+			return err
 		}
-	}
-	if maxStep := s.readMaxSessionStepIdx(hibSid); maxStep >= 0 {
-		s.mu.Lock()
-		if needStepWatermark && s.LastSeenDbStepIdx < maxStep {
-			s.LastSeenDbStepIdx = maxStep
-		}
-		if s.LastPlannerBatchIdx < maxStep {
-			s.LastPlannerBatchIdx = maxStep
-		}
-		s.LastPlannerBatchNextPos = 0
-		s.LastPlannerBatchTotal = 0
-		s.mu.Unlock()
-	} else {
-		s.mu.Lock()
-		s.LastPlannerBatchNextPos = 0
-		s.LastPlannerBatchTotal = 0
-		s.mu.Unlock()
-	}
-
-	eng.RegisterListener(hibSid, s)
-	mInfo := ModelOrDefault(modelID)
-	tPin := time.Now()
-	appliedTier, curOpts, err := s.pinSessionConfigWithInitial(hibSid, mInfo, thoughtLevel, rawWakeRes)
-	if err != nil {
-		s.mu.Lock()
-		if !isSessionNotFoundRPCError(err) && s.SessionID == "" && s.HibernatedSessionID == "" {
-			s.HibernatedSessionID = hibSid
-			s.HibernatedParkedCallIDs = prevHibParked
-			s.HibernatedParkedCalls = prevHibMeta
-			s.syncPhaseLocked()
-		} else if s.SessionID == "" {
-			s.LastWakeMethod = ""
-			s.syncPhaseLocked()
-		}
-		s.mu.Unlock()
-		return err
+		break
 	}
 	if UseG1Credits && (curOpts == nil || curOpts["use_g1_credits"] != "true") {
 		_ = setAndVerifySessionConfigOptionWith(eng, hibSid, "use_g1_credits", "true", configOptionTimeout)
 	}
-	pinMs := time.Since(tPin).Milliseconds()
 	s.mu.Lock()
 	s.ModelID = mInfo.ID
 	s.ThoughtLevel = appliedTier
@@ -2950,13 +3546,13 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 		return errors.New("upstream does not advertise required HTTP MCP transport")
 	}
 	s.closeReadOnlyDB()
-	s.waitIfClosing(5 * time.Second)
+	s.waitIfClosing(s.effectiveCloseWaitTimeout())
 	s.mu.Lock()
 	prevLiveSid := s.SessionID
 	prevGen := s.engineGen
 	wasSpawning := s.spawning
 	cb := s.onBeforeSpawn
-	closing := s.closing
+	closing := s.closing || s.asyncClosingDone != nil
 	s.mu.Unlock()
 	if closing {
 		return &SoftError{StatusCode: 529, ErrorType: "overloaded_error", Message: "Session is closing; retry shortly"}
@@ -2991,23 +3587,35 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 	s.abortedSiblingCalls = nil
 	s.RelayedCalls = nil
 	s.reportedToolCalls = nil
-	s.InitialToolsCatalog = append([]ToolDef(nil), toolsCatalog...)
-	s.DeclaredMcpTools = make(map[string]bool, len(toolsCatalog))
-	for _, t := range toolsCatalog {
+	internedCatalog, toolFp := internToolCatalog(toolsCatalog)
+	s.InitialToolsCatalog = internedCatalog
+	s.DeclaredMcpTools = make(map[string]bool, len(internedCatalog))
+	for _, t := range internedCatalog {
 		s.DeclaredMcpTools[t.Name] = true
 	}
-	s.ToolsCatalog = append([]ToolDef(nil), toolsCatalog...)
-	s.McpToHostMap = make(map[string]string, len(toolsCatalog))
-	for _, t := range toolsCatalog {
+	s.ToolsCatalog = internedCatalog
+	s.ToolFingerprint = toolFp
+	s.cachedInitToolsPtr = nil
+	s.cachedInitToolsLen = 0
+	s.cachedInitToolsFp = ""
+	s.cachedInitToolsJSON = ""
+	s.cachedCurToolsPtr = nil
+	s.cachedCurToolsLen = 0
+	s.cachedCurToolsFp = ""
+	s.cachedCurToolsJSON = ""
+	s.McpToHostMap = make(map[string]string, len(internedCatalog))
+	for _, t := range internedCatalog {
 		s.McpToHostMap[t.McpName] = t.Name
 	}
 	tenantURL := fmt.Sprintf("http://127.0.0.1:%d/mcp/%s", GatewayPort, s.TenantKey)
+	s.notifyGaugeChangeLocked()
 	s.mu.Unlock()
 	if prevLiveSid != "" {
 		if prevGen == 0 || prevGen == eng.CurrentGen() {
 			if err := eng.CloseSession(prevLiveSid); err != nil {
 				s.mu.Lock()
 				s.SessionID = prevLiveSid
+				s.syncPhaseLocked()
 				s.mu.Unlock()
 				return err
 			}
@@ -3035,8 +3643,7 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 	}
 	appendPrompt := s.buildAppendSystemPrompt(toolsCatalog)
 
-	t0 := time.Now()
-	rawRes, err := eng.RPC("session/new", map[string]any{
+	newParams := map[string]any{
 		"cwd":        acpCwd,
 		"mcpServers": mcpServers,
 		"_meta": map[string]any{
@@ -3044,70 +3651,113 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 				"systemPrompt": map[string]any{"append": appendPrompt},
 			},
 		},
-	}, 120*time.Second)
-	if err != nil {
-		return err
 	}
-	rpcNewMs := time.Since(t0).Milliseconds()
-	var parsedNew struct {
-		SessionID string `json:"sessionId"`
+	maxSpawnAttempts := 1
+	if engineIsProcessPerSession(eng) {
+		maxSpawnAttempts = 2
 	}
-	if err := json.Unmarshal(rawRes, &parsedNew); err != nil || parsedNew.SessionID == "" {
-		return errors.New("Failed to start Antigravity conversation")
-	}
+	t0 := time.Now()
+	var (
+		newSid      string
+		rpcNewMs    int64
+		pinMs       int64
+		mInfo       *ModelInfo
+		appliedTier string
+		curOpts     map[string]string
+	)
+	for attempt := 0; attempt < maxSpawnAttempts; attempt++ {
+		if attempt > 0 {
+			if err := eng.EnsureStarted(); err != nil {
+				return err
+			}
+		}
+		tAttempt := time.Now()
+		rawRes, err := eng.RPC("session/new", newParams, 120*time.Second)
+		if err != nil {
+			return err
+		}
+		rpcNewMs = time.Since(tAttempt).Milliseconds()
+		var parsedNew struct {
+			SessionID string `json:"sessionId"`
+		}
+		if err := json.Unmarshal(rawRes, &parsedNew); err != nil || parsedNew.SessionID == "" {
+			return errors.New("Failed to start Antigravity conversation")
+		}
+		newSid = parsedNew.SessionID
 
-	s.mu.Lock()
-	s.SessionID = parsedNew.SessionID
-	s.HibernatedSessionID = ""
-	s.clearHibernatedParkedCallsLocked()
-	s.clearParkedToolImagesLocked()
-	s.InitialSystemText = s.SystemText
-	s.InitialAppendPrompt = appendPrompt
-	s.SessionAgentMode = activeMode
-	s.lastCompletedReqFp = ""
-	s.lastCompletedResult = TurnResult{}
-	s.lastCompletedAt = time.Time{}
-	staleCompRef := s.lastCompletedCompactionTarget
-	s.lastCompletedCompactionTarget = nil
-	s.ToolFingerprint = toolCatalogFingerprint(toolsCatalog)
-	s.MessageCount = 0
-	s.lastTurnAssistant = false
-	s.HistoryFingerprint = ""
-	s.cancelledHistoryFp = ""
-	s.contentAnchors = sessionContentAnchors{}
-	s.LastCachedReadTokens = 0
-	s.LastReportedContextUsed = 0
-	s.LastReportedContextSize = 0
-	s.resetCacheBurnLocked()
-	s.clearCapacityFallbackLocked(true)
-	s.lastTurnExplicitTier = false
-	s.highTierZeroCacheStreak = 0
-	s.orphanCapStreak = 0
-	s.wasCancelledTurn = false
-	s.LastSeenDbStepIdx = -1
-	s.LastPlannerBatchIdx = -1
-	s.LastPlannerBatchNextPos = 0
-	s.LastPlannerBatchTotal = 0
-	s.LastSeenGenMetaIdx = -1
-	s.LastWakeMethod = ""
-	s.syncPhaseLocked()
-	s.mu.Unlock()
-	staleCompRef.release()
-	eng.RegisterListener(parsedNew.SessionID, s)
+		s.mu.Lock()
+		s.SessionID = newSid
+		s.HibernatedSessionID = ""
+		s.clearHibernatedParkedCallsLocked()
+		s.clearParkedToolImagesLocked()
+		s.InitialSystemText = s.SystemText
+		s.InitialAppendPrompt = appendPrompt
+		s.SessionAgentMode = activeMode
+		s.lastCompletedReqFp = ""
+		s.lastCompletedResult = TurnResult{}
+		s.lastCompletedAt = time.Time{}
+		staleCompRef := s.lastCompletedCompactionTarget
+		s.lastCompletedCompactionTarget = nil
+		s.ToolFingerprint = toolFp
+		if len(s.InitialToolsCatalog) > 0 {
+			s.cachedInitToolsPtr = toolSliceDataPtr(s.InitialToolsCatalog)
+			s.cachedInitToolsLen = len(s.InitialToolsCatalog)
+			s.cachedInitToolsFp = toolFp
+			s.cachedCurToolsPtr = toolSliceDataPtr(s.ToolsCatalog)
+			s.cachedCurToolsLen = len(s.ToolsCatalog)
+			s.cachedCurToolsFp = toolFp
+		}
+		s.MessageCount = 0
+		s.lastTurnAssistant = false
+		s.HistoryFingerprint = ""
+		s.cancelledHistoryFp = ""
+		s.contentAnchors = sessionContentAnchors{}
+		s.LastCachedReadTokens = 0
+		s.LastReportedContextUsed = 0
+		s.LastReportedContextSize = 0
+		s.resetCacheBurnLocked()
+		s.clearCapacityFallbackLocked(true)
+		s.lastTurnExplicitTier = false
+		s.highTierZeroCacheStreak = 0
+		s.orphanCapStreak = 0
+		s.wasCancelledTurn = false
+		s.LastSeenDbStepIdx = -1
+		s.LastPlannerBatchIdx = -1
+		s.LastPlannerBatchNextPos = 0
+		s.LastPlannerBatchTotal = 0
+		s.LastSeenGenMetaIdx = -1
+		s.LastWakeMethod = ""
+		s.syncPhaseLocked()
+		s.mu.Unlock()
+		staleCompRef.release()
+		eng.RegisterListener(newSid, s)
 
-	s.mu.Lock()
-	modelID := s.ModelID
-	s.mu.Unlock()
-	mInfo := ModelOrDefault(modelID)
-	tPin := time.Now()
-	appliedTier, curOpts, err := s.pinSessionConfigWithInitial(parsedNew.SessionID, mInfo, thoughtLevel, rawRes)
-	if err != nil {
-		return err
+		s.mu.Lock()
+		modelID := s.ModelID
+		s.mu.Unlock()
+		mInfo = ModelOrDefault(modelID)
+		tPin := time.Now()
+		appliedTier, curOpts, err = s.pinSessionConfigWithInitial(newSid, mInfo, thoughtLevel, rawRes)
+		pinMs = time.Since(tPin).Milliseconds()
+		if err != nil {
+			var emptyCacheErr *emptyModelCacheBootError
+			if attempt+1 < maxSpawnAttempts && errors.As(err, &emptyCacheErr) {
+				LogEvent("SESSION_NEW_EMPTY_MODEL_CACHE_RETRY", fmt.Sprintf("Retrying session/new on fresh worker after transient empty/partial model catalog for %s", mInfo.ID), map[string]any{
+					"convKey":      s.ConvKey,
+					"failedSid":    newSid,
+					"model":        mInfo.ID,
+					"thoughtLevel": thoughtLevel,
+					"attempt":      attempt + 1,
+				})
+				continue
+			}
+			return err
+		}
+		break
 	}
 	if UseG1Credits && (curOpts == nil || curOpts["use_g1_credits"] != "true") {
-		_ = setAndVerifySessionConfigOptionWith(eng, parsedNew.SessionID, "use_g1_credits", "true", configOptionTimeout)
+		_ = setAndVerifySessionConfigOptionWith(eng, newSid, "use_g1_credits", "true", configOptionTimeout)
 	}
-	pinMs := time.Since(tPin).Milliseconds()
 	s.mu.Lock()
 	s.ModelID = mInfo.ID
 	s.ThoughtLevel = appliedTier
@@ -3117,7 +3767,7 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 
 	LogEvent("SESSION_NEW", "Opened 1M Pure-API ACP session in shared engine (Single-Port MCP)", map[string]any{
 		"convKey":       s.ConvKey,
-		"sessionId":     parsedNew.SessionID,
+		"sessionId":     newSid,
 		"model":         mInfo.ID,
 		"thoughtLevel":  appliedTier,
 		"mcpToolsCount": len(toolsCatalog),
@@ -3138,6 +3788,7 @@ func (s *AcpProjectSession) setClientIdentityLocked(ci ClientIdentity) {
 	if ci.ID == "" && ci.Label == "" && ci.Protocol == "" {
 		return
 	}
+	prevClientID := s.ClientID
 	if s.ClientID == "" || !isKnownSpecificClientID(s.ClientID) || ci.Known {
 		if ci.ID != "" {
 			s.ClientID = ci.ID
@@ -3148,6 +3799,9 @@ func (s *AcpProjectSession) setClientIdentityLocked(ci ClientIdentity) {
 	}
 	if ci.Protocol != "" && (s.Protocol == "" || !isKnownSpecificClientID(s.ClientID) || ci.Known) {
 		s.Protocol = ci.Protocol
+	}
+	if s.ClientID != prevClientID && s.canRecomputeUnbootedCodecKeyLocked() {
+		s.refreshWorkspaceCodecKeyLocked()
 	}
 }
 

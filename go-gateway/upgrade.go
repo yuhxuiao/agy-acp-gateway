@@ -898,6 +898,7 @@ func (gs *GatewayServer) prepareBinarySwitch() {
 	gs.mu.RUnlock()
 	for _, s := range idle {
 		s.HibernateWorker("acp_binary_switch", false)
+		gs.syncSessionGauge(s)
 	}
 	if len(idle) > 0 {
 		LogEvent("ACP_BINARY_SWITCH_PENDING", "New agy binary detected; idle workers hibernated, engine restarts when all turns finish", map[string]any{
@@ -928,6 +929,7 @@ func (gs *GatewayServer) prepareAgentModeSwitch() {
 	gs.mu.RUnlock()
 	for _, s := range idle {
 		s.HibernateWorker("acp_agent_mode_switch", false)
+		gs.syncSessionGauge(s)
 	}
 	if len(idle) > 0 {
 		LogEvent("AGENT_MODE_SWITCH_PENDING", "Hibernated idle workers for runtime ACP agent mode switch", map[string]any{
@@ -968,6 +970,7 @@ func (gs *GatewayServer) preparePoisonedEngineRecycle(exclude *AcpProjectSession
 		if s.HibernateWorker("acp_poison_recycle", false) {
 			hibernated++
 		}
+		gs.syncSessionGauge(s)
 	}
 	if hibernated > 0 {
 		LogEvent("ENGINE_POISON_RECYCLE_DRAIN", "Hibernated idle warm workers for poisoned ACP engine recycle", map[string]any{

@@ -17,12 +17,13 @@ import (
 )
 
 const (
-	peerFetchFreshTTL       = 2 * time.Second
-	peerFetchStaleTTL       = 5 * time.Minute
-	peerFetchTimeout        = 5 * time.Second
-	peerFetchRefreshTimeout = 18 * time.Second
-	maxMergedGatewayTurns   = 80
-	maxMergedRecentDbSteps  = 120
+	peerFetchFreshTTL           = 3500 * time.Millisecond
+	peerFetchStaleTTL           = 5 * time.Minute
+	peerFetchTimeout            = 5 * time.Second
+	peerFetchRefreshTimeout     = 3 * time.Second
+	peerQuotaLiteRefreshTimeout = 30 * time.Second
+	maxMergedGatewayTurns       = 80
+	maxMergedRecentDbSteps      = 120
 )
 
 type peerDashboardDecoded struct {
@@ -448,7 +449,7 @@ func fetchPeerQuotaLite(peer gwcfg.DashboardPeerConfig, forceQuota bool, fallbac
 
 	timeout := peerFetchTimeout
 	if forceQuota {
-		timeout = peerFetchRefreshTimeout
+		timeout = peerQuotaLiteRefreshTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -486,6 +487,7 @@ func fetchPeerQuotaLite(peer gwcfg.DashboardPeerConfig, forceQuota bool, fallbac
 					q := QuotaSnapshot{
 						Status:      lite.Status,
 						UpdatedAt:   lite.UpdatedAt,
+						Refreshing:  lite.Refreshing,
 						PlanTier:    lite.PlanTier,
 						Error:       lite.Error,
 						LastErrorAt: lite.LastErrorAt,
@@ -769,18 +771,23 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	snap := gwcfg.Current()
 	primDisabled := primaryAccountDisabled()
 
-	// Run self BuildDashboardPayload concurrently with peer warmup & fetches so a slow/hanging Primary
-	// never blocks child workers from refreshing.
+	// Short-circuit primary dashboard assembly in O(1) when primary is disabled; otherwise
+	// run self BuildDashboardPayload concurrently with peer fetches so a slow Primary never
+	// blocks child workers from refreshing.
 	var self map[string]any
 	var selfWg sync.WaitGroup
-	selfWg.Add(1)
-	go func() {
-		defer selfWg.Done()
-		self = BuildDashboardPayload(gw, forceQuota)
-	}()
+	if primDisabled {
+		self = buildDisabledPrimaryDashboardSkeleton()
+	} else {
+		selfWg.Add(1)
+		go func() {
+			defer selfWg.Done()
+			self = BuildDashboardPayload(gw, forceQuota)
+		}()
+	}
 
-	// On manual refresh (forceQuota), await startup of cold enabled authenticated non-primary workers
-	// with a bounded 5s budget so "同步额度" refreshes cold workers too.
+	// On manual refresh (forceQuota), trigger cold enabled authenticated non-primary worker warmup
+	// asynchronously so HTTP /api/dashboard?refresh=1 returns immediately without blocking.
 	if forceQuota && !isChildAccountWorker() && !testing.Testing() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
 		accs := GlobalAccountManager.ListAccounts()
 		var coldIDs []string
@@ -789,21 +796,25 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 				continue
 			}
 			if running, _, dashPort := GlobalAccountManager.IsWorkerRunning(acc.ID); !running || dashPort <= 0 {
-				coldIDs = append(coldIDs, acc.ID)
+				if GlobalAccountManager.shouldTriggerWorkerWarmup(acc.ID, manualQuotaRefreshDebounce) {
+					coldIDs = append(coldIDs, acc.ID)
+				}
 			}
 		}
 		if len(coldIDs) > 0 {
-			warmCtx, warmCancel := context.WithTimeout(context.Background(), 12*time.Second)
-			var warmWg sync.WaitGroup
-			for _, id := range coldIDs {
-				warmWg.Add(1)
-				go func(accID string) {
-					defer warmWg.Done()
-					_ = GlobalAccountManager.EnsureAccountWorkerRunningWithContext(warmCtx, accID)
-				}(id)
-			}
-			warmWg.Wait()
-			warmCancel()
+			go func(ids []string) {
+				warmCtx, warmCancel := context.WithTimeout(context.Background(), 12*time.Second)
+				defer warmCancel()
+				var warmWg sync.WaitGroup
+				for _, id := range ids {
+					warmWg.Add(1)
+					go func(accID string) {
+						defer warmWg.Done()
+						_ = GlobalAccountManager.EnsureAccountWorkerRunningWithContext(warmCtx, accID)
+					}(id)
+				}
+				warmWg.Wait()
+			}(coldIDs)
 		}
 	}
 
@@ -1135,12 +1146,17 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 		pCanary := cloneMapListWithInstance(res.decoded.CanaryRoutes, pID, pLabel)
 		pWarn := cloneMapListWithInstance(res.decoded.CacheWarnings, pID, pLabel)
 
+		peerQuota := cloneQuotaSnapshot(res.decoded.Quota)
+		if !res.reachable || res.stale {
+			peerQuota.Refreshing = false
+		}
+
 		if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
-			if strings.EqualFold(strings.TrimSpace(res.decoded.Quota.Status), "ok") && strings.TrimSpace(res.decoded.Quota.Error) == "" {
+			if strings.EqualFold(strings.TrimSpace(peerQuota.Status), "ok") && strings.TrimSpace(peerQuota.Error) == "" {
 				clearPeerQuotaErrorSeen(pID)
 				GlobalAccountManager.ClearQuotaSyncAuthError(pID)
-			} else if res.decoded.Quota.Error != "" && shouldRecordPeerQuotaError(pID, res.decoded.Quota) {
-				GlobalAccountManager.RecordQuotaSyncOutcome(pID, res.decoded.Quota.Error)
+			} else if peerQuota.Error != "" && shouldRecordPeerQuotaError(pID, peerQuota) {
+				GlobalAccountManager.RecordQuotaSyncOutcome(pID, peerQuota.Error)
 			}
 			if res.decoded.Health != nil && (res.decoded.Health.VerificationRequired || res.decoded.Health.State == "verification_required") {
 				vMsg := strings.TrimSpace(res.decoded.Health.VerificationReason)
@@ -1164,10 +1180,10 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 			}
 			if accCfg, ok := GlobalAccountManager.GetAccount(pID); ok {
 				if ov := normalizePlanTierHint(accCfg.PlanTierOverride); ov != "" {
-					res.decoded.Quota.PlanTier = ov
-					res.decoded.Quota.PlanLabel = planLabelForTier(ov)
+					peerQuota.PlanTier = ov
+					peerQuota.PlanLabel = planLabelForTier(ov)
 					if ov == "ultra_5x" {
-						if d := res.decoded.Quota.Deduction; d != nil && (d.Cap5hUsd > 0 || d.CapWeeklyUsd > 0) {
+						if d := peerQuota.Deduction; d != nil && (d.Cap5hUsd > 0 || d.CapWeeklyUsd > 0) {
 							d.Cap5hUsd, d.CapWeeklyUsd = 0, 0
 							d.PoolUsed5hUsd, d.PoolRem5hUsd = nil, nil
 							d.PoolUsedWeeklyUsd, d.PoolRemWeeklyUsd = nil, nil
@@ -1177,7 +1193,7 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 							d.RemEffectiveTokensAt99PctCache, d.RemEffectiveTokensAt0PctCache = nil, nil
 							d.BurnAnomaly5h, d.BurnAnomalyWeekly = nil, nil
 						}
-						if tp := res.decoded.Quota.ThirdPartyPool; tp != nil && (tp.Cap5hUsd > 0 || tp.CapWeeklyUsd > 0) {
+						if tp := peerQuota.ThirdPartyPool; tp != nil && (tp.Cap5hUsd > 0 || tp.CapWeeklyUsd > 0) {
 							tp.Cap5hUsd, tp.CapWeeklyUsd = 0, 0
 							tp.PoolUsed5hUsd, tp.PoolRem5hUsd = nil, nil
 							tp.PoolUsedWeeklyUsd, tp.PoolRemWeeklyUsd = nil, nil
@@ -1187,24 +1203,21 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 					}
 				}
 			}
-			if len(res.decoded.Quota.Groups) > 0 {
-				if tier := normalizePlanTierHint(res.decoded.Quota.PlanTier); tier != "" {
+			if len(peerQuota.Groups) > 0 {
+				if tier := normalizePlanTierHint(peerQuota.PlanTier); tier != "" {
 					GlobalAccountManager.SetAccountPlanTierHint(pID, tier)
 				}
 			}
-			SyncMonitorBudgetFromQuota(pID, &res.decoded.Quota, time.Now())
+			SyncMonitorBudgetFromQuota(pID, &peerQuota, time.Now())
 		}
 
 		peerIgnoredBurn := isAccountBurnAnomalyIgnored(pID)
-		peerQuota := res.decoded.Quota
 		if peerIgnoredBurn && peerQuota.Deduction != nil {
-			dCopy := *peerQuota.Deduction
-			dCopy.BurnAnomaly5h = nil
-			dCopy.BurnAnomalyWeekly = nil
-			peerQuota.Deduction = &dCopy
+			peerQuota.Deduction.BurnAnomaly5h = nil
+			peerQuota.Deduction.BurnAnomalyWeekly = nil
 		}
 		if primDisabled && promotedPeerQuota == nil && res.reachable {
-			qCopy := peerQuota
+			qCopy := cloneQuotaSnapshot(peerQuota)
 			promotedPeerQuota = &qCopy
 		}
 
@@ -1218,7 +1231,7 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 			"fetchedAt":     res.fetchedAt,
 			"gateway":       pGw,
 			"quota":         peerQuota,
-			"windows":       res.decoded.Windows,
+			"windows":       cloneWindowMap(res.decoded.Windows),
 			"canaryRoutes":  pCanary,
 			"cacheWarnings": pWarn,
 		}

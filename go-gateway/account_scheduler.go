@@ -11,7 +11,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -852,10 +851,12 @@ func (am *AccountManager) AcquireAccountInFlight(accountID string) func() {
 	}
 	c := am.counterForAccount(accountID)
 	c.Add(1)
+	recordMonitorTripActivity(accountID)
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			c.Add(-1)
+			recordMonitorTripActivity(accountID)
 		})
 	}
 }
@@ -1382,12 +1383,19 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 		st.consecutiveFails++
 		st.lastErrorAt = now
 		st.lastError = cleanMsg
-		if statusCode == http.StatusBadGateway || st.consecutiveFails >= 2 {
+		var coolDur time.Duration
+		switch {
+		case statusCode == http.StatusBadGateway:
+			coolDur = 15 * time.Second
+		case st.consecutiveFails >= 2:
+			coolDur = 20 * time.Second
+		case statusCode == http.StatusServiceUnavailable || statusCode == http.StatusGatewayTimeout:
+			// W3-03: 5s first-strike model-family cooldown on 503/504 prevents Turn-1 burst
+			// pile-ons onto a struggling account while allowing fast recovery.
+			coolDur = 5 * time.Second
+		}
+		if coolDur > 0 {
 			prev := st.familyCooldowns[fam]
-			coolDur := 20 * time.Second
-			if statusCode == http.StatusBadGateway {
-				coolDur = 15 * time.Second
-			}
 			until := now.Add(coolDur)
 			if !prev.Until.After(until) {
 				st.familyCooldowns[fam] = familyCooldownEntry{
@@ -2048,6 +2056,52 @@ func (am *AccountManager) ResolveGroupScope(r *http.Request) (grp *AccountGroup,
 		return nil, false, nil
 	}
 	hdrGrp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Agy-Group")))
+	if resolved := resolvedCallerAuthFromContext(r.Context()); resolved != nil {
+		if resolved.hasClientKey {
+			ck := resolved.clientKey
+			switch ck.Scope {
+			case ClientKeyScopeGlobal:
+				if hdrGrp != "" {
+					return nil, true, errors.New("X-Agy-Group header is not permitted for client API keys")
+				}
+				return nil, false, nil
+			case ClientKeyScopeGroup:
+				if hdrGrp != "" && hdrGrp != ck.ScopeID {
+					return nil, true, fmt.Errorf("X-Agy-Group %q cannot override API key bound to group %q", hdrGrp, ck.ScopeID)
+				}
+				matchedGrp, exists := am.GetGroup(ck.ScopeID)
+				if !exists {
+					return nil, true, fmt.Errorf("account group %q bound to this API key is not found", ck.ScopeID)
+				}
+				cp := matchedGrp
+				return &cp, true, nil
+			}
+			// ClientKeyScopeAccount: cannot match a group bound key; fall through to hdrGrp check.
+		} else if am == GlobalAccountManager && resolved.hasGroup {
+			matchedGrp := resolved.group
+			if hdrGrp != "" && hdrGrp != matchedGrp.ID {
+				return nil, true, fmt.Errorf("X-Agy-Group %q cannot override API key bound to group %q", hdrGrp, matchedGrp.ID)
+			}
+			cp := matchedGrp
+			return &cp, true, nil
+		} else if resolved.rawKey != "" && !(am == GlobalAccountManager && resolved.kind == callerAuthNone) {
+			if matchedGrp, ok := am.MatchesGroupKey(resolved.rawKey); ok {
+				if hdrGrp != "" && hdrGrp != matchedGrp.ID {
+					return nil, true, fmt.Errorf("X-Agy-Group %q cannot override API key bound to group %q", hdrGrp, matchedGrp.ID)
+				}
+				cp := matchedGrp
+				return &cp, true, nil
+			}
+		}
+		if hdrGrp != "" {
+			if matchedGrp, ok := am.GetGroup(hdrGrp); ok {
+				cp := matchedGrp
+				return &cp, true, nil
+			}
+			return nil, true, fmt.Errorf("account group %q is not found", hdrGrp)
+		}
+		return nil, false, nil
+	}
 	if reqK := requestKey(r); reqK != "" {
 		if ck, ok := GlobalClientKeys.MatchReadOnly(reqK); ok {
 			switch ck.Scope {
@@ -2325,11 +2379,21 @@ func (am *AccountManager) PerformAccountActionEx(req AccountActionRequest) (map[
 
 	switch act {
 	case "clear_cooldown":
+		if id != "" && id != "*" {
+			if _, ok := am.GetAccount(id); !ok {
+				return nil, fmt.Errorf("未找到账号 %q", id)
+			}
+		}
 		am.ClearAccountCooldown(id)
 		InvalidatePeerDashboardCache()
 		return map[string]any{"ok": true, "action": act, "accountId": id}, nil
 
 	case "clear_sticky":
+		if id != "" && id != "*" {
+			if _, ok := am.GetAccount(id); !ok {
+				return nil, fmt.Errorf("未找到账号 %q", id)
+			}
+		}
 		am.stickyMu.Lock()
 		removed := am.stickyLRU.clearForAccount(id)
 		am.stickyMu.Unlock()
@@ -2596,6 +2660,9 @@ func (am *AccountManager) PerformAccountActionEx(req AccountActionRequest) (map[
 		return map[string]any{"ok": true, "action": act, "accountId": id, "schedState": SchedStateDraining}, nil
 
 	case "enable":
+		if _, ok := am.GetAccount(id); !ok {
+			return nil, fmt.Errorf("未找到账号 %q", id)
+		}
 		opMu := am.accountOpLock(id)
 		opMu.Lock()
 		defer opMu.Unlock()
@@ -2629,6 +2696,9 @@ func (am *AccountManager) PerformAccountActionEx(req AccountActionRequest) (map[
 		return map[string]any{"ok": true, "action": act, "accountId": id, "schedState": SchedStateActive}, nil
 
 	case "disable":
+		if _, ok := am.GetAccount(id); !ok {
+			return nil, fmt.Errorf("未找到账号 %q", id)
+		}
 		opMu := am.accountOpLock(id)
 		opMu.Lock()
 		defer opMu.Unlock()
@@ -2688,21 +2758,12 @@ func (am *AccountManager) PerformAccountActionEx(req AccountActionRequest) (map[
 			return nil, pErr
 		}
 		t0 := time.Now()
-		tier, cnt := am.probeAccountModelsTier(acc)
+		tier, cnt, rawOut, cmdEnv, probeErr := am.probeAccountModelsTier(acc)
 		ms := int(time.Since(t0).Milliseconds())
-		if !testing.Testing() && cnt == 0 && fileExists(PatchedAgyBin) {
-			homeDir := am.AccountHomeDir(acc.ID)
-			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, PatchedAgyBin, am.accountModelsCmdArgs(acc.ID)...)
-			cmd.Dir = homeDir
-			cmd.Env = am.buildAccountSubprocessEnv(homeDir, proxy)
-			configureQuotaSubprocess(cmd)
-			if out, err := cmd.CombinedOutput(); err != nil {
-				statusCode, errType, msg := classifyHealthCheckFailure(string(out), err.Error(), proxy, cmd.Env)
-				am.RecordAccountOutcome(acc.ID, DefaultModelID, statusCode, errType, "", msg)
-				return nil, fmt.Errorf("健康探活失败: %s", msg)
-			}
+		if !testing.Testing() && probeErr != nil && fileExists(PatchedAgyBin) {
+			statusCode, errType, msg := classifyHealthCheckFailure(rawOut, probeErr.Error(), proxy, cmdEnv)
+			am.RecordAccountOutcome(acc.ID, DefaultModelID, statusCode, errType, "", msg)
+			return nil, fmt.Errorf("健康探活失败: %s", msg)
 		}
 		if usageErr := am.reprobeAccountUsageOnHealthCheck(acc); usageErr != "" {
 			am.RecordQuotaSyncOutcome(acc.ID, usageErr)
@@ -2762,7 +2823,7 @@ func (am *AccountManager) reprobeAccountUsageOnHealthCheck(acc AccountProfile) s
 	}
 	if acc.Primary {
 		ResetOfficialQuotaBackoff()
-		snap := FetchOfficialQuota(true)
+		snap := fetchOfficialQuotaSync()
 		if isActionableErr(snap.Error) {
 			return snap.Error
 		}
@@ -3382,13 +3443,74 @@ func extractJSONErrorEnvelope(raw []byte) (isErr bool, errType, errStatus, errMs
 	return false, "", "", "", 0
 }
 
+var (
+	streamTailEventErrorBytes     = []byte("event: error")
+	streamTailEventErrorNoSpBytes = []byte("event:error")
+	streamTailEventRespFailBytes  = []byte("event: response.failed")
+	streamTailEventRespFailNoSp   = []byte("event:response.failed")
+	streamTailJSONErrorKeyBytes   = []byte(`"error":`)
+	streamTailJSONErrorKeySpBytes = []byte(`"error"`)
+	streamTailStatusFailedBytes   = []byte(`"status":"failed"`)
+	streamTailStatusKeyBytes      = []byte(`"status"`)
+	streamTailFailedValBytes      = []byte(`"failed"`)
+)
+
+// streamTailMayContainUpstreamError performs a zero-allocation structural prefilter so
+// code prose mentioning "error" or "failed" never triggers SSE splitting or JSON unmarshaling.
+func streamTailMayContainUpstreamError(tail []byte) bool {
+	if len(tail) == 0 {
+		return false
+	}
+	if bytes.Contains(tail, streamTailJSONErrorKeyBytes) ||
+		bytes.Contains(tail, streamTailStatusFailedBytes) ||
+		bytes.Contains(tail, streamTailEventErrorBytes) ||
+		bytes.Contains(tail, streamTailEventRespFailBytes) ||
+		bytes.Contains(tail, streamTailEventErrorNoSpBytes) ||
+		bytes.Contains(tail, streamTailEventRespFailNoSp) {
+		return true
+	}
+	// Handle optional whitespace around ':' for `"error" :` or `"status" : "failed"`.
+	for off := 0; off < len(tail); {
+		idx := bytes.Index(tail[off:], streamTailJSONErrorKeySpBytes)
+		if idx < 0 {
+			break
+		}
+		p := off + idx + len(streamTailJSONErrorKeySpBytes)
+		for p < len(tail) && (tail[p] == ' ' || tail[p] == '\t') {
+			p++
+		}
+		if p < len(tail) && tail[p] == ':' {
+			return true
+		}
+		off += idx + len(streamTailJSONErrorKeySpBytes)
+	}
+	for off := 0; off < len(tail); {
+		idx := bytes.Index(tail[off:], streamTailStatusKeyBytes)
+		if idx < 0 {
+			break
+		}
+		p := off + idx + len(streamTailStatusKeyBytes)
+		for p < len(tail) && (tail[p] == ' ' || tail[p] == '\t') {
+			p++
+		}
+		if p < len(tail) && tail[p] == ':' {
+			p++
+			for p < len(tail) && (tail[p] == ' ' || tail[p] == '\t') {
+				p++
+			}
+			if bytes.HasPrefix(tail[p:], streamTailFailedValBytes) {
+				return true
+			}
+		}
+		off += idx + len(streamTailStatusKeyBytes)
+	}
+	return false
+}
+
 // inspectStreamTailForUpstreamError parses SSE frames or trailing JSON error envelopes in the rolling 2KB tail
 // so mid-stream upstream 429/529/ToS/auth errors are recorded accurately WITHOUT false positives on model text.
 func inspectStreamTailForUpstreamError(tail []byte) (failed bool, statusCode int, errType, errMsg string) {
-	if len(tail) == 0 {
-		return false, http.StatusOK, "", ""
-	}
-	if !bytes.Contains(tail, []byte("error")) && !bytes.Contains(tail, []byte("failed")) {
+	if !streamTailMayContainUpstreamError(tail) {
 		return false, http.StatusOK, "", ""
 	}
 
@@ -3455,23 +3577,39 @@ var hopByHopProxyHeaders = []string{
 }
 
 const (
-	internalLocalSlotFullHeader  = "X-Agy-Local-Slot-Full"
-	internalGlobalSlotFullHeader = "X-Agy-Global-Slot-Full"
-	internalSlotUsageHeader      = "X-Agy-Slot-Usage"
-	localSlotBusyHintTTL         = 3 * time.Second
-	localSlotUsageHintTTL        = 5 * time.Second
+	internalLocalSlotFullHeader     = "X-Agy-Local-Slot-Full"
+	internalGlobalSlotFullHeader    = "X-Agy-Global-Slot-Full"
+	internalSlotUsageHeader         = "X-Agy-Slot-Usage"
+	internalSlotUsageFinalHeader    = "X-Agy-Slot-Usage-Final"
+	internalWafPrompt429FinalHeader = "X-Agy-Waf-Prompt-429-Final"
+	localSlotBusyHintTTL            = 3 * time.Second
+	localSlotUsageHintTTL           = 5 * time.Second
 )
 
 var staticSkipProxyHeaders = func() map[string]bool {
-	m := make(map[string]bool, len(hopByHopProxyHeaders)+3)
+	m := make(map[string]bool, len(hopByHopProxyHeaders)+6)
 	for _, h := range hopByHopProxyHeaders {
 		m[http.CanonicalHeaderKey(h)] = true
 	}
 	m[http.CanonicalHeaderKey(internalLocalSlotFullHeader)] = true
 	m[http.CanonicalHeaderKey(internalGlobalSlotFullHeader)] = true
 	m[http.CanonicalHeaderKey(internalSlotUsageHeader)] = true
+	m[http.CanonicalHeaderKey(internalSlotUsageFinalHeader)] = true
+	m[http.CanonicalHeaderKey(internalWafPrompt429Header)] = true
+	m[http.CanonicalHeaderKey(internalWafPrompt429FinalHeader)] = true
 	return m
 }()
+
+func hasWafPrompt429SignalHeader(h http.Header) bool {
+	return HasWafPrompt429Header(h) || (h != nil && strings.TrimSpace(h.Get(internalWafPrompt429FinalHeader)) == "1")
+}
+
+func hasWafPrompt429ResponseSignal(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	return hasWafPrompt429SignalHeader(resp.Header) || hasWafPrompt429SignalHeader(resp.Trailer)
+}
 
 func isGlobalWorkerSlotError(statusCode int, errType, errMsg string, hdr http.Header) bool {
 	if hdr != nil && strings.TrimSpace(hdr.Get(internalGlobalSlotFullHeader)) == "1" {
@@ -3555,6 +3693,17 @@ func (am *AccountManager) RecordLocalSlotHint(accID string, occupied int64, mark
 		}
 	}
 	am.healthMu.Unlock()
+	if occupied >= 0 {
+		am.admitStateMu.Lock()
+		if am.childSlotSnaps == nil {
+			am.childSlotSnaps = make(map[string]childSlotCountSnap)
+		}
+		prev := am.childSlotSnaps[id]
+		prev.live = int(occupied)
+		prev.updatedAt = now
+		am.childSlotSnaps[id] = prev
+		am.admitStateMu.Unlock()
+	}
 }
 
 func (am *AccountManager) EffectiveOccupiedSlots(accID string, inFlight int64, maxConc int, now time.Time) int64 {
@@ -3624,9 +3773,30 @@ var proxyStreamBufPool = sync.Pool{
 	},
 }
 
+var proxySSEWriteTimeout = 30 * time.Second
+
 func streamProxyBodyAndRecordOutcome(w http.ResponseWriter, body io.ReadCloser, trackSSE bool) (streamComplete bool, midStreamStatus int, midStreamType, midStreamMsg string) {
 	defer body.Close()
-	flusher, _ := w.(http.Flusher)
+	var flusher http.Flusher
+	if trackSSE {
+		flusher, _ = w.(http.Flusher)
+	}
+	rc := http.NewResponseController(w)
+	defer func() {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}()
+	writeTimeout := proxySSEWriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = 30 * time.Second
+	}
+	var lastDeadlineRenew time.Time
+	renewWriteDeadline := func() {
+		now := time.Now()
+		if lastDeadlineRenew.IsZero() || now.Sub(lastDeadlineRenew) >= time.Second {
+			_ = rc.SetWriteDeadline(now.Add(writeTimeout))
+			lastDeadlineRenew = now
+		}
+	}
 	bufPtr := proxyStreamBufPool.Get().(*[]byte)
 	buf := *bufPtr
 	defer proxyStreamBufPool.Put(bufPtr)
@@ -3648,10 +3818,11 @@ func streamProxyBodyAndRecordOutcome(w http.ResponseWriter, body io.ReadCloser, 
 					tail = append(tail, chunk...)
 				}
 			}
+			renewWriteDeadline()
 			if _, wErr := w.Write(chunk); wErr != nil {
 				return false, 0, "", ""
 			}
-			if flusher != nil {
+			if trackSSE && flusher != nil {
 				flusher.Flush()
 			}
 		}
@@ -3673,12 +3844,23 @@ func streamProxyBodyAndRecordOutcome(w http.ResponseWriter, body io.ReadCloser, 
 
 type routeOutcomeWriter struct {
 	http.ResponseWriter
-	statusCode atomic.Int32
-	wroteHdr   atomic.Bool
+	statusCode   atomic.Int32
+	wroteHdr     atomic.Bool
+	wafPrompt429 atomic.Bool
+}
+
+func (rw *routeOutcomeWriter) consumeInternalHeaders() {
+	hdr := rw.ResponseWriter.Header()
+	if hasWafPrompt429SignalHeader(hdr) {
+		rw.wafPrompt429.Store(true)
+		hdr.Del(internalWafPrompt429Header)
+		hdr.Del(internalWafPrompt429FinalHeader)
+	}
 }
 
 func (rw *routeOutcomeWriter) WriteHeader(code int) {
 	if rw.wroteHdr.CompareAndSwap(false, true) {
+		rw.consumeInternalHeaders()
 		rw.statusCode.Store(int32(code))
 	}
 	rw.ResponseWriter.WriteHeader(code)
@@ -3686,6 +3868,7 @@ func (rw *routeOutcomeWriter) WriteHeader(code int) {
 
 func (rw *routeOutcomeWriter) Write(b []byte) (int, error) {
 	if rw.wroteHdr.CompareAndSwap(false, true) {
+		rw.consumeInternalHeaders()
 		rw.statusCode.Store(http.StatusOK)
 	}
 	return rw.ResponseWriter.Write(b)
@@ -3743,6 +3926,9 @@ func markRoutedSkipHealth(r *http.Request) {
 func recordPrimaryDirectOutcome(r *http.Request, statusCode int, errType, retryAfterHdr, errMsg string) {
 	if meta, ok := routedAccountMetaFromRequest(r); ok && !meta.skipHealth.Load() {
 		if meta.outcomeRecorded.CompareAndSwap(false, true) {
+			if statusCode == http.StatusTooManyRequests && isWafPrompt429InContext(r.Context()) {
+				return
+			}
 			if isGlobalWorkerSlotError(statusCode, errType, errMsg, nil) {
 				return
 			}

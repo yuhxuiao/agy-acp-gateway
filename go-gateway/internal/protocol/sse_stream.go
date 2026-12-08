@@ -17,6 +17,58 @@ type SSEStreamOptions struct {
 	DelayHeaders      bool
 }
 
+const (
+	sseDeadlineRenewInterval = time.Second
+	maxPooledSSEBufCap       = 64 * 1024
+)
+
+var sseBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 1024))
+	},
+}
+
+func acquireSSEBuf() *bytes.Buffer {
+	buf := sseBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func releaseSSEBuf(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() > maxPooledSSEBufCap {
+		return
+	}
+	buf.Reset()
+	sseBufPool.Put(buf)
+}
+
+func encodeSSEEventIntoBuf(buf *bytes.Buffer, evName string, payload any) error {
+	buf.WriteString("event: ")
+	buf.WriteString(evName)
+	buf.WriteString("\ndata: ")
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(true)
+	if err := enc.Encode(payload); err != nil {
+		return err
+	}
+	buf.WriteByte('\n')
+	return nil
+}
+
+func encodeSSEDataIntoBuf(buf *bytes.Buffer, payload any) error {
+	buf.WriteString("data: ")
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(true)
+	if err := enc.Encode(payload); err != nil {
+		return err
+	}
+	buf.WriteByte('\n')
+	return nil
+}
+
 // SSEStreamSession coordinates header commitment, response write-deadline renewal,
 // heartbeats, flushing, and serialized writes for one HTTP streaming response.
 type SSEStreamSession struct {
@@ -30,6 +82,7 @@ type SSEStreamSession struct {
 	delayHeaders     bool
 	headersCommitted bool
 	writeFailed      bool
+	lastDeadlineAt   time.Time
 
 	hbMu   sync.Mutex
 	hbDone chan struct{}
@@ -77,15 +130,29 @@ func (s *SSEStreamSession) applyStreamHeadersLocked() {
 }
 
 func (s *SSEStreamSession) renewDeadlineLocked() {
-	if s.rc != nil {
-		_ = s.rc.SetWriteDeadline(time.Now().Add(s.writeTimeout))
+	if s.rc == nil {
+		return
 	}
+	now := time.Now()
+	minInterval := sseDeadlineRenewInterval
+	if s.writeTimeout > 0 && s.writeTimeout/2 < minInterval {
+		minInterval = s.writeTimeout / 2
+	}
+	if !s.lastDeadlineAt.IsZero() && now.Sub(s.lastDeadlineAt) < minInterval {
+		return
+	}
+	s.lastDeadlineAt = now
+	_ = s.rc.SetWriteDeadline(now.Add(s.writeTimeout))
 }
 
 // ClearDeadline clears any per-write deadline on exit so the HTTP server can reclaim connections cleanly.
 func (s *SSEStreamSession) ClearDeadline() {
-	if s.rc != nil {
-		_ = s.rc.SetWriteDeadline(time.Time{})
+	s.mu.Lock()
+	s.lastDeadlineAt = time.Time{}
+	rc := s.rc
+	s.mu.Unlock()
+	if rc != nil {
+		_ = rc.SetWriteDeadline(time.Time{})
 	}
 }
 
@@ -152,9 +219,9 @@ func (s *SSEStreamSession) commitHeadersLocked(extra map[string]string) bool {
 	return true
 }
 
-func (s *SSEStreamSession) writeBytesLocked(raw []byte) bool {
+func (s *SSEStreamSession) writeBytesLockedErr(raw []byte, flush bool) error {
 	if s.writeFailed {
-		return false
+		return io.ErrClosedPipe
 	}
 	if !s.headersCommitted {
 		s.applyStreamHeadersLocked()
@@ -163,6 +230,42 @@ func (s *SSEStreamSession) writeBytesLocked(raw []byte) bool {
 	s.renewDeadlineLocked()
 	if len(raw) > 0 {
 		if _, err := s.w.Write(raw); err != nil {
+			s.writeFailed = true
+			return err
+		}
+	}
+	if flush && s.flusher != nil {
+		s.flusher.Flush()
+	}
+	if s.writeFailed {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+func (s *SSEStreamSession) writeBytesLocked(raw []byte) bool {
+	return s.writeBytesLockedErr(raw, true) == nil
+}
+
+func (s *SSEStreamSession) writeLocked(raw string) bool {
+	if s.writeFailed {
+		return false
+	}
+	if raw == "" {
+		return s.writeBytesLocked(nil)
+	}
+	if !s.headersCommitted {
+		s.applyStreamHeadersLocked()
+		s.headersCommitted = true
+	}
+	s.renewDeadlineLocked()
+	if sw, ok := s.w.(io.StringWriter); ok {
+		if _, err := sw.WriteString(raw); err != nil {
+			s.writeFailed = true
+			return false
+		}
+	} else {
+		if _, err := s.w.Write([]byte(raw)); err != nil {
 			s.writeFailed = true
 			return false
 		}
@@ -173,34 +276,13 @@ func (s *SSEStreamSession) writeBytesLocked(raw []byte) bool {
 	return !s.writeFailed
 }
 
-func (s *SSEStreamSession) writeLocked(raw string) bool {
-	if s.writeFailed {
-		return false
+// Flush flushes any buffered writes on the underlying http.Flusher.
+func (s *SSEStreamSession) Flush() {
+	s.mu.Lock()
+	if !s.writeFailed && s.flusher != nil {
+		s.flusher.Flush()
 	}
-	if raw == "" {
-		return s.writeBytesLocked(nil)
-	}
-	return s.writeBytesLocked([]byte(raw))
-}
-
-func formatSSEEventBytes(evName string, jsonBytes []byte) []byte {
-	var buf bytes.Buffer
-	buf.Grow(len(evName) + len(jsonBytes) + 16)
-	buf.WriteString("event: ")
-	buf.WriteString(evName)
-	buf.WriteString("\ndata: ")
-	buf.Write(jsonBytes)
-	buf.WriteString("\n\n")
-	return buf.Bytes()
-}
-
-func formatSSEDataBytes(jsonBytes []byte) []byte {
-	var buf bytes.Buffer
-	buf.Grow(len(jsonBytes) + 8)
-	buf.WriteString("data: ")
-	buf.Write(jsonBytes)
-	buf.WriteString("\n\n")
-	return buf.Bytes()
+	s.mu.Unlock()
 }
 
 // WriteRaw commits headers if needed, renews the write deadline, writes raw bytes, and flushes.
@@ -217,48 +299,70 @@ func (s *SSEStreamSession) WriteRawBytes(raw []byte) bool {
 	return s.writeBytesLocked(raw)
 }
 
-// WriteSSEEvent marshals payload as JSON and writes an `event: <ev>\ndata: <json>\n\n` frame.
-func (s *SSEStreamSession) WriteSSEEvent(evName string, payload any) bool {
+// WriteJSONEvent encodes v directly into a pooled buffer as `event: <event>\ndata: <json>\n\n`,
+// commits headers if needed, writes without string copies, and flushes.
+func (s *SSEStreamSession) WriteJSONEvent(event string, v any) error {
 	s.mu.Lock()
 	if s.writeFailed {
 		s.mu.Unlock()
-		return false
+		return io.ErrClosedPipe
 	}
 	s.mu.Unlock()
-	b, _ := json.Marshal(payload)
-	frame := formatSSEEventBytes(evName, b)
+
+	buf := acquireSSEBuf()
+	defer releaseSSEBuf(buf)
+	if err := encodeSSEEventIntoBuf(buf, event, v); err != nil {
+		return err
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.writeBytesLocked(frame)
+	return s.writeBytesLockedErr(buf.Bytes(), true)
+}
+
+// WriteDataJSON encodes v directly into a pooled buffer as `data: <json>\n\n`,
+// commits headers if needed, writes without string copies, and flushes.
+func (s *SSEStreamSession) WriteDataJSON(v any) error {
+	s.mu.Lock()
+	if s.writeFailed {
+		s.mu.Unlock()
+		return io.ErrClosedPipe
+	}
+	s.mu.Unlock()
+
+	buf := acquireSSEBuf()
+	defer releaseSSEBuf(buf)
+	if err := encodeSSEDataIntoBuf(buf, v); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.writeBytesLockedErr(buf.Bytes(), true)
+}
+
+// WriteSSEEvent marshals payload as JSON and writes an `event: <ev>\ndata: <json>\n\n` frame.
+func (s *SSEStreamSession) WriteSSEEvent(evName string, payload any) bool {
+	return s.WriteJSONEvent(evName, payload) == nil
 }
 
 // WriteSSEData marshals payload as JSON and writes a `data: <json>\n\n` frame.
 func (s *SSEStreamSession) WriteSSEData(payload any) bool {
-	s.mu.Lock()
-	if s.writeFailed {
-		s.mu.Unlock()
-		return false
-	}
-	s.mu.Unlock()
-	b, _ := json.Marshal(payload)
-	frame := formatSSEDataBytes(b)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.writeBytesLocked(frame)
+	return s.WriteDataJSON(payload) == nil
 }
 
 // WriteSSEComment writes a W3C SSE comment line `: <comment>\n\n`.
 func (s *SSEStreamSession) WriteSSEComment(comment string) bool {
+	buf := acquireSSEBuf()
+	defer releaseSSEBuf(buf)
+	buf.WriteString(": ")
+	buf.WriteString(comment)
+	buf.WriteString("\n\n")
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.writeFailed {
 		return false
 	}
-	var buf bytes.Buffer
-	buf.Grow(len(comment) + 4)
-	buf.WriteString(": ")
-	buf.WriteString(comment)
-	buf.WriteString("\n\n")
 	return s.writeBytesLocked(buf.Bytes())
 }
 
@@ -361,22 +465,80 @@ func (sw *StreamWriter) WriteStream(fn func(w io.Writer) error) bool {
 	return !sw.s.writeFailed
 }
 
+// WriteJSONEvent writes `event: <event>\ndata: <json>\n\n` via a pooled buffer with deadline renewal & Flush.
+func (sw *StreamWriter) WriteJSONEvent(event string, v any) error {
+	if sw.s.writeFailed {
+		return io.ErrClosedPipe
+	}
+	buf := acquireSSEBuf()
+	defer releaseSSEBuf(buf)
+	if err := encodeSSEEventIntoBuf(buf, event, v); err != nil {
+		return err
+	}
+	return sw.s.writeBytesLockedErr(buf.Bytes(), true)
+}
+
+// WriteDataJSON writes `data: <json>\n\n` via a pooled buffer with deadline renewal & Flush.
+func (sw *StreamWriter) WriteDataJSON(v any) error {
+	if sw.s.writeFailed {
+		return io.ErrClosedPipe
+	}
+	buf := acquireSSEBuf()
+	defer releaseSSEBuf(buf)
+	if err := encodeSSEDataIntoBuf(buf, v); err != nil {
+		return err
+	}
+	return sw.s.writeBytesLockedErr(buf.Bytes(), true)
+}
+
+// WriteJSONEventNoFlush writes `event: <event>\ndata: <json>\n\n` via a pooled buffer without flushing.
+// Call sw.Flush() once after writing a batch of events.
+func (sw *StreamWriter) WriteJSONEventNoFlush(event string, v any) error {
+	if sw.s.writeFailed {
+		return io.ErrClosedPipe
+	}
+	buf := acquireSSEBuf()
+	defer releaseSSEBuf(buf)
+	if err := encodeSSEEventIntoBuf(buf, event, v); err != nil {
+		return err
+	}
+	return sw.s.writeBytesLockedErr(buf.Bytes(), false)
+}
+
+// WriteDataJSONNoFlush writes `data: <json>\n\n` via a pooled buffer without flushing.
+// Call sw.Flush() once after writing a batch of events.
+func (sw *StreamWriter) WriteDataJSONNoFlush(v any) error {
+	if sw.s.writeFailed {
+		return io.ErrClosedPipe
+	}
+	buf := acquireSSEBuf()
+	defer releaseSSEBuf(buf)
+	if err := encodeSSEDataIntoBuf(buf, v); err != nil {
+		return err
+	}
+	return sw.s.writeBytesLockedErr(buf.Bytes(), false)
+}
+
+// WriteRawBytesNoFlush writes raw bytes with header commitment and throttled deadline renewal without flushing.
+func (sw *StreamWriter) WriteRawBytesNoFlush(raw []byte) bool {
+	return sw.s.writeBytesLockedErr(raw, false) == nil
+}
+
+// Flush flushes any buffered writes on the underlying http.Flusher.
+func (sw *StreamWriter) Flush() {
+	if !sw.s.writeFailed && sw.s.flusher != nil {
+		sw.s.flusher.Flush()
+	}
+}
+
 // WriteSSEEvent writes `event: <evName>\ndata: <json>\n\n` with deadline renewal & Flush.
 func (sw *StreamWriter) WriteSSEEvent(evName string, payload any) bool {
-	if sw.s.writeFailed {
-		return false
-	}
-	b, _ := json.Marshal(payload)
-	return sw.s.writeBytesLocked(formatSSEEventBytes(evName, b))
+	return sw.WriteJSONEvent(evName, payload) == nil
 }
 
 // WriteSSEData writes `data: <json>\n\n` with deadline renewal & Flush.
 func (sw *StreamWriter) WriteSSEData(payload any) bool {
-	if sw.s.writeFailed {
-		return false
-	}
-	b, _ := json.Marshal(payload)
-	return sw.s.writeBytesLocked(formatSSEDataBytes(b))
+	return sw.WriteDataJSON(payload) == nil
 }
 
 // StartHeartbeat begins emitting periodic heartbeat frames via frameFn (or custom fn under stream lock).

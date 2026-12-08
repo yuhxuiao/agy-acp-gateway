@@ -42,3 +42,17 @@ func TestCompareLruCandidates(t *testing.T) {
 		t.Fatal("cold unprotected candidate must evict before protected warm candidate")
 	}
 }
+
+func BenchmarkW3_09_DerivePhaseAndClassifyCacheMiss(b *testing.B) {
+	in := PhaseInputs{
+		HasSessionID:   true,
+		PromptInFlight: true,
+		ParkedCalls:    0,
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = DerivePhase(in)
+		_ = ClassifyCacheMissSpec(1200, 96000, 800, 97200, 4500, false)
+	}
+}

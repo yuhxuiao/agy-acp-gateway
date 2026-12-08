@@ -1,6 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,11 +16,494 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	gwcfg "agy-acp-gateway-go/internal/config"
 	"agy-acp-gateway-go/internal/protocol"
 )
+
+var metricsGzipWriterPool = sync.Pool{
+	New: func() any {
+		zw, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return zw
+	},
+}
+
+func gzipBytesBestSpeed(raw []byte) []byte {
+	var buf bytes.Buffer
+	buf.Grow(len(raw)/3 + 64)
+	zw := metricsGzipWriterPool.Get().(*gzip.Writer)
+	zw.Reset(&buf)
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+	zw.Reset(io.Discard)
+	metricsGzipWriterPool.Put(zw)
+	return buf.Bytes()
+}
+
+func stripWeakETagPrefix(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && (s[0] == 'W' || s[0] == 'w') && s[1] == '/' {
+		return strings.TrimSpace(s[2:])
+	}
+	return s
+}
+
+func etagMatches(ifNoneMatch, target string) bool {
+	ifNoneMatch = strings.TrimSpace(ifNoneMatch)
+	target = strings.TrimSpace(target)
+	if ifNoneMatch == "" || target == "" {
+		return false
+	}
+	if ifNoneMatch == "*" {
+		return true
+	}
+	normTarget := stripWeakETagPrefix(target)
+	for _, part := range strings.Split(ifNoneMatch, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "" {
+			continue
+		}
+		if cand == "*" || stripWeakETagPrefix(cand) == normTarget {
+			return true
+		}
+	}
+	return false
+}
+
+// --- W2-02: /api/dashboard 2-second pre-serialized + pre-gzip + weak ETag cache ---
+
+const apiDashboardCacheTTL = 2 * time.Second
+
+type apiDashboardCacheKey struct {
+	gs              *GatewayServer
+	storeTurnsUsage uint64
+	storeConv       uint64
+	mutationGen     uint64
+	promptsInFlight int
+	gauges          PrometheusSessionGauges
+}
+
+type apiDashboardCacheEntry struct {
+	rawBytes []byte
+	gzBytes  []byte
+	weakETag string
+	builtAt  time.Time
+	cacheKey apiDashboardCacheKey
+}
+
+var (
+	apiDashboardCacheGen  atomic.Uint64
+	apiDashboardRespCache struct {
+		mu    sync.RWMutex
+		entry apiDashboardCacheEntry
+	}
+)
+
+func invalidateAPIDashboardCache() {
+	apiDashboardCacheGen.Add(1)
+}
+
+func currentAPIDashboardCacheKey(gs *GatewayServer) apiDashboardCacheKey {
+	var turnsUsage, conv uint64
+	if GlobalStore != nil {
+		turnsUsage = GlobalStore.TurnsAndUsageVersion()
+		conv = GlobalStore.ConvVersion()
+	}
+	return apiDashboardCacheKey{
+		gs:              gs,
+		storeTurnsUsage: turnsUsage,
+		storeConv:       conv,
+		mutationGen:     apiDashboardCacheGen.Load(),
+		promptsInFlight: promptsInFlightCount(),
+		gauges:          gs.AtomicSessionGauges(),
+	}
+}
+
+// --- W2-01: Typed top-level JSON decode & raw-byte tools cache fastpath ---
+
+// PrecomputedToolsCatalog carries tool catalog metadata computed once from raw JSON bytes
+// via sanitizeAndHashToolsRaw so downstream handlers can skip redundant JSON unmarshaling.
+type PrecomputedToolsCatalog struct {
+	Catalog     []ToolDef
+	ToolFp      string
+	ToolDigests []string
+}
+
+type precomputedToolsCatalogCtxKey struct{}
+
+// withPrecomputedToolsCatalog attaches a pre-sanitized tool catalog to r's context.
+func withPrecomputedToolsCatalog(r *http.Request, tc PrecomputedToolsCatalog) *http.Request {
+	if r == nil {
+		return nil
+	}
+	return r.WithContext(context.WithValue(r.Context(), precomputedToolsCatalogCtxKey{}, tc))
+}
+
+// precomputedToolsCatalogFromContext retrieves a pre-sanitized tool catalog attached by the HTTP layer.
+func precomputedToolsCatalogFromContext(ctx context.Context) (PrecomputedToolsCatalog, bool) {
+	if ctx == nil {
+		return PrecomputedToolsCatalog{}, false
+	}
+	tc, ok := ctx.Value(precomputedToolsCatalogCtxKey{}).(PrecomputedToolsCatalog)
+	return tc, ok
+}
+
+type projectedToolsBodyKey struct {
+	toolFp   string
+	wafStamp wafStateKey
+}
+
+var projectedToolsBodyCache = struct {
+	mu      sync.RWMutex
+	entries map[projectedToolsBodyKey][]any
+}{
+	entries: make(map[projectedToolsBodyKey][]any, 128),
+}
+
+// projectedToolsBodyForCatalog returns an immutable cached []any projection of catalog so
+// downstream body["tools"] consumers (sanitizeAndHashTools, DetectClientIdentity) observe
+// identical tool metadata without unmarshaling the inbound raw tools JSON on cache hits.
+func projectedToolsBodyForCatalog(catalog []ToolDef, toolFp string) []any {
+	if len(catalog) == 0 {
+		return []any{}
+	}
+	key := projectedToolsBodyKey{toolFp: toolFp, wafStamp: currentWafStateKey()}
+	projectedToolsBodyCache.mu.RLock()
+	if cached, ok := projectedToolsBodyCache.entries[key]; ok {
+		projectedToolsBodyCache.mu.RUnlock()
+		return cached
+	}
+	projectedToolsBodyCache.mu.RUnlock()
+
+	proj := make([]any, 0, len(catalog))
+	for _, td := range catalog {
+		if td.Name == AwaitToolName || td.Name == CallToolName {
+			continue
+		}
+		proj = append(proj, map[string]any{
+			"name":         td.Name,
+			"description":  td.Description,
+			"input_schema": td.Parameters,
+		})
+	}
+	proj = proj[:len(proj):len(proj)]
+
+	projectedToolsBodyCache.mu.Lock()
+	if len(projectedToolsBodyCache.entries) >= 128 {
+		clear(projectedToolsBodyCache.entries)
+	}
+	projectedToolsBodyCache.entries[key] = proj
+	projectedToolsBodyCache.mu.Unlock()
+	return proj
+}
+
+// decodeHotJSONScalarOrValue decodes one already-validated top-level JSON field value
+// preserving numbers as json.Number while avoiding json.Decoder allocations for scalars.
+func decodeHotJSONScalarOrValue(raw json.RawMessage) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty json value")
+	}
+	switch trimmed[0] {
+	case 'n':
+		if bytes.Equal(trimmed, []byte("null")) {
+			return nil, nil
+		}
+	case 't':
+		if bytes.Equal(trimmed, []byte("true")) {
+			return true, nil
+		}
+	case 'f':
+		if bytes.Equal(trimmed, []byte("false")) {
+			return false, nil
+		}
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, err
+		}
+		return s, nil
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return json.Number(string(trimmed)), nil
+	}
+	var v any
+	if err := unmarshalJSONPreserveNumbers(trimmed, &v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// decodeHotAPIRequestBody decodes a JSON request object keeping "tools" as raw JSON bytes
+// so warm turns resolve sanitizeAndHashToolsRaw(rawTools) in O(1) without unmarshaling
+// large tool schemas into nested []any maps, while preserving 100% of top-level fields.
+func decodeHotAPIRequestBody(rawBody []byte, path string) (map[string]any, *PrecomputedToolsCatalog, error) {
+	trimmedBody := bytes.TrimSpace(rawBody)
+	if len(trimmedBody) == 0 {
+		return nil, nil, errors.New("unexpected end of JSON input")
+	}
+	var rawTop map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedBody, &rawTop); err != nil {
+		return nil, nil, err
+	}
+	if rawTop == nil {
+		return nil, nil, nil
+	}
+	body := make(map[string]any, len(rawTop))
+	var precomp *PrecomputedToolsCatalog
+	for k, rawVal := range rawTop {
+		if k == "tools" &&
+			(path != "/v1/responses" || !bytes.Contains(rawVal, []byte(`"custom"`))) &&
+			!bytes.Contains(rawVal, []byte(CallToolName)) &&
+			!bytes.Contains(rawVal, []byte(AwaitToolName)) {
+			trimmed := bytes.TrimSpace(rawVal)
+			if bytes.Equal(trimmed, []byte("null")) {
+				body["tools"] = nil
+				continue
+			}
+			if len(trimmed) > 0 && trimmed[0] == '[' {
+				cat, fp, digests, tErr := sanitizeAndHashToolsRaw(trimmed)
+				if tErr == nil {
+					precomp = &PrecomputedToolsCatalog{
+						Catalog:     cat,
+						ToolFp:      fp,
+						ToolDigests: digests,
+					}
+					body["tools"] = projectedToolsBodyForCatalog(cat, fp)
+					continue
+				}
+			}
+		}
+		v, err := decodeHotJSONScalarOrValue(rawVal)
+		if err != nil {
+			return nil, nil, err
+		}
+		body[k] = v
+	}
+	return body, precomp, nil
+}
+
+// --- W2-05: Reuse pre-marshaled ParkedMcpCall.RawArgsJSON across protocol emitters ---
+
+// resolveToolCallArgsJSON returns pre-marshaled JSON argument bytes for each call in calls,
+// reusing ParkedMcpCall.RawArgsJSON from the session when available and falling back to json.Marshal(tc.Input).
+func (gs *GatewayServer) resolveToolCallArgsJSON(convKey string, calls []ToolCallItem) []json.RawMessage {
+	if len(calls) == 0 {
+		return nil
+	}
+	out := make([]json.RawMessage, len(calls))
+	var sess *AcpProjectSession
+	if gs != nil && convKey != "" {
+		gs.mu.RLock()
+		sess = gs.sessions[convKey]
+		gs.mu.RUnlock()
+	}
+	if sess != nil {
+		sess.mu.Lock()
+		for i, tc := range calls {
+			if p, ok := sess.ParkedCalls[tc.ID]; ok && len(p.RawArgsJSON) > 0 {
+				out[i] = p.RawArgsJSON
+			}
+		}
+		sess.mu.Unlock()
+	}
+	for i, tc := range calls {
+		if len(out[i]) == 0 {
+			out[i], _ = json.Marshal(tc.Input)
+		}
+	}
+	return out
+}
+
+func ensureWafPrompt429Flag(ctx context.Context) (context.Context, *atomic.Bool) {
+	if ctx != nil {
+		if flag, ok := ctx.Value(wafPrompt429SignalKey{}).(*atomic.Bool); ok && flag != nil {
+			return ctx, flag
+		}
+	}
+	return WithWafPrompt429Flag(ctx)
+}
+
+func isPromptWaf429Response(statusCode int, flag *atomic.Bool, err error) bool {
+	if statusCode != http.StatusTooManyRequests {
+		return false
+	}
+	return (flag != nil && flag.Load()) || IsWafPrompt429Error(err)
+}
+
+// --- W2-08: Compact typed SSE delta structs (zero map[string]any per token) ---
+
+type sseMsgThinkingBlock struct {
+	Type     string `json:"type"`
+	Thinking string `json:"thinking"`
+}
+
+type sseMsgTextBlock struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type sseMsgBlockStartThinking struct {
+	Type         string              `json:"type"`
+	Index        int                 `json:"index"`
+	ContentBlock sseMsgThinkingBlock `json:"content_block"`
+}
+
+type sseMsgBlockStartText struct {
+	Type         string          `json:"type"`
+	Index        int             `json:"index"`
+	ContentBlock sseMsgTextBlock `json:"content_block"`
+}
+
+type sseMsgThinkingDelta struct {
+	Type     string `json:"type"`
+	Thinking string `json:"thinking"`
+}
+
+type sseMsgTextDelta struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type sseMsgSignatureDelta struct {
+	Type      string `json:"type"`
+	Signature string `json:"signature"`
+}
+
+type sseMsgBlockDeltaThinking struct {
+	Type  string              `json:"type"`
+	Index int                 `json:"index"`
+	Delta sseMsgThinkingDelta `json:"delta"`
+}
+
+type sseMsgBlockDeltaText struct {
+	Type  string          `json:"type"`
+	Index int             `json:"index"`
+	Delta sseMsgTextDelta `json:"delta"`
+}
+
+type sseMsgBlockDeltaSignature struct {
+	Type  string               `json:"type"`
+	Index int                  `json:"index"`
+	Delta sseMsgSignatureDelta `json:"delta"`
+}
+
+type sseMsgBlockStop struct {
+	Type  string `json:"type"`
+	Index int    `json:"index"`
+}
+
+type sseMsgPing struct {
+	Type string `json:"type"`
+}
+
+type sseChatDeltaRole struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type sseChatDeltaText struct {
+	Content string `json:"content"`
+}
+
+type sseChatDeltaReasoning struct {
+	ReasoningContent string `json:"reasoning_content"`
+}
+
+type sseChatChoiceRole struct {
+	Index        int              `json:"index"`
+	Delta        sseChatDeltaRole `json:"delta"`
+	FinishReason *string          `json:"finish_reason"`
+}
+
+type sseChatChoiceText struct {
+	Index        int              `json:"index"`
+	Delta        sseChatDeltaText `json:"delta"`
+	FinishReason *string          `json:"finish_reason"`
+}
+
+type sseChatChoiceReasoning struct {
+	Index        int                   `json:"index"`
+	Delta        sseChatDeltaReasoning `json:"delta"`
+	FinishReason *string               `json:"finish_reason"`
+}
+
+type sseChatChunkRole struct {
+	ID      string               `json:"id"`
+	Object  string               `json:"object"`
+	Created int64                `json:"created"`
+	Model   string               `json:"model"`
+	Choices [1]sseChatChoiceRole `json:"choices"`
+}
+
+type sseChatChunkText struct {
+	ID      string               `json:"id"`
+	Object  string               `json:"object"`
+	Created int64                `json:"created"`
+	Model   string               `json:"model"`
+	Choices [1]sseChatChoiceText `json:"choices"`
+}
+
+type sseChatChunkReasoning struct {
+	ID      string                    `json:"id"`
+	Object  string                    `json:"object"`
+	Created int64                     `json:"created"`
+	Model   string                    `json:"model"`
+	Choices [1]sseChatChoiceReasoning `json:"choices"`
+}
+
+type sseRespReasoningDelta struct {
+	Type           string `json:"type"`
+	SequenceNumber int    `json:"sequence_number"`
+	ItemID         string `json:"item_id"`
+	OutputIndex    int    `json:"output_index"`
+	SummaryIndex   int    `json:"summary_index"`
+	Delta          string `json:"delta"`
+}
+
+type sseRespTextDelta struct {
+	Type           string `json:"type"`
+	SequenceNumber int    `json:"sequence_number"`
+	ItemID         string `json:"item_id"`
+	OutputIndex    int    `json:"output_index"`
+	ContentIndex   int    `json:"content_index"`
+	Delta          string `json:"delta"`
+	Logprobs       [0]any `json:"logprobs"`
+}
+
+func acceptsGzipEncoding(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	for _, hdr := range r.Header.Values("Accept-Encoding") {
+		for _, item := range strings.Split(hdr, ",") {
+			part := strings.TrimSpace(item)
+			if part == "" {
+				continue
+			}
+			enc := part
+			qVal := 1.0
+			if semi := strings.IndexByte(part, ';'); semi >= 0 {
+				enc = strings.TrimSpace(part[:semi])
+				for _, param := range strings.Split(part[semi+1:], ";") {
+					param = strings.TrimSpace(param)
+					if len(param) >= 2 && (param[0] == 'q' || param[0] == 'Q') && strings.HasPrefix(strings.TrimSpace(param[1:]), "=") {
+						rawQ := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(param[1:]), "="))
+						if parsed, err := strconv.ParseFloat(rawQ, 64); err == nil {
+							qVal = parsed
+						}
+					}
+				}
+			}
+			if strings.EqualFold(enc, "gzip") && qVal > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 var (
 	sseHeartbeatInterval = 10 * time.Second
@@ -494,9 +982,15 @@ func normalizeFunctionOutputContent(outVal any) any {
 	}
 }
 
+const (
+	childSlotUsageFinalTrailer    = "X-Agy-Slot-Usage-Final"
+	childWafPrompt429FinalTrailer = internalWafPrompt429FinalHeader
+)
+
 type childSlotHeaderWriter struct {
 	http.ResponseWriter
 	gs        *GatewayServer
+	reqCtx    context.Context
 	committed atomic.Bool
 }
 
@@ -506,15 +1000,25 @@ func (cw *childSlotHeaderWriter) stamp() {
 	}
 	if cw.gs != nil {
 		cw.Header().Set(internalSlotUsageHeader, fmt.Sprintf("%d/%d", cw.gs.CountOccupiedWorkerSlots(), effectiveMaxLiveWorkers()))
-		cw.Header().Add("Trailer", internalSlotUsageHeader)
+		// Register ONLY the dedicated final trailer so net/http keeps X-Agy-Slot-Usage in the initial headers.
+		cw.Header().Add("Trailer", childSlotUsageFinalTrailer)
 	}
+	// Register ONLY the dedicated final WAF trailer (never internalWafPrompt429Header) so net/http
+	// keeps initial X-Agy-Waf-Prompt-429 headers intact for pre-header 429s while allowing post-SSE-heartbeat
+	// 429s to propagate X-Agy-Waf-Prompt-429-Final via HTTP chunked trailers.
+	cw.Header().Add("Trailer", childWafPrompt429FinalTrailer)
 }
 
 func (cw *childSlotHeaderWriter) finish() {
-	if !cw.committed.Load() || cw.gs == nil {
+	if !cw.committed.Load() {
 		return
 	}
-	cw.Header().Set(internalSlotUsageHeader, fmt.Sprintf("%d/%d", cw.gs.CountOccupiedWorkerSlots(), effectiveMaxLiveWorkers()))
+	if cw.gs != nil {
+		cw.Header().Set(childSlotUsageFinalTrailer, fmt.Sprintf("%d/%d", cw.gs.CountOccupiedWorkerSlots(), effectiveMaxLiveWorkers()))
+	}
+	if isWafPrompt429InContext(cw.reqCtx) {
+		cw.Header().Set(childWafPrompt429FinalTrailer, "1")
+	}
 }
 
 func (cw *childSlotHeaderWriter) WriteHeader(code int) {
@@ -585,6 +1089,7 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		defer gs.syncSessionGauge(sess)
 		sess.HandleMcpHTTP(w, r)
 		return
 	}
@@ -603,7 +1108,9 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 	}
 
 	if gatewayHealth {
-		if !checkAPIAuth(w, r) {
+		var ok bool
+		r, ok = checkAPIAuthWithRequest(w, r)
+		if !ok {
 			return
 		}
 	} else if dashboardPath {
@@ -611,10 +1118,11 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			return
 		}
 	} else if strings.HasPrefix(path, "/v1/") || strings.HasPrefix(path, "/v1beta/") {
-		if !checkAPIAuth(w, r) {
+		var ok bool
+		r, ok = checkAPIAuthWithRequest(w, r)
+		if !ok {
 			return
 		}
-		var ok bool
 		r, ok = enforceClientKeyModelAllowlist(w, r)
 		if !ok {
 			return
@@ -629,10 +1137,31 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			return
 		}
 		if isChildAccountWorker() {
-			cw := &childSlotHeaderWriter{ResponseWriter: w, gs: gs}
+			wafCtx, _ := ensureWafPrompt429Flag(r.Context())
+			r = r.WithContext(wafCtx)
+			cw := &childSlotHeaderWriter{ResponseWriter: w, gs: gs, reqCtx: wafCtx}
 			defer cw.finish()
 			w = cw
 		}
+	}
+
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && strings.HasPrefix(path, "/api/") {
+		defer invalidateAPIDashboardCache()
+	}
+
+	if r.Method == http.MethodGet && path == "/api/internal/metrics-lite" {
+		if !isLoopbackRemoteAddr(r.RemoteAddr) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"loopback only"}`))
+			return
+		}
+		g := gs.AtomicSessionGauges()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = fmt.Fprintf(w, `{"liveWorkers":%d,"maxLiveWorkers":%d,"hibernatedSessions":%d,"promptsInFlight":%d,"parkedCalls":%d,"capacityFallbackActive":%d}`,
+			g.LiveWorkers, effectiveMaxLiveWorkers(), g.HibernatedSessions, promptsInFlightCount(), g.ParkedCalls, g.CapacityFallbackActive)
+		return
 	}
 
 	if r.Method == http.MethodGet && path == "/api/internal/worker-slots" {
@@ -655,7 +1184,10 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			return
 		}
 		var body HibernateLRURequest
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		clearReadDeadline := beginPostBodyReadDeadline(w)
+		decErr := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body)
+		clearReadDeadline()
+		if decErr != nil && !errors.Is(decErr, io.EOF) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
@@ -679,7 +1211,10 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			CallIDs    []string `json:"callIds"`
 			Reason     string   `json:"reason"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		clearReadDeadline := beginPostBodyReadDeadline(w)
+		decErr := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body)
+		clearReadDeadline()
+		if decErr != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
@@ -699,7 +1234,10 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			return
 		}
 		var body MonitorPolicy
-		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		clearReadDeadline := beginPostBodyReadDeadline(w)
+		decErr := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body)
+		clearReadDeadline()
+		if decErr != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
@@ -726,6 +1264,20 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		}
 		stopped := StopImageGenEngineIfIdle()
 		warm := GlobalImageGen != nil && GlobalImageGen.IsWarm()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "stopped": stopped, "warm": warm})
+		return
+	}
+
+	if r.Method == http.MethodPost && path == "/api/internal/stop-idle-mediarelay" {
+		if !isLoopbackRemoteAddr(r.RemoteAddr) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"error":"loopback only"}`))
+			return
+		}
+		stopped := StopMediaRelayEngineIfIdle()
+		warm := GlobalMediaRelay != nil && GlobalMediaRelay.IsWarm()
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "stopped": stopped, "warm": warm})
 		return
@@ -766,7 +1318,9 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
 			return
 		}
+		clearReadDeadline := beginPostBodyReadDeadline(w)
 		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, 4097))
+		clearReadDeadline()
 		if readErr != nil || len(rawBody) > 4096 || json.Unmarshal(rawBody, &body) != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -830,7 +1384,9 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
 			return
 		}
+		clearReadDeadline := beginPostBodyReadDeadline(w)
 		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, 4097))
+		clearReadDeadline()
 		if readErr != nil || len(rawBody) > 4096 || json.Unmarshal(rawBody, &body) != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "invalid json"})
@@ -891,25 +1447,96 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 	}
 
 	if r.Method == http.MethodGet && (path == "/" || path == "/dashboard") {
+		rawHTML, gzHTML, etag := DashboardHTMLAssets()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-		w.Header().Set("Pragma", "no-cache")
-		_, _ = w.Write([]byte(RenderDashboardHTML()))
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		w.Header().Set("Vary", "Accept-Encoding")
+		if etagMatches(r.Header.Get("If-None-Match"), etag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if acceptsGzipEncoding(r) && len(gzHTML) > 0 {
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(gzHTML)))
+			_, _ = w.Write(gzHTML)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(rawHTML)))
+		_, _ = w.Write(rawHTML)
 		return
 	}
 
 	if r.Method == http.MethodGet && path == "/api/dashboard" {
 		force := r.URL.Query().Get("refresh") == "1"
 		localOnly := r.URL.Query().Get("local_only") == "1" || strings.TrimSpace(r.Header.Get("X-Agy-Federated-Hop")) != ""
-		var payload map[string]any
-		if localOnly {
-			payload = BuildDashboardPayload(gs, force)
-		} else {
-			payload = BuildFederatedDashboardPayload(gs, force)
+		cacheable := !force && !localOnly && r.URL.RawQuery == ""
+
+		var (
+			rawBytes []byte
+			gzBytes  []byte
+			weakETag string
+			hit      bool
+		)
+		var cacheKey apiDashboardCacheKey
+		if cacheable {
+			cacheKey = currentAPIDashboardCacheKey(gs)
+			apiDashboardRespCache.mu.RLock()
+			ent := apiDashboardRespCache.entry
+			if len(ent.rawBytes) > 0 && ent.cacheKey == cacheKey && time.Since(ent.builtAt) < apiDashboardCacheTTL {
+				rawBytes = ent.rawBytes
+				gzBytes = ent.gzBytes
+				weakETag = ent.weakETag
+				hit = true
+			}
+			apiDashboardRespCache.mu.RUnlock()
 		}
+		if !hit {
+			var payload map[string]any
+			if localOnly {
+				payload = BuildDashboardPayload(gs, force)
+			} else {
+				payload = BuildFederatedDashboardPayload(gs, force)
+			}
+			encoded, _ := json.Marshal(payload)
+			rawBytes = append(encoded, '\n')
+			sum := sha256.Sum256(rawBytes)
+			weakETag = `W/"` + hex.EncodeToString(sum[:8]) + `"`
+			if cacheable {
+				gzBytes = gzipBytesBestSpeed(rawBytes)
+				apiDashboardRespCache.mu.Lock()
+				apiDashboardRespCache.entry = apiDashboardCacheEntry{
+					rawBytes: rawBytes,
+					gzBytes:  gzBytes,
+					weakETag: weakETag,
+					builtAt:  time.Now(),
+					cacheKey: cacheKey,
+				}
+				apiDashboardRespCache.mu.Unlock()
+			} else if force {
+				invalidateAPIDashboardCache()
+			}
+		}
+
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-		_ = json.NewEncoder(w).Encode(payload)
+		w.Header().Set("ETag", weakETag)
+		w.Header().Set("Cache-Control", "private, no-cache")
+		w.Header().Set("Vary", "Accept-Encoding")
+		if etagMatches(r.Header.Get("If-None-Match"), weakETag) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if acceptsGzipEncoding(r) {
+			if len(gzBytes) == 0 {
+				gzBytes = gzipBytesBestSpeed(rawBytes)
+			}
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(gzBytes)))
+			_, _ = w.Write(gzBytes)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(rawBytes)))
+		_, _ = w.Write(rawBytes)
 		return
 	}
 
@@ -927,9 +1554,13 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 
 	if r.Method == http.MethodGet && path == "/api/quota" {
 		force := r.URL.Query().Get("refresh") == "1"
-		payload := BuildDashboardPayload(gs, force)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
+		if primaryAccountDisabled() {
+			_ = json.NewEncoder(w).Encode(buildLightweightFederatedQuotaPayload(force))
+			return
+		}
+		payload := BuildDashboardPayload(gs, force)
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"now":     payload["now"],
 			"gateway": payload["gateway"],
@@ -948,8 +1579,20 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 	}
 
 	if r.Method == http.MethodGet && path == "/metrics" {
+		metricsBody := RenderPrometheusMetrics(gs)
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		_, _ = w.Write([]byte(RenderPrometheusMetrics(gs)))
+		w.Header().Add("Vary", "Accept-Encoding")
+		if acceptsGzipEncoding(r) {
+			w.Header().Set("Content-Encoding", "gzip")
+			zw := metricsGzipWriterPool.Get().(*gzip.Writer)
+			zw.Reset(w)
+			_, _ = io.WriteString(zw, metricsBody)
+			_ = zw.Close()
+			zw.Reset(io.Discard)
+			metricsGzipWriterPool.Put(zw)
+			return
+		}
+		_, _ = io.WriteString(w, metricsBody)
 		return
 	}
 
@@ -987,8 +1630,7 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		if preRead, ok := preReadBodyFromContext(r); ok {
 			raw = preRead
 		} else {
-			r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-			raw, err = io.ReadAll(r.Body)
+			raw, err = readBoundedRequestBody(w, r, MaxBodyBytes)
 		}
 		if err != nil {
 			var maxBytesErr *http.MaxBytesError
@@ -1055,8 +1697,7 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		if preRead, ok := preReadBodyFromContext(r); ok {
 			rawBody = preRead
 		} else {
-			r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-			rawBody, err = io.ReadAll(r.Body)
+			rawBody, err = readBoundedRequestBody(w, r, MaxBodyBytes)
 		}
 		if err != nil {
 			var maxBytesErr *http.MaxBytesError
@@ -1070,24 +1711,28 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			}
 			return
 		}
-		var body map[string]any
 		if len(rawBody) == 0 {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"Empty JSON request body"}}`))
 			return
 		}
-		if err := unmarshalJSONPreserveNumbers(rawBody, &body); err != nil || body == nil {
+		body, precompTools, decErr := decodeHotAPIRequestBody(rawBody, path)
+		if decErr != nil || body == nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"type":  "error",
-				"error": map[string]any{"type": "invalid_request_error", "message": "Malformed JSON request body: " + fmt.Sprint(err)},
+				"error": map[string]any{"type": "invalid_request_error", "message": "Malformed JSON request body: " + fmt.Sprint(decErr)},
 			})
 			return
 		}
 		rawBody = nil
 		clearPreReadBody(r)
+		if precompTools != nil {
+			r = withPrecomputedToolsCatalog(r, *precompTools)
+		}
+		defer invalidateAPIDashboardCache()
 
 		if path == "/v1/chat/completions" {
 			if reqModel, _ := body["model"].(string); isImageGenCanonicalModel(reqModel) {
@@ -1524,75 +2169,115 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			defer stream.ClearDeadline()
 
 			msgStarted := false
-			ensureMsgStartLocked := func(sw *protocol.StreamWriter, inT, crT int) {
+			ensureMsgStartLocked := func(sw *protocol.StreamWriter, inT, crT int, flush bool) {
 				if msgStarted {
 					return
 				}
 				msgStarted = true
-				sw.WriteSSEEvent("message_start", map[string]any{
+				ev := map[string]any{
 					"type": "message_start",
 					"message": map[string]any{
 						"id": msgID, "type": "message", "role": "assistant", "model": displayModel,
 						"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
 						"usage": map[string]any{"input_tokens": inT, "cache_creation_input_tokens": 0, "cache_read_input_tokens": crT, "output_tokens": 0},
 					},
-				})
+				}
+				if flush {
+					_ = sw.WriteJSONEvent("message_start", ev)
+				} else {
+					_ = sw.WriteJSONEventNoFlush("message_start", ev)
+				}
 			}
 			emit := func(ev string, data any) {
-				stream.WriteSSEEvent(ev, data)
+				_ = stream.WriteJSONEvent(ev, data)
 			}
-			emitContent := func(ev string, data any) {
-				stream.DoLocked(func(sw *protocol.StreamWriter) {
-					ensureMsgStartLocked(sw, 0, 0)
-					sw.WriteSSEEvent(ev, data)
-				})
+
+			thinkStartEv := &sseMsgBlockStartThinking{
+				Type:         "content_block_start",
+				ContentBlock: sseMsgThinkingBlock{Type: "thinking"},
 			}
+			thinkDeltaEv := &sseMsgBlockDeltaThinking{
+				Type:  "content_block_delta",
+				Delta: sseMsgThinkingDelta{Type: "thinking_delta"},
+			}
+			sigDeltaEv := &sseMsgBlockDeltaSignature{
+				Type:  "content_block_delta",
+				Delta: sseMsgSignatureDelta{Type: "signature_delta", Signature: "agy-gemini-4-argon-signature"},
+			}
+			textStartEv := &sseMsgBlockStartText{
+				Type:         "content_block_start",
+				ContentBlock: sseMsgTextBlock{Type: "text"},
+			}
+			textDeltaEv := &sseMsgBlockDeltaText{
+				Type:  "content_block_delta",
+				Delta: sseMsgTextDelta{Type: "text_delta"},
+			}
+			blockStopEv := &sseMsgBlockStop{Type: "content_block_stop"}
+			pingEv := &sseMsgPing{Type: "ping"}
 
 			curBlockType := ""
 			nextIdx := 0
-			closeBlock := func() {
+			closeBlockLocked := func(sw *protocol.StreamWriter, flush bool) {
 				if curBlockType == "thinking" {
-					emitContent("content_block_delta", map[string]any{
-						"type": "content_block_delta", "index": nextIdx - 1,
-						"delta": map[string]any{"type": "signature_delta", "signature": "agy-gemini-4-argon-signature"},
-					})
-					emitContent("content_block_stop", map[string]any{"type": "content_block_stop", "index": nextIdx - 1})
+					ensureMsgStartLocked(sw, 0, 0, false)
+					sigDeltaEv.Index = nextIdx - 1
+					_ = sw.WriteJSONEventNoFlush("content_block_delta", sigDeltaEv)
+					blockStopEv.Index = nextIdx - 1
+					if flush {
+						_ = sw.WriteJSONEvent("content_block_stop", blockStopEv)
+					} else {
+						_ = sw.WriteJSONEventNoFlush("content_block_stop", blockStopEv)
+					}
 				} else if curBlockType == "text" {
-					emitContent("content_block_stop", map[string]any{"type": "content_block_stop", "index": nextIdx - 1})
+					ensureMsgStartLocked(sw, 0, 0, false)
+					blockStopEv.Index = nextIdx - 1
+					if flush {
+						_ = sw.WriteJSONEvent("content_block_stop", blockStopEv)
+					} else {
+						_ = sw.WriteJSONEventNoFlush("content_block_stop", blockStopEv)
+					}
 				}
 				curBlockType = ""
+			}
+			closeBlock := func() {
+				if curBlockType == "" {
+					return
+				}
+				stream.DoLocked(func(sw *protocol.StreamWriter) {
+					closeBlockLocked(sw, true)
+				})
 			}
 
 			onDelta := func(chunk DeltaChunk) {
 				if chunk.Type == "thinking" && chunk.Thinking != "" {
-					if curBlockType != "thinking" {
-						closeBlock()
-						curBlockType = "thinking"
-						idx := nextIdx
-						nextIdx++
-						emitContent("content_block_start", map[string]any{
-							"type": "content_block_start", "index": idx,
-							"content_block": map[string]any{"type": "thinking", "thinking": ""},
-						})
-					}
-					emitContent("content_block_delta", map[string]any{
-						"type": "content_block_delta", "index": nextIdx - 1,
-						"delta": map[string]any{"type": "thinking_delta", "thinking": chunk.Thinking},
+					stream.DoLocked(func(sw *protocol.StreamWriter) {
+						ensureMsgStartLocked(sw, 0, 0, false)
+						if curBlockType != "thinking" {
+							closeBlockLocked(sw, false)
+							curBlockType = "thinking"
+							idx := nextIdx
+							nextIdx++
+							thinkStartEv.Index = idx
+							_ = sw.WriteJSONEventNoFlush("content_block_start", thinkStartEv)
+						}
+						thinkDeltaEv.Index = nextIdx - 1
+						thinkDeltaEv.Delta.Thinking = chunk.Thinking
+						_ = sw.WriteJSONEvent("content_block_delta", thinkDeltaEv)
 					})
 				} else if chunk.Type == "text" && chunk.Text != "" {
-					if curBlockType != "text" {
-						closeBlock()
-						curBlockType = "text"
-						idx := nextIdx
-						nextIdx++
-						emitContent("content_block_start", map[string]any{
-							"type": "content_block_start", "index": idx,
-							"content_block": map[string]any{"type": "text", "text": ""},
-						})
-					}
-					emitContent("content_block_delta", map[string]any{
-						"type": "content_block_delta", "index": nextIdx - 1,
-						"delta": map[string]any{"type": "text_delta", "text": chunk.Text},
+					stream.DoLocked(func(sw *protocol.StreamWriter) {
+						ensureMsgStartLocked(sw, 0, 0, false)
+						if curBlockType != "text" {
+							closeBlockLocked(sw, false)
+							curBlockType = "text"
+							idx := nextIdx
+							nextIdx++
+							textStartEv.Index = idx
+							_ = sw.WriteJSONEventNoFlush("content_block_start", textStartEv)
+						}
+						textDeltaEv.Index = nextIdx - 1
+						textDeltaEv.Delta.Text = chunk.Text
+						_ = sw.WriteJSONEvent("content_block_delta", textDeltaEv)
 					})
 				}
 			}
@@ -1600,7 +2285,7 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			// Segmented SSE heartbeats: W3C comment before message_start, event: ping after.
 			stream.StartHeartbeat(func(sw *protocol.StreamWriter) {
 				if msgStarted {
-					sw.WriteSSEEvent("ping", map[string]any{"type": "ping"})
+					_ = sw.WriteJSONEvent("ping", pingEv)
 				} else {
 					sw.WriteRaw(": ping\n\n")
 				}
@@ -1610,6 +2295,8 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			r = withSessionWarnHook(r, func(warn string) {
 				stream.SetPreHeader("X-Agy-Cache-Warning", warn)
 			})
+			wafCtx, wafPrompt429Flag := ensureWafPrompt429Flag(r.Context())
+			r = r.WithContext(wafCtx)
 			res, err := gs.HandleMessagesRequest(r, body, messages, onDelta)
 			stream.StopHeartbeat()
 			closeBlock()
@@ -1624,6 +2311,10 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				if retryAfter {
 					raHdr = extractRetryAfterHeaderValue(errMsg)
 				}
+				wafPrompt429 := isPromptWaf429Response(statusCode, wafPrompt429Flag, err)
+				if wafPrompt429 && wafPrompt429Flag != nil {
+					wafPrompt429Flag.Store(true)
+				}
 				recordPrimaryDirectOutcome(r, statusCode, errType, raHdr, errMsg)
 				LogEvent("HTTP_ERR", fmt.Sprintf("REQ #%d Failed: %v", reqID, err), nil)
 				stream.DoLocked(func(sw *protocol.StreamWriter) {
@@ -1633,6 +2324,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 							extra = map[string]string{"Retry-After": raHdr}
 						}
 						if isChildAccountWorker() {
+							if wafPrompt429 {
+								if extra == nil {
+									extra = map[string]string{}
+								}
+								extra[internalWafPrompt429Header] = "1"
+							}
 							if isGlobalWorkerSlotError(statusCode, errType, errMsg, nil) {
 								if extra == nil {
 									extra = map[string]string{}
@@ -1660,21 +2357,28 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				if !sw.HeadersCommitted() {
 					setAgyTurnHeadersOn(sw.Header(), res.Usage)
 				}
-				ensureMsgStartLocked(sw, inTok, crTok)
+				ensureMsgStartLocked(sw, inTok, crTok, true)
 			})
 
 			if len(res.ToolCalls) == 0 && nextIdx == 0 {
 				idx := nextIdx
 				nextIdx++
-				emit("content_block_start", map[string]any{"type": "content_block_start", "index": idx, "content_block": map[string]any{"type": "text", "text": ""}})
-				emit("content_block_delta", map[string]any{"type": "content_block_delta", "index": idx, "delta": map[string]any{"type": "text_delta", "text": res.Text}})
-				emit("content_block_stop", map[string]any{"type": "content_block_stop", "index": idx})
+				textStartEv.Index = idx
+				textDeltaEv.Index = idx
+				textDeltaEv.Delta.Text = res.Text
+				blockStopEv.Index = idx
+				stream.DoLocked(func(sw *protocol.StreamWriter) {
+					_ = sw.WriteJSONEventNoFlush("content_block_start", textStartEv)
+					_ = sw.WriteJSONEventNoFlush("content_block_delta", textDeltaEv)
+					_ = sw.WriteJSONEvent("content_block_stop", blockStopEv)
+				})
 			}
 
-			for _, tc := range res.ToolCalls {
+			toolArgsJSON := gs.resolveToolCallArgsJSON(res.ConvKey, res.ToolCalls)
+			for i, tc := range res.ToolCalls {
 				idx := nextIdx
 				nextIdx++
-				inJson, _ := json.Marshal(tc.Input)
+				inJson := toolArgsJSON[i]
 				emit("content_block_start", map[string]any{
 					"type": "content_block_start", "index": idx,
 					"content_block": map[string]any{"type": "tool_use", "id": tc.ID, "name": tc.Name, "input": map[string]any{}},
@@ -1717,6 +2421,28 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			createdTs := time.Now().Unix()
 			cmplID := "chatcmpl-" + msgID
 			roleSent := false
+			roleChunk := &sseChatChunkRole{
+				ID:      cmplID,
+				Object:  "chat.completion.chunk",
+				Created: createdTs,
+				Model:   displayModel,
+				Choices: [1]sseChatChoiceRole{{
+					Index: 0,
+					Delta: sseChatDeltaRole{Role: "assistant", Content: ""},
+				}},
+			}
+			thinkChunk := &sseChatChunkReasoning{
+				ID:      cmplID,
+				Object:  "chat.completion.chunk",
+				Created: createdTs,
+				Model:   displayModel,
+			}
+			textChunk := &sseChatChunkText{
+				ID:      cmplID,
+				Object:  "chat.completion.chunk",
+				Created: createdTs,
+				Model:   displayModel,
+			}
 			writeChunkLocked := func(sw *protocol.StreamWriter, delta map[string]any, finish any, usage map[string]any) {
 				payload := map[string]any{
 					"id":      cmplID,
@@ -1728,13 +2454,13 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				if usage != nil {
 					payload["usage"] = usage
 				}
-				sw.WriteSSEData(payload)
+				_ = sw.WriteDataJSON(payload)
 			}
 			sendChunk := func(delta map[string]any, finish any, usage map[string]any) {
 				stream.DoLocked(func(sw *protocol.StreamWriter) {
 					if !roleSent {
 						roleSent = true
-						writeChunkLocked(sw, map[string]any{"role": "assistant", "content": ""}, nil, nil)
+						_ = sw.WriteDataJSONNoFlush(roleChunk)
 					}
 					writeChunkLocked(sw, delta, finish, usage)
 				})
@@ -1747,15 +2473,31 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			streamedChatText := false
 			onDelta := func(c DeltaChunk) {
 				if c.Type == "thinking" && c.Thinking != "" {
-					sendChunk(map[string]any{"reasoning_content": c.Thinking}, nil, nil)
+					stream.DoLocked(func(sw *protocol.StreamWriter) {
+						if !roleSent {
+							roleSent = true
+							_ = sw.WriteDataJSONNoFlush(roleChunk)
+						}
+						thinkChunk.Choices[0].Delta.ReasoningContent = c.Thinking
+						_ = sw.WriteDataJSON(thinkChunk)
+					})
 				} else if c.Type == "text" && c.Text != "" {
 					streamedChatText = true
-					sendChunk(map[string]any{"content": c.Text}, nil, nil)
+					stream.DoLocked(func(sw *protocol.StreamWriter) {
+						if !roleSent {
+							roleSent = true
+							_ = sw.WriteDataJSONNoFlush(roleChunk)
+						}
+						textChunk.Choices[0].Delta.Content = c.Text
+						_ = sw.WriteDataJSON(textChunk)
+					})
 				}
 			}
 			r = withSessionWarnHook(r, func(warn string) {
 				stream.SetPreHeader("X-Agy-Cache-Warning", warn)
 			})
+			wafCtx, wafPrompt429Flag := ensureWafPrompt429Flag(r.Context())
+			r = r.WithContext(wafCtx)
 			res, err := gs.HandleMessagesRequest(r, body, messages, onDelta)
 			stream.StopHeartbeat()
 			if err == nil {
@@ -1769,6 +2511,10 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				if retryAfter {
 					raHdr = extractRetryAfterHeaderValue(errMsg)
 				}
+				wafPrompt429 := isPromptWaf429Response(statusCode, wafPrompt429Flag, err)
+				if wafPrompt429 && wafPrompt429Flag != nil {
+					wafPrompt429Flag.Store(true)
+				}
 				recordPrimaryDirectOutcome(r, statusCode, errType, raHdr, errMsg)
 				LogEvent("HTTP_ERR", fmt.Sprintf("REQ #%d Failed: %v", reqID, err), nil)
 				stream.DoLocked(func(sw *protocol.StreamWriter) {
@@ -1778,6 +2524,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 							extra = map[string]string{"Retry-After": raHdr}
 						}
 						if isChildAccountWorker() {
+							if wafPrompt429 {
+								if extra == nil {
+									extra = map[string]string{}
+								}
+								extra[internalWafPrompt429Header] = "1"
+							}
 							if isGlobalWorkerSlotError(statusCode, errType, errMsg, nil) {
 								if extra == nil {
 									extra = map[string]string{}
@@ -1803,10 +2555,18 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				setAgyTurnHeadersOn(h, res.Usage)
 			})
 			if !streamedChatText && len(res.ToolCalls) == 0 && res.Text != "" {
-				sendChunk(map[string]any{"content": res.Text}, nil, nil)
+				stream.DoLocked(func(sw *protocol.StreamWriter) {
+					if !roleSent {
+						roleSent = true
+						_ = sw.WriteDataJSONNoFlush(roleChunk)
+					}
+					textChunk.Choices[0].Delta.Content = res.Text
+					_ = sw.WriteDataJSON(textChunk)
+				})
 			}
+			toolArgsJSON := gs.resolveToolCallArgsJSON(res.ConvKey, res.ToolCalls)
 			for i, tc := range res.ToolCalls {
-				inJson, _ := json.Marshal(tc.Input)
+				inJson := toolArgsJSON[i]
 				sendChunk(map[string]any{
 					"tool_calls": []map[string]any{
 						{
@@ -1864,15 +2624,23 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				for k, v := range fields {
 					data[k] = v
 				}
-				sw.WriteSSEEvent(evName, data)
+				_ = sw.WriteJSONEvent(evName, data)
+			}
+			writeEvLockedNoFlush := func(sw *protocol.StreamWriter, evName string, fields map[string]any) {
+				data := map[string]any{"type": evName, "sequence_number": seqNum}
+				seqNum++
+				for k, v := range fields {
+					data[k] = v
+				}
+				_ = sw.WriteJSONEventNoFlush(evName, data)
 			}
 			ensureRespStartedLocked := func(sw *protocol.StreamWriter) {
 				if respStarted {
 					return
 				}
 				respStarted = true
-				writeEvLocked(sw, "response.created", map[string]any{"response": buildRespObj("in_progress", []any{}, nil)})
-				writeEvLocked(sw, "response.in_progress", map[string]any{"response": buildRespObj("in_progress", []any{}, nil)})
+				writeEvLockedNoFlush(sw, "response.created", map[string]any{"response": buildRespObj("in_progress", []any{}, nil)})
+				writeEvLockedNoFlush(sw, "response.in_progress", map[string]any{"response": buildRespObj("in_progress", []any{}, nil)})
 			}
 			sendEv := func(evName string, fields map[string]any) {
 				stream.DoLocked(func(sw *protocol.StreamWriter) {
@@ -1900,7 +2668,18 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			var textChunks []string
 			var outItems []any
 
-			closeReasoningIfOpen := func() {
+			rsDeltaEv := &sseRespReasoningDelta{
+				Type:         "response.reasoning_summary_text.delta",
+				ItemID:       outRsID,
+				SummaryIndex: 0,
+			}
+			txtDeltaEv := &sseRespTextDelta{
+				Type:         "response.output_text.delta",
+				ItemID:       outMsgID,
+				ContentIndex: 0,
+			}
+
+			closeReasoningIfOpenLocked := func(sw *protocol.StreamWriter, flush bool) {
 				if !rsOpen || rsClosed {
 					return
 				}
@@ -1908,57 +2687,82 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				fullThk := strings.Join(thoughtChunks, "")
 				sumPart := map[string]any{"type": "summary_text", "text": fullThk}
 				rsItem := map[string]any{"type": "reasoning", "id": outRsID, "status": "completed", "summary": []any{sumPart}}
-				sendEv("response.reasoning_summary_text.done", map[string]any{
+				ensureRespStartedLocked(sw)
+				writeEvLockedNoFlush(sw, "response.reasoning_summary_text.done", map[string]any{
 					"item_id": outRsID, "output_index": rsOutIdx, "summary_index": 0, "text": fullThk,
 				})
-				sendEv("response.reasoning_summary_part.done", map[string]any{
+				writeEvLockedNoFlush(sw, "response.reasoning_summary_part.done", map[string]any{
 					"item_id": outRsID, "output_index": rsOutIdx, "summary_index": 0, "part": sumPart,
 				})
-				sendEv("response.output_item.done", map[string]any{
-					"output_index": rsOutIdx, "item": rsItem,
-				})
+				if flush {
+					writeEvLocked(sw, "response.output_item.done", map[string]any{
+						"output_index": rsOutIdx, "item": rsItem,
+					})
+				} else {
+					writeEvLockedNoFlush(sw, "response.output_item.done", map[string]any{
+						"output_index": rsOutIdx, "item": rsItem,
+					})
+				}
 				outItems = append(outItems, rsItem)
+			}
+			closeReasoningIfOpen := func() {
+				if !rsOpen || rsClosed {
+					return
+				}
+				stream.DoLocked(func(sw *protocol.StreamWriter) {
+					closeReasoningIfOpenLocked(sw, true)
+				})
 			}
 
 			onDelta := func(c DeltaChunk) {
 				if c.Type == "thinking" && c.Thinking != "" {
 					if !msgOpen && !rsClosed {
-						if !rsOpen {
-							rsOpen = true
-							rsOutIdx = nextOutIdx
-							nextOutIdx++
-							sendEv("response.output_item.added", map[string]any{
-								"output_index": rsOutIdx,
-								"item":         map[string]any{"type": "reasoning", "id": outRsID, "status": "in_progress", "summary": []any{}},
-							})
-							sendEv("response.reasoning_summary_part.added", map[string]any{
-								"item_id": outRsID, "output_index": rsOutIdx, "summary_index": 0,
-								"part": map[string]any{"type": "summary_text", "text": ""},
-							})
-						}
-						thoughtChunks = append(thoughtChunks, c.Thinking)
-						sendEv("response.reasoning_summary_text.delta", map[string]any{
-							"item_id": outRsID, "output_index": rsOutIdx, "summary_index": 0, "delta": c.Thinking,
+						stream.DoLocked(func(sw *protocol.StreamWriter) {
+							ensureRespStartedLocked(sw)
+							if !rsOpen {
+								rsOpen = true
+								rsOutIdx = nextOutIdx
+								nextOutIdx++
+								writeEvLockedNoFlush(sw, "response.output_item.added", map[string]any{
+									"output_index": rsOutIdx,
+									"item":         map[string]any{"type": "reasoning", "id": outRsID, "status": "in_progress", "summary": []any{}},
+								})
+								writeEvLockedNoFlush(sw, "response.reasoning_summary_part.added", map[string]any{
+									"item_id": outRsID, "output_index": rsOutIdx, "summary_index": 0,
+									"part": map[string]any{"type": "summary_text", "text": ""},
+								})
+							}
+							thoughtChunks = append(thoughtChunks, c.Thinking)
+							rsDeltaEv.SequenceNumber = seqNum
+							seqNum++
+							rsDeltaEv.OutputIndex = rsOutIdx
+							rsDeltaEv.Delta = c.Thinking
+							_ = sw.WriteJSONEvent("response.reasoning_summary_text.delta", rsDeltaEv)
 						})
 					}
 				} else if c.Type == "text" && c.Text != "" {
-					closeReasoningIfOpen()
-					if !msgOpen {
-						msgOpen = true
-						msgOutIdx = nextOutIdx
-						nextOutIdx++
-						sendEv("response.output_item.added", map[string]any{
-							"output_index": msgOutIdx,
-							"item":         map[string]any{"type": "message", "id": outMsgID, "status": "in_progress", "role": "assistant", "content": []any{}},
-						})
-						sendEv("response.content_part.added", map[string]any{
-							"item_id": outMsgID, "output_index": msgOutIdx, "content_index": 0,
-							"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
-						})
-					}
-					textChunks = append(textChunks, c.Text)
-					sendEv("response.output_text.delta", map[string]any{
-						"item_id": outMsgID, "output_index": msgOutIdx, "content_index": 0, "delta": c.Text, "logprobs": []any{},
+					stream.DoLocked(func(sw *protocol.StreamWriter) {
+						closeReasoningIfOpenLocked(sw, false)
+						ensureRespStartedLocked(sw)
+						if !msgOpen {
+							msgOpen = true
+							msgOutIdx = nextOutIdx
+							nextOutIdx++
+							writeEvLockedNoFlush(sw, "response.output_item.added", map[string]any{
+								"output_index": msgOutIdx,
+								"item":         map[string]any{"type": "message", "id": outMsgID, "status": "in_progress", "role": "assistant", "content": []any{}},
+							})
+							writeEvLockedNoFlush(sw, "response.content_part.added", map[string]any{
+								"item_id": outMsgID, "output_index": msgOutIdx, "content_index": 0,
+								"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+							})
+						}
+						textChunks = append(textChunks, c.Text)
+						txtDeltaEv.SequenceNumber = seqNum
+						seqNum++
+						txtDeltaEv.OutputIndex = msgOutIdx
+						txtDeltaEv.Delta = c.Text
+						_ = sw.WriteJSONEvent("response.output_text.delta", txtDeltaEv)
 					})
 				}
 			}
@@ -1966,6 +2770,8 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			r = withSessionWarnHook(r, func(warn string) {
 				stream.SetPreHeader("X-Agy-Cache-Warning", warn)
 			})
+			wafCtx, wafPrompt429Flag := ensureWafPrompt429Flag(r.Context())
+			r = r.WithContext(wafCtx)
 			res, err := gs.HandleMessagesRequest(r, body, messages, onDelta)
 			stream.StopHeartbeat()
 			if err == nil {
@@ -1979,6 +2785,10 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				if retryAfter {
 					raHdr = extractRetryAfterHeaderValue(errMsg)
 				}
+				wafPrompt429 := isPromptWaf429Response(statusCode, wafPrompt429Flag, err)
+				if wafPrompt429 && wafPrompt429Flag != nil {
+					wafPrompt429Flag.Store(true)
+				}
 				recordPrimaryDirectOutcome(r, statusCode, errType, raHdr, errMsg)
 				LogEvent("HTTP_ERR", fmt.Sprintf("REQ #%d Failed: %v", reqID, err), nil)
 				preCommitted := false
@@ -1989,6 +2799,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 							extra = map[string]string{"Retry-After": extractRetryAfterHeaderValue(errMsg)}
 						}
 						if isChildAccountWorker() {
+							if wafPrompt429 {
+								if extra == nil {
+									extra = map[string]string{}
+								}
+								extra[internalWafPrompt429Header] = "1"
+							}
 							if isGlobalWorkerSlotError(statusCode, errType, errMsg, nil) {
 								if extra == nil {
 									extra = map[string]string{}
@@ -2026,16 +2842,21 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				rsOutIdx = nextOutIdx
 				nextOutIdx++
 				thoughtChunks = append(thoughtChunks, res.Thinking)
-				sendEv("response.output_item.added", map[string]any{
-					"output_index": rsOutIdx,
-					"item":         map[string]any{"type": "reasoning", "id": outRsID, "status": "in_progress", "summary": []any{}},
-				})
-				sendEv("response.reasoning_summary_part.added", map[string]any{
-					"item_id": outRsID, "output_index": rsOutIdx, "summary_index": 0,
-					"part": map[string]any{"type": "summary_text", "text": ""},
-				})
-				sendEv("response.reasoning_summary_text.delta", map[string]any{
-					"item_id": outRsID, "output_index": rsOutIdx, "summary_index": 0, "delta": res.Thinking,
+				stream.DoLocked(func(sw *protocol.StreamWriter) {
+					ensureRespStartedLocked(sw)
+					writeEvLockedNoFlush(sw, "response.output_item.added", map[string]any{
+						"output_index": rsOutIdx,
+						"item":         map[string]any{"type": "reasoning", "id": outRsID, "status": "in_progress", "summary": []any{}},
+					})
+					writeEvLockedNoFlush(sw, "response.reasoning_summary_part.added", map[string]any{
+						"item_id": outRsID, "output_index": rsOutIdx, "summary_index": 0,
+						"part": map[string]any{"type": "summary_text", "text": ""},
+					})
+					rsDeltaEv.SequenceNumber = seqNum
+					seqNum++
+					rsDeltaEv.OutputIndex = rsOutIdx
+					rsDeltaEv.Delta = res.Thinking
+					_ = sw.WriteJSONEvent("response.reasoning_summary_text.delta", rsDeltaEv)
 				})
 			}
 			closeReasoningIfOpen()
@@ -2047,19 +2868,29 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				if res.Text != "" {
 					textChunks = append(textChunks, res.Text)
 				}
-				sendEv("response.output_item.added", map[string]any{
-					"output_index": msgOutIdx,
-					"item":         map[string]any{"type": "message", "id": outMsgID, "status": "in_progress", "role": "assistant", "content": []any{}},
-				})
-				sendEv("response.content_part.added", map[string]any{
-					"item_id": outMsgID, "output_index": msgOutIdx, "content_index": 0,
-					"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
-				})
-				if res.Text != "" {
-					sendEv("response.output_text.delta", map[string]any{
-						"item_id": outMsgID, "output_index": msgOutIdx, "content_index": 0, "delta": res.Text, "logprobs": []any{},
+				stream.DoLocked(func(sw *protocol.StreamWriter) {
+					ensureRespStartedLocked(sw)
+					writeEvLockedNoFlush(sw, "response.output_item.added", map[string]any{
+						"output_index": msgOutIdx,
+						"item":         map[string]any{"type": "message", "id": outMsgID, "status": "in_progress", "role": "assistant", "content": []any{}},
 					})
-				}
+					if res.Text != "" {
+						writeEvLockedNoFlush(sw, "response.content_part.added", map[string]any{
+							"item_id": outMsgID, "output_index": msgOutIdx, "content_index": 0,
+							"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+						})
+						txtDeltaEv.SequenceNumber = seqNum
+						seqNum++
+						txtDeltaEv.OutputIndex = msgOutIdx
+						txtDeltaEv.Delta = res.Text
+						_ = sw.WriteJSONEvent("response.output_text.delta", txtDeltaEv)
+					} else {
+						writeEvLocked(sw, "response.content_part.added", map[string]any{
+							"item_id": outMsgID, "output_index": msgOutIdx, "content_index": 0,
+							"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}},
+						})
+					}
+				})
 			}
 			if msgOpen && !msgClosed {
 				msgClosed = true
@@ -2075,7 +2906,8 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				sendEv("response.output_item.done", map[string]any{"output_index": msgOutIdx, "item": item})
 				outItems = append(outItems, item)
 			}
-			for _, tc := range res.ToolCalls {
+			toolArgsJSON := gs.resolveToolCallArgsJSON(res.ConvKey, res.ToolCalls)
+			for i, tc := range res.ToolCalls {
 				idx := nextOutIdx
 				nextOutIdx++
 				if customToolNames[tc.Name] {
@@ -2087,8 +2919,7 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 					sendEv("response.output_item.done", map[string]any{"output_index": idx, "item": item})
 					outItems = append(outItems, item)
 				} else {
-					inJson, _ := json.Marshal(tc.Input)
-					argsStr := string(inJson)
+					argsStr := string(toolArgsJSON[i])
 					item := map[string]any{"type": "function_call", "id": shortItemID("fc_", tc.ID), "call_id": tc.ID, "name": tc.Name, "arguments": argsStr, "status": "completed"}
 					sendEv("response.output_item.added", map[string]any{"output_index": idx, "item": map[string]any{"type": "function_call", "id": item["id"], "call_id": tc.ID, "name": tc.Name, "arguments": "", "status": "in_progress"}})
 					sendEv("response.function_call_arguments.delta", map[string]any{"item_id": item["id"], "output_index": idx, "delta": argsStr})
@@ -2117,6 +2948,8 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		}
 
 		// 4. Non-streaming responses
+		wafCtx, wafPrompt429Flag := ensureWafPrompt429Flag(r.Context())
+		r = r.WithContext(wafCtx)
 		res, err := gs.HandleMessagesRequest(r, body, messages, nil)
 		if err == nil {
 			if softErr := DetectAntigravitySoftError(res.Text); softErr != nil {
@@ -2129,6 +2962,10 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			if retryAfter {
 				raHdr = extractRetryAfterHeaderValue(errMsg)
 			}
+			wafPrompt429 := isPromptWaf429Response(statusCode, wafPrompt429Flag, err)
+			if wafPrompt429 && wafPrompt429Flag != nil {
+				wafPrompt429Flag.Store(true)
+			}
 			recordPrimaryDirectOutcome(r, statusCode, errType, raHdr, errMsg)
 			LogEvent("HTTP_ERR", fmt.Sprintf("REQ #%d Failed: %v", reqID, err), nil)
 			w.Header().Set("Content-Type", "application/json")
@@ -2136,6 +2973,9 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				w.Header().Set("Retry-After", extractRetryAfterHeaderValue(errMsg))
 			}
 			if isChildAccountWorker() {
+				if wafPrompt429 {
+					StampWafPrompt429Header(w.Header())
+				}
 				if isGlobalWorkerSlotError(statusCode, errType, errMsg, nil) {
 					w.Header().Set(internalGlobalSlotFullHeader, "1")
 				} else if isLocalWorkerSlotError(statusCode, errType, errMsg, nil) {
@@ -2151,6 +2991,7 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		thTok := effectiveReasoningTokens(res, outTok)
 		// body "model" keeps the requested name for client compatibility
 		setAgyTurnHeaders(w, res.Usage)
+		toolArgsJSON := gs.resolveToolCallArgsJSON(res.ConvKey, res.ToolCalls)
 
 		if path == "/v1/responses" {
 			var outItems []any
@@ -2171,13 +3012,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 					"content": []map[string]any{{"type": "output_text", "text": res.Text, "annotations": []any{}}},
 				})
 			}
-			for _, tc := range res.ToolCalls {
+			for i, tc := range res.ToolCalls {
 				if customToolNames[tc.Name] {
 					rawIn, _ := tc.Input["input"].(string)
 					outItems = append(outItems, map[string]any{"type": "custom_tool_call", "id": shortItemID("ctc_", tc.ID), "call_id": tc.ID, "name": tc.Name, "input": rawIn, "status": "completed"})
 				} else {
-					inJson, _ := json.Marshal(tc.Input)
-					outItems = append(outItems, map[string]any{"type": "function_call", "id": shortItemID("fc_", tc.ID), "call_id": tc.ID, "name": tc.Name, "arguments": string(inJson), "status": "completed"})
+					outItems = append(outItems, map[string]any{"type": "function_call", "id": shortItemID("fc_", tc.ID), "call_id": tc.ID, "name": tc.Name, "arguments": string(toolArgsJSON[i]), "status": "completed"})
 				}
 			}
 			respStatus := "completed"
@@ -2211,11 +3051,10 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			if len(res.ToolCalls) > 0 {
 				fin = "tool_calls"
 				var tcs []map[string]any
-				for _, tc := range res.ToolCalls {
-					inJson, _ := json.Marshal(tc.Input)
+				for i, tc := range res.ToolCalls {
 					tcs = append(tcs, map[string]any{
 						"id": tc.ID, "type": "function",
-						"function": map[string]any{"name": tc.Name, "arguments": string(inJson)},
+						"function": map[string]any{"name": tc.Name, "arguments": string(toolArgsJSON[i])},
 					})
 				}
 				var contentVal any
@@ -2257,9 +3096,13 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		if res.Text != "" {
 			contentBlocks = append(contentBlocks, map[string]any{"type": "text", "text": res.Text})
 		}
-		for _, tc := range res.ToolCalls {
+		for i, tc := range res.ToolCalls {
+			var inputVal any = tc.Input
+			if len(toolArgsJSON[i]) > 0 {
+				inputVal = toolArgsJSON[i]
+			}
 			contentBlocks = append(contentBlocks, map[string]any{
-				"type": "tool_use", "id": tc.ID, "name": tc.Name, "input": tc.Input,
+				"type": "tool_use", "id": tc.ID, "name": tc.Name, "input": inputVal,
 			})
 		}
 		if len(contentBlocks) == 0 {
@@ -2288,4 +3131,154 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusNotFound)
 	_, _ = w.Write([]byte(`{"error":"Not found"}`))
+}
+
+// buildLightweightFederatedQuotaPayload aggregates /api/internal/quota-lite from active managed
+// child workers and configured dashboard peers when the primary account is disabled, avoiding
+// full local BuildDashboardPayload execution or full peer dashboard scans.
+func buildLightweightFederatedQuotaPayload(force bool) map[string]any {
+	snap := gwcfg.Current()
+	skel := buildDisabledPrimaryDashboardSkeleton()
+	nowIso, _ := skel["now"].(string)
+
+	selfID := snap.InstanceID
+	selfLabel := snap.InstanceLabel
+	if !isChildAccountWorker() && GlobalAccountManager != nil {
+		if prim, ok := GlobalAccountManager.GetPrimaryAccount(); ok && prim.ID != "" {
+			if selfID == "" || selfID == "primary" || selfID == prim.ID {
+				selfID = prim.ID
+				if strings.TrimSpace(prim.Label) != "" {
+					selfLabel = prim.Label
+				}
+			}
+		}
+	}
+
+	var managedPeers []gwcfg.DashboardPeerConfig
+	var unauthInstances []map[string]any
+	activeAccID := ""
+	if GlobalAccountManager != nil {
+		managedPeers, unauthInstances = GlobalAccountManager.ManagedPeersForDashboard()
+		activeAccID = GlobalAccountManager.GetRoutingConfig().ActiveAccountID
+	}
+
+	seenPeer := make(map[string]bool)
+	var peers []gwcfg.DashboardPeerConfig
+	for _, p := range managedPeers {
+		if p.ID != "" && !seenPeer[p.ID] {
+			seenPeer[p.ID] = true
+			peers = append(peers, p)
+		}
+	}
+	for _, p := range snap.DashboardPeers {
+		if p.ID != "" && !seenPeer[p.ID] {
+			seenPeer[p.ID] = true
+			peers = append(peers, p)
+		}
+	}
+
+	type peerQuotaResult struct {
+		cfg       gwcfg.DashboardPeerConfig
+		quota     *QuotaSnapshot
+		reachable bool
+		errMsg    string
+	}
+	results := make([]peerQuotaResult, len(peers))
+	if len(peers) > 0 {
+		fallbackKey := defaultPeerAPIKey(snap)
+		var wg sync.WaitGroup
+		for i, p := range peers {
+			wg.Add(1)
+			go func(idx int, peer gwcfg.DashboardPeerConfig) {
+				defer wg.Done()
+				q, reach, em := fetchPeerQuotaLite(peer, force, fallbackKey)
+				results[idx] = peerQuotaResult{
+					cfg:       peer,
+					quota:     q,
+					reachable: reach,
+					errMsg:    em,
+				}
+			}(i, p)
+		}
+		wg.Wait()
+	}
+
+	instances := make([]map[string]any, 0, 1+len(results)+len(unauthInstances))
+	instances = append(instances, map[string]any{
+		"id":        selfID,
+		"label":     selfLabel,
+		"self":      true,
+		"disabled":  true,
+		"reachable": true,
+		"error":     "账号已停用",
+		"fetchedAt": nowIso,
+		"quota":     skel["quota"],
+	})
+
+	var activeQuota *QuotaSnapshot
+	var firstOKQuota *QuotaSnapshot
+	var firstAnyQuota *QuotaSnapshot
+	for _, r := range results {
+		inst := map[string]any{
+			"id":        r.cfg.ID,
+			"label":     r.cfg.Label,
+			"self":      false,
+			"reachable": r.reachable,
+			"error":     r.errMsg,
+			"fetchedAt": nowIso,
+		}
+		if r.quota != nil {
+			qCopy := *r.quota
+			inst["quota"] = qCopy
+			if activeAccID != "" && strings.EqualFold(r.cfg.ID, activeAccID) && r.reachable {
+				activeQuota = &qCopy
+			}
+			if firstOKQuota == nil && r.reachable && (qCopy.Status == QuotaStateKnown || qCopy.Status == "ok") {
+				firstOKQuota = &qCopy
+			}
+			if firstAnyQuota == nil && r.reachable {
+				firstAnyQuota = &qCopy
+			}
+		} else {
+			inst["quota"] = QuotaSnapshot{
+				Status:    QuotaStateError,
+				UpdatedAt: nowIso,
+				Error:     r.errMsg,
+			}
+		}
+		instances = append(instances, inst)
+	}
+	for _, u := range unauthInstances {
+		if u == nil {
+			continue
+		}
+		instances = append(instances, map[string]any{
+			"id":        u["id"],
+			"label":     u["label"],
+			"self":      false,
+			"reachable": false,
+			"error":     u["error"],
+			"fetchedAt": nowIso,
+			"quota":     u["quota"],
+		})
+	}
+
+	topQuota := skel["quota"]
+	switch {
+	case activeQuota != nil:
+		topQuota = *activeQuota
+	case firstOKQuota != nil:
+		topQuota = *firstOKQuota
+	case firstAnyQuota != nil:
+		topQuota = *firstAnyQuota
+	}
+
+	return map[string]any{
+		"now":       skel["now"],
+		"gateway":   skel["gateway"],
+		"quota":     topQuota,
+		"windows":   skel["windows"],
+		"federated": true,
+		"instances": instances,
+	}
 }

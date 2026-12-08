@@ -1,10 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
+	"container/list"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"hash/maphash"
 	"io"
 	"math"
 	"net/http"
@@ -24,18 +32,276 @@ import (
 var _ gwstore.SessionStore = (*StateStore)(nil)
 
 const (
-	currentAppForkDedupVer     = 1
-	maxPendingSessionSnapshots = 256
-	asyncSnapshotCoalesceDelay = 10 * time.Millisecond
+	currentAppForkDedupVer      = 1
+	maxPendingSessionSnapshots  = 256
+	asyncSnapshotCoalesceDelay  = 10 * time.Millisecond
+	casBlobThresholdBytes       = 512
+	maxBlobCASDecompressedBytes = 16 << 20 // 16 MiB bounded gunzip guard
+	maxPooledCASBufferCap       = 1 << 20  // 1 MiB cap for pooled compress buffers
+	blobCASReadCacheMaxEntries  = 64
+	blobCASReadCacheMaxBytes    = 8 << 20 // 8 MiB decompressed LRU budget
+	blobCASRefTouchIntervalMs   = 60_000
+	blobCASGCSafetyMargin       = 5 * time.Minute
+	compactMinRetentionDays     = 7
+	incrementalVacuumPages      = 2000
 )
 
+// autoVacuumMigrateMinBytes gates the one-time boot VACUUM migration on existing legacy DBs.
+// Default is 24 MiB; tests may adjust this threshold to exercise the migration path cheaply.
+var autoVacuumMigrateMinBytes int64 = 24 * 1024 * 1024
+
+var (
+	casSHA256Pool = sync.Pool{
+		New: func() any { return sha256.New() },
+	}
+	casGzipBufPool = sync.Pool{
+		New: func() any { return bytes.NewBuffer(make([]byte, 0, 4096)) },
+	}
+	casGzipWriterPool = sync.Pool{
+		New: func() any {
+			w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+			return w
+		},
+	}
+	casGzipReaderPool sync.Pool
+)
+
+func sha256HexString(s string) string {
+	h := casSHA256Pool.Get().(hash.Hash)
+	h.Reset()
+	_, _ = io.WriteString(h, s)
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	casSHA256Pool.Put(h)
+	return hex.EncodeToString(sum[:])
+}
+
+func compressBlobCAS(raw string) ([]byte, error) {
+	buf := casGzipBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	gz := casGzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(buf)
+	_, wErr := io.WriteString(gz, raw)
+	cErr := gz.Close()
+	casGzipWriterPool.Put(gz)
+	var out []byte
+	if wErr == nil && cErr == nil {
+		out = make([]byte, buf.Len())
+		copy(out, buf.Bytes())
+	}
+	if buf.Cap() <= maxPooledCASBufferCap {
+		buf.Reset()
+		casGzipBufPool.Put(buf)
+	}
+	if wErr != nil {
+		return nil, wErr
+	}
+	if cErr != nil {
+		return nil, cErr
+	}
+	return out, nil
+}
+
+func decompressBlobCAS(zblob []byte) (string, error) {
+	if len(zblob) == 0 {
+		return "", nil
+	}
+	br := bytes.NewReader(zblob)
+	var gz *gzip.Reader
+	var err error
+	if pooled := casGzipReaderPool.Get(); pooled != nil {
+		gz = pooled.(*gzip.Reader)
+		err = gz.Reset(br)
+	} else {
+		gz, err = gzip.NewReader(br)
+	}
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		_ = gz.Close()
+		casGzipReaderPool.Put(gz)
+	}()
+	limited := io.LimitReader(gz, maxBlobCASDecompressedBytes+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxBlobCASDecompressedBytes {
+		return "", fmt.Errorf("blob_cas entry exceeds max decompressed size (%d bytes)", maxBlobCASDecompressedBytes)
+	}
+	return string(raw), nil
+}
+
+type blobCASCacheEntry struct {
+	sha256 string
+	val    string
+}
+
+type blobCASCache struct {
+	mu       sync.Mutex
+	maxItems int
+	maxBytes int
+	curBytes int
+	ll       *list.List
+	items    map[string]*list.Element
+}
+
+func newBlobCASCache(maxItems, maxBytes int) *blobCASCache {
+	return &blobCASCache{
+		maxItems: maxItems,
+		maxBytes: maxBytes,
+		ll:       list.New(),
+		items:    make(map[string]*list.Element, maxItems),
+	}
+}
+
+func (c *blobCASCache) Get(key string) (string, bool) {
+	if c == nil || key == "" {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		c.ll.MoveToFront(el)
+		return el.Value.(*blobCASCacheEntry).val, true
+	}
+	return "", false
+}
+
+func (c *blobCASCache) Put(key, val string) {
+	if c == nil || key == "" || len(val) > c.maxBytes {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		ent := el.Value.(*blobCASCacheEntry)
+		c.curBytes += len(val) - len(ent.val)
+		ent.val = val
+		c.ll.MoveToFront(el)
+	} else {
+		ent := &blobCASCacheEntry{sha256: key, val: val}
+		el := c.ll.PushFront(ent)
+		c.items[key] = el
+		c.curBytes += len(val)
+	}
+	for (c.ll.Len() > c.maxItems || c.curBytes > c.maxBytes) && c.ll.Len() > 0 {
+		back := c.ll.Back()
+		if back == nil {
+			break
+		}
+		c.ll.Remove(back)
+		ent := back.Value.(*blobCASCacheEntry)
+		delete(c.items, ent.sha256)
+		c.curBytes -= len(ent.val)
+	}
+}
+
+func (c *blobCASCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.ll.Init()
+	clear(c.items)
+	c.curBytes = 0
+	c.mu.Unlock()
+}
+
+var (
+	sessionCodecKeyFieldOnce sync.Once
+	sessionCodecKeyFieldIdx  = -1
+
+	recordedSnapCodecKeysMu sync.Mutex
+	recordedSnapCodecKeys   = make(map[string]recordedSnapCodecKey)
+)
+
+type recordedSnapCodecKey struct {
+	snapSeq  uint64
+	codecKey string
+}
+
+func resolveSessionCodecKeyFieldIdx() int {
+	sessionCodecKeyFieldOnce.Do(func() {
+		t := reflect.TypeOf(AcpProjectSession{})
+		if f, ok := t.FieldByName("CodecKey"); ok && f.Type.Kind() == reflect.String && len(f.Index) == 1 {
+			sessionCodecKeyFieldIdx = f.Index[0]
+		}
+	})
+	return sessionCodecKeyFieldIdx
+}
+
+func getSessionCodecKeyLocked(s *AcpProjectSession) string {
+	if s == nil {
+		return ""
+	}
+	if idx := resolveSessionCodecKeyFieldIdx(); idx >= 0 {
+		return reflect.ValueOf(s).Elem().Field(idx).String()
+	}
+	return ""
+}
+
+func setSessionCodecKeyLocked(s *AcpProjectSession, key string) {
+	if s == nil {
+		return
+	}
+	if idx := resolveSessionCodecKeyFieldIdx(); idx >= 0 {
+		f := reflect.ValueOf(s).Elem().Field(idx)
+		if f.CanSet() {
+			f.SetString(key)
+		}
+	}
+}
+
+func recordSnapshotCodecKey(convKey string, snapSeq uint64, codecKey string) {
+	if convKey == "" || codecKey == "" {
+		return
+	}
+	recordedSnapCodecKeysMu.Lock()
+	prev, exists := recordedSnapCodecKeys[convKey]
+	if !exists || snapSeq == 0 || snapSeq >= prev.snapSeq {
+		recordedSnapCodecKeys[convKey] = recordedSnapCodecKey{snapSeq: snapSeq, codecKey: codecKey}
+	}
+	recordedSnapCodecKeysMu.Unlock()
+}
+
+func lookupRecordedSnapshotCodecKey(convKey string) string {
+	if convKey == "" {
+		return ""
+	}
+	recordedSnapCodecKeysMu.Lock()
+	rec := recordedSnapCodecKeys[convKey]
+	recordedSnapCodecKeysMu.Unlock()
+	return rec.codecKey
+}
+
+func deleteRecordedSnapshotCodecKey(convKey string) {
+	if convKey == "" {
+		return
+	}
+	recordedSnapCodecKeysMu.Lock()
+	delete(recordedSnapCodecKeys, convKey)
+	recordedSnapCodecKeysMu.Unlock()
+}
+
 type cursorMeta struct {
-	dbSize       int64
-	dbMtimeNs    int64
-	walSize      int64
-	walMtimeNs   int64
-	lastStepIdx  int
-	forkDedupVer int
+	dbSize         int64
+	dbMtimeNs      int64
+	walSize        int64
+	walMtimeNs     int64
+	lastStepIdx    int
+	forkDedupVer   int
+	lastGenMetaIdx int
+}
+
+type backfillCheckState struct {
+	dbSize          int64
+	dbMtimeNs       int64
+	walSize         int64
+	walMtimeNs      int64
+	maxEmptyStepIdx int
+	lastGenMetaIdx  int
 }
 
 type SessionSnapshot = gwstore.SessionSnapshot
@@ -43,52 +309,115 @@ type TurnMissKey = gwstore.TurnMissKey
 type UsageAllTimeRollup = gwstore.UsageAllTimeRollup
 type SessionClientMeta = gwstore.SessionClientMeta
 
+// sysTextDigest is a strictly ephemeral in-memory per-process digest used only to skip
+// duplicating unchanged SystemText into conversation_hot.latest_system_text. Never persisted.
+type sysTextDigest struct {
+	n int
+	h uint64
+}
+
+var ephemeralSysHashSeed = maphash.MakeSeed()
+
+func computeSysTextDigest(s string) sysTextDigest {
+	return sysTextDigest{
+		n: len(s),
+		h: maphash.String(ephemeralSysHashSeed, s),
+	}
+}
+
+type promConvHighWater struct {
+	compactions int
+	reuses      int
+}
+
+// PrometheusSessionGauges holds live session gauge snapshots for /metrics without SQLite I/O.
+type PrometheusSessionGauges struct {
+	LiveWorkers            int
+	HibernatedSessions     int
+	ParkedCalls            int
+	CapacityFallbackActive int
+}
+
+// prometheusSessionGaugeProvider can be implemented by *GatewayServer (Stage 2 gateway_pool.go)
+// to supply O(1) lock-free atomic gauges without acquiring gs.mu or per-session s.mu.
+type prometheusSessionGaugeProvider interface {
+	AtomicSessionGauges() PrometheusSessionGauges
+}
+
+// prometheusSessionGaugesHook allows Stage 2 (gateway_pool.go) to override live session gauge
+// collection with O(1) atomic counters; alternatively *GatewayServer may implement
+// AtomicSessionGauges() PrometheusSessionGauges.
+var prometheusSessionGaugesHook func(gs *GatewayServer) PrometheusSessionGauges
+
+type syncFlushingEntry struct {
+	snap SessionSnapshot
+	done chan struct{}
+}
+
 type StateStore struct {
-	initMu           sync.Mutex
-	mu               sync.Mutex
-	readMu           sync.RWMutex
-	cursorMu         sync.RWMutex
-	coldMu           sync.Mutex
-	promMu           sync.Mutex
-	snapMu           sync.Mutex
-	tailCacheMu      sync.Mutex
-	dbPath           string
-	db               *sql.DB
-	readDB           *sql.DB
-	ready            atomic.Bool
-	cursors          map[string]cursorMeta
-	version          atomic.Uint64
-	coldEpoch        atomic.Uint64
-	coldRollupEpoch  uint64
-	coldRollupCutoff int64
-	coldRollupGwCnt  int
-	coldRollupExApp  bool
-	coldRollupValid  bool
-	coldRollupAgg    WindowAggregate
-	coldRollupTail   map[string]ParsedModelStep
-	promCacheVer     uint64
-	promTurns        map[string]int
-	promTokens       map[string]int64
-	promCompactions  int
-	promReuses       int
-	promHasRows      bool
-	tailClientVer    uint64
-	tailClientKey    string
-	tailClientMap    map[string]SessionClientMeta
-	tailMissVer      uint64
-	tailMissKey      string
-	tailMissByStep   map[TurnMissKey]string
-	tailMissByFirst  map[string]string
-	pendingSnaps     map[string]SessionSnapshot
-	pendingKnownSids map[string]struct{}
-	snapFlushing     bool
-	snapFlushDone    chan struct{}
-	snapStarted      bool
-	snapWakeCh       chan struct{}
-	snapStopCh       chan struct{}
-	snapDoneCh       chan struct{}
-	committedBlobGen map[string]uint64
-	committedSnapSeq map[string]uint64
+	initMu               sync.Mutex
+	mu                   sync.Mutex
+	readMu               sync.RWMutex
+	cursorMu             sync.RWMutex
+	coldMu               sync.Mutex
+	promMu               sync.Mutex
+	snapMu               sync.Mutex
+	tailCacheMu          sync.Mutex
+	committedMu          sync.RWMutex
+	dbPath               string
+	db                   *sql.DB
+	readDB               *sql.DB
+	ready                atomic.Bool
+	cursors              map[string]cursorMeta
+	backfillChecked      map[string]backfillCheckState
+	backfillDBScans      atomic.Int64
+	convVersion          atomic.Uint64
+	turnsVersion         atomic.Uint64
+	usageVersion         atomic.Uint64
+	sidSetVersion        atomic.Uint64
+	walWriteSeq          atomic.Int64
+	lastCheckpointSeq    atomic.Int64
+	coldEpoch            atomic.Uint64
+	coldRollupEpoch      uint64
+	coldRollupCutoff     int64
+	coldRollupGwCnt      int
+	coldRollupExApp      bool
+	coldRollupValid      bool
+	coldRollupAgg        WindowAggregate
+	coldRollupTail       map[string]ParsedModelStep
+	promHydrated         bool
+	promDBQueries        atomic.Int64
+	promTurns            map[string]int
+	promTokens           map[string]int64
+	promConvCounters     map[string]promConvHighWater
+	promCompactions      int
+	promReuses           int
+	promHasRows          bool
+	tailClientVer        uint64
+	tailClientKey        string
+	tailClientMap        map[string]SessionClientMeta
+	tailMissVer          uint64
+	tailMissKey          string
+	tailMissByStep       map[TurnMissKey]string
+	tailMissByFirst      map[string]string
+	pendingSnaps         map[string]SessionSnapshot
+	flushingSnaps        map[string]SessionSnapshot
+	syncFlushingSnaps    map[string]syncFlushingEntry
+	pendingKnownSids     map[string]struct{}
+	flushingKnownSids    map[string]struct{}
+	snapFlushing         bool
+	snapFlushDone        chan struct{}
+	snapStarted          bool
+	snapWakeCh           chan struct{}
+	snapStopCh           chan struct{}
+	snapDoneCh           chan struct{}
+	committedBlobGen     map[string]uint64
+	committedSnapSeq     map[string]uint64
+	committedBaseSysHash map[string]sysTextDigest
+	sessionCodecKeys     map[string]string
+	casKnown             map[string]int64
+	casReadCache         *blobCASCache
+	accountCodecSecret   string
 }
 
 var (
@@ -97,12 +426,14 @@ var (
 )
 
 type restoredConvRow struct {
-	convKey, sid, tenantKey, cwd, modelID, tier                    string
-	toolFp, initToolsJSON, curToolsJSON, sysText, histFp           string
-	initSysText, initAppendPrompt, sessionAgentMode, hibParkedJSON string
-	clientID, clientLabel, protocol                                string
-	msgCnt, lastCached, lastDbIdx, lastGenIdx, reuses, rolls       int
-	createdMs, updatedMs                                           int64
+	convKey, sid, tenantKey, cwd, modelID, tier                  string
+	toolFp, initToolsJSON, curToolsJSON, sysText, histFp         string
+	initToolsCAS, curToolsCAS, sysTextCAS                        string
+	initSysText, initSysTextCAS, initAppendPrompt, initAppendCAS string
+	sessionAgentMode, hibParkedJSON, codecKey                    string
+	clientID, clientLabel, protocol                              string
+	msgCnt, lastCached, lastDbIdx, lastGenIdx, reuses, rolls     int
+	createdMs, updatedMs                                         int64
 }
 
 var GlobalStore = &StateStore{}
@@ -129,28 +460,49 @@ func (st *StateStore) Init(dbPath string) {
 		st.db = nil
 	}
 	st.dbPath = strings.TrimSpace(dbPath)
+	st.committedMu.Lock()
 	st.committedBlobGen = nil
 	st.committedSnapSeq = nil
+	st.committedBaseSysHash = nil
+	st.sessionCodecKeys = nil
+	st.committedMu.Unlock()
+	st.casKnown = nil
+	st.accountCodecSecret = ""
+	if st.casReadCache != nil {
+		st.casReadCache.Clear()
+	}
 	st.cursorMu.Lock()
 	st.cursors = nil
+	st.backfillChecked = nil
 	st.cursorMu.Unlock()
 	if st.dbPath == "" {
 		st.mu.Unlock()
 		st.snapMu.Lock()
 		st.pendingSnaps = nil
+		st.flushingSnaps = nil
+		st.syncFlushingSnaps = nil
 		st.pendingKnownSids = nil
+		st.flushingKnownSids = nil
 		st.snapMu.Unlock()
 		st.resetCachesOnInit()
 		return
 	}
 	_ = os.MkdirAll(filepath.Dir(st.dbPath), 0755)
-	writeCacheKB := -1000
+	writeCacheKB := -8000
 	journalSizeLimit := 67108864 // 64 MiB
 	if isChildAccountWorker() {
-		writeCacheKB = -500
+		writeCacheKB = -4000
 		journalSizeLimit = 8388608 // 8 MiB
 	}
-	dsn := sqliteFileURI(st.dbPath, fmt.Sprintf("_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=journal_size_limit(%d)&_pragma=cache_size(%d)", journalSizeLimit, writeCacheKB))
+	isNewDB := false
+	if fi, statErr := os.Stat(st.dbPath); statErr != nil || fi.Size() == 0 {
+		isNewDB = true
+	}
+	autoVacPragma := ""
+	if isNewDB {
+		autoVacPragma = "_pragma=auto_vacuum(INCREMENTAL)&"
+	}
+	dsn := sqliteFileURI(st.dbPath, fmt.Sprintf("%s_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=journal_size_limit(%d)&_pragma=cache_size(%d)", autoVacPragma, journalSizeLimit, writeCacheKB))
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		st.mu.Unlock()
@@ -161,45 +513,77 @@ func (st *StateStore) Init(dbPath string) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
+	// On brand-new empty DBs, ensure INCREMENTAL auto_vacuum is persisted in the DB header
+	// before creating tables so PRAGMA incremental_vacuum works from day 1.
+	var initTableCount int
+	var initAutoVacuum int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table'`).Scan(&initTableCount)
+	_ = db.QueryRow(`PRAGMA auto_vacuum`).Scan(&initAutoVacuum)
+	if initTableCount == 0 && initAutoVacuum != 2 {
+		_, _ = db.Exec(`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`)
+	}
+
 	schema := `
 CREATE TABLE IF NOT EXISTS conversations (
-	conv_key             TEXT PRIMARY KEY,
-	agy_session_id       TEXT NOT NULL,
-	tenant_key           TEXT NOT NULL,
-	cwd                  TEXT NOT NULL,
-	model_id             TEXT NOT NULL,
-	thought_level        TEXT NOT NULL,
-	tool_fp              TEXT NOT NULL,
-	system_text          TEXT NOT NULL DEFAULT '',
-	msg_count            INTEGER NOT NULL,
-	history_fp           TEXT NOT NULL,
-	last_cached_tok      INTEGER NOT NULL DEFAULT 0,
-	last_db_step_idx     INTEGER NOT NULL DEFAULT -1,
-	session_reuses       INTEGER NOT NULL DEFAULT 0,
-	compaction_rollovers INTEGER NOT NULL DEFAULT 0,
-	state                TEXT NOT NULL,
-	created_at_ms        INTEGER NOT NULL,
-	updated_at_ms        INTEGER NOT NULL
+	conv_key               TEXT PRIMARY KEY,
+	agy_session_id         TEXT NOT NULL,
+	tenant_key             TEXT NOT NULL,
+	cwd                    TEXT NOT NULL,
+	model_id               TEXT NOT NULL,
+	thought_level          TEXT NOT NULL,
+	tool_fp                TEXT NOT NULL,
+	system_text            TEXT NOT NULL DEFAULT '',
+	msg_count              INTEGER NOT NULL,
+	history_fp             TEXT NOT NULL,
+	last_cached_tok        INTEGER NOT NULL DEFAULT 0,
+	last_db_step_idx       INTEGER NOT NULL DEFAULT -1,
+	session_reuses         INTEGER NOT NULL DEFAULT 0,
+	compaction_rollovers   INTEGER NOT NULL DEFAULT 0,
+	state                  TEXT NOT NULL,
+	created_at_ms          INTEGER NOT NULL,
+	updated_at_ms          INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conv_sid ON conversations(agy_session_id);
 CREATE INDEX IF NOT EXISTS idx_conv_hist_fp ON conversations(history_fp);
 CREATE INDEX IF NOT EXISTS idx_conv_updated ON conversations(updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_conv_prom_cover ON conversations(conv_key, agy_session_id, compaction_rollovers, session_reuses);
 
 CREATE TABLE IF NOT EXISTS conversation_hot (
-	conv_key             TEXT PRIMARY KEY,
-	agy_session_id       TEXT NOT NULL DEFAULT '',
-	msg_count            INTEGER NOT NULL DEFAULT 0,
-	history_fp           TEXT NOT NULL DEFAULT '',
-	last_cached_tok      INTEGER NOT NULL DEFAULT 0,
-	last_db_step_idx     INTEGER NOT NULL DEFAULT -1,
-	last_gen_meta_idx    INTEGER NOT NULL DEFAULT -1,
-	client_id            TEXT NOT NULL DEFAULT '',
-	client_label         TEXT NOT NULL DEFAULT '',
-	protocol             TEXT NOT NULL DEFAULT '',
-	session_reuses       INTEGER NOT NULL DEFAULT 0,
-	compaction_rollovers INTEGER NOT NULL DEFAULT 0,
-	state                TEXT NOT NULL DEFAULT 'LiveIdle',
-	updated_at_ms        INTEGER NOT NULL DEFAULT 0
+	conv_key               TEXT PRIMARY KEY,
+	agy_session_id         TEXT NOT NULL DEFAULT '',
+	msg_count              INTEGER NOT NULL DEFAULT 0,
+	history_fp             TEXT NOT NULL DEFAULT '',
+	last_cached_tok        INTEGER NOT NULL DEFAULT 0,
+	last_db_step_idx       INTEGER NOT NULL DEFAULT -1,
+	last_gen_meta_idx      INTEGER NOT NULL DEFAULT -1,
+	client_id              TEXT NOT NULL DEFAULT '',
+	client_label           TEXT NOT NULL DEFAULT '',
+	protocol               TEXT NOT NULL DEFAULT '',
+	session_reuses         INTEGER NOT NULL DEFAULT 0,
+	compaction_rollovers   INTEGER NOT NULL DEFAULT 0,
+	state                  TEXT NOT NULL DEFAULT 'LiveIdle',
+	updated_at_ms          INTEGER NOT NULL DEFAULT 0,
+	hibernated_parked_json TEXT NOT NULL DEFAULT '',
+	thought_level          TEXT NOT NULL DEFAULT '',
+	cwd                    TEXT NOT NULL DEFAULT '',
+	latest_system_text     TEXT NOT NULL DEFAULT '',
+	latest_system_text_cas TEXT NOT NULL DEFAULT '',
+	codec_key              TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_hot_sid ON conversation_hot(agy_session_id);
+CREATE INDEX IF NOT EXISTS idx_hot_prom_cover ON conversation_hot(conv_key, agy_session_id, compaction_rollovers, session_reuses);
+
+CREATE TABLE IF NOT EXISTS blob_cas (
+	sha256      TEXT PRIMARY KEY,
+	zblob       BLOB NOT NULL,
+	last_ref_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_blob_cas_ref ON blob_cas(last_ref_ms);
+
+CREATE TABLE IF NOT EXISTS gateway_meta (
+	key        TEXT PRIMARY KEY,
+	value      TEXT NOT NULL,
+	updated_ms INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS turns (
@@ -229,10 +613,9 @@ CREATE TABLE IF NOT EXISTS turns (
 	cache_hit_rate   TEXT NOT NULL DEFAULT '0.00%',
 	completed_at_ms  INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_turns_completed ON turns(completed_at_ms DESC);
-CREATE INDEX IF NOT EXISTS idx_turns_conv ON turns(conv_key, turn_idx);
 CREATE INDEX IF NOT EXISTS idx_turns_conv_id ON turns(conv_key, id DESC);
 CREATE INDEX IF NOT EXISTS idx_turns_sid ON turns(agy_session_id);
+CREATE INDEX IF NOT EXISTS idx_turns_prom_cover ON turns(model_id, mode, stop_reason, usage_source, in_tok, cached_tok, out_tok, thinking_tok);
 
 CREATE TABLE IF NOT EXISTS usage_steps (
 	session_id       TEXT NOT NULL,
@@ -272,6 +655,22 @@ CREATE TABLE IF NOT EXISTS usage_steps (
 	PRIMARY KEY (session_id, step_idx)
 );
 CREATE INDEX IF NOT EXISTS idx_steps_ts ON usage_steps(ts_sec);
+CREATE INDEX IF NOT EXISTS idx_steps_ts_step ON usage_steps(ts_sec, step_idx);
+
+CREATE TABLE IF NOT EXISTS usage_hourly_rollup (
+	hour_ts          INTEGER NOT NULL,
+	source_cat       TEXT NOT NULL,
+	model_id         TEXT NOT NULL,
+	steps_count      INTEGER NOT NULL DEFAULT 0,
+	raw_in           INTEGER NOT NULL DEFAULT 0,
+	raw_cr           INTEGER NOT NULL DEFAULT 0,
+	out_tok          INTEGER NOT NULL DEFAULT 0,
+	th_tok           INTEGER NOT NULL DEFAULT 0,
+	cw_tok           INTEGER NOT NULL DEFAULT 0,
+	cost_usd         REAL NOT NULL DEFAULT 0,
+	saved_usd        REAL NOT NULL DEFAULT 0,
+	PRIMARY KEY (hour_ts, source_cat, model_id)
+);
 
 CREATE TABLE IF NOT EXISTS ingest_cursor (
 	session_id    TEXT PRIMARY KEY,
@@ -293,6 +692,9 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 		st.resetCachesOnInit()
 		return
 	}
+	// W2-03: drop dead idx_turns_completed and redundant idx_turns_conv (covered by idx_turns_conv_id).
+	_, _ = db.Exec(`DROP INDEX IF EXISTS idx_turns_completed; DROP INDEX IF EXISTS idx_turns_conv;`)
+
 	for _, tbl := range []struct {
 		table string
 		cols  []tableColumnMigration
@@ -310,6 +712,11 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 				{"client_id", "TEXT NOT NULL DEFAULT ''"},
 				{"client_label", "TEXT NOT NULL DEFAULT ''"},
 				{"protocol", "TEXT NOT NULL DEFAULT ''"},
+				{"init_tools_cas", "TEXT NOT NULL DEFAULT ''"},
+				{"cur_tools_cas", "TEXT NOT NULL DEFAULT ''"},
+				{"system_text_cas", "TEXT NOT NULL DEFAULT ''"},
+				{"init_system_text_cas", "TEXT NOT NULL DEFAULT ''"},
+				{"init_append_prompt_cas", "TEXT NOT NULL DEFAULT ''"},
 			},
 		},
 		{
@@ -336,9 +743,22 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 			},
 		},
 		{
+			table: "conversation_hot",
+			cols: []tableColumnMigration{
+				{"history_fp", "TEXT NOT NULL DEFAULT ''"},
+				{"hibernated_parked_json", "TEXT NOT NULL DEFAULT ''"},
+				{"thought_level", "TEXT NOT NULL DEFAULT ''"},
+				{"cwd", "TEXT NOT NULL DEFAULT ''"},
+				{"latest_system_text", "TEXT NOT NULL DEFAULT ''"},
+				{"latest_system_text_cas", "TEXT NOT NULL DEFAULT ''"},
+				{"codec_key", "TEXT NOT NULL DEFAULT ''"},
+			},
+		},
+		{
 			table: "ingest_cursor",
 			cols: []tableColumnMigration{
 				{"fork_dedup_ver", "INTEGER NOT NULL DEFAULT 0"},
+				{"last_gen_meta_idx", "INTEGER NOT NULL DEFAULT -1"},
 			},
 		},
 	} {
@@ -350,17 +770,91 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 			return
 		}
 	}
+	// W2-04: covering lookup index on conversation_hot for 2-phase continuity restore (created
+	// after ensureTableColumns so legacy pre-W1 DBs already have cwd/history_fp).
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_conv_hot_lookup ON conversation_hot(history_fp, cwd, updated_at_ms DESC, conv_key, agy_session_id, msg_count)`); err != nil {
+		LogEvent("STORE_INIT_ERR", "failed to create idx_conv_hot_lookup", map[string]any{"path": st.dbPath, "error": err.Error()})
+		_ = db.Close()
+		st.mu.Unlock()
+		st.resetCachesOnInit()
+		return
+	}
+	// Normalize any legacy mixed-case agy_session_id rows once so idx_conv_sid / idx_hot_sid
+	// exact equality lookups (WHERE agy_session_id = ?) never miss legacy records.
+	var hasUpper int
+	if db.QueryRow(`SELECT 1 FROM conversations WHERE agy_session_id GLOB '*[A-Z]*' LIMIT 1`).Scan(&hasUpper) == nil && hasUpper == 1 {
+		_, _ = db.Exec(`UPDATE conversations SET agy_session_id = lower(agy_session_id) WHERE agy_session_id GLOB '*[A-Z]*'`)
+	}
+	hasUpper = 0
+	if db.QueryRow(`SELECT 1 FROM conversation_hot WHERE agy_session_id GLOB '*[A-Z]*' LIMIT 1`).Scan(&hasUpper) == nil && hasUpper == 1 {
+		_, _ = db.Exec(`UPDATE conversation_hot SET agy_session_id = lower(agy_session_id) WHERE agy_session_id GLOB '*[A-Z]*'`)
+	}
+	hasUpper = 0
+	if db.QueryRow(`SELECT 1 FROM known_gateway_sids WHERE session_id GLOB '*[A-Z]*' LIMIT 1`).Scan(&hasUpper) == nil && hasUpper == 1 {
+		_, _ = db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) SELECT lower(session_id) FROM known_gateway_sids WHERE session_id GLOB '*[A-Z]*'`)
+		_, _ = db.Exec(`DELETE FROM known_gateway_sids WHERE session_id GLOB '*[A-Z]*'`)
+	}
+	// W2-02: ensure known_gateway_sids is 100% authoritative at boot so LoadKnownGatewaySids
+	// can query it directly without a 3-table UNION or blocking Flush.
 	_, _ = db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) SELECT DISTINCT lower(agy_session_id) FROM conversations WHERE agy_session_id != ''`)
+	_, _ = db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) SELECT DISTINCT lower(agy_session_id) FROM conversation_hot WHERE agy_session_id != ''`)
 	_, _ = db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) SELECT DISTINCT lower(agy_session_id) FROM turns WHERE agy_session_id != ''`)
+
+	// W2-04: backfill conversation_hot for recent <=7d restorable rows so Phase 1 lookup on
+	// conversation_hot always finds recent conversations on migrated legacy databases.
+	hotBackfillCutoffMs := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
+	_, _ = db.Exec(`
+INSERT OR IGNORE INTO conversation_hot (
+	conv_key, agy_session_id, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
+	client_id, client_label, protocol, session_reuses, compaction_rollovers, state, updated_at_ms,
+	hibernated_parked_json, thought_level, cwd, latest_system_text, latest_system_text_cas, codec_key
+)
+SELECT
+	c.conv_key, c.agy_session_id, c.msg_count, c.history_fp, c.last_cached_tok, c.last_db_step_idx, c.last_gen_meta_idx,
+	c.client_id, c.client_label, c.protocol, c.session_reuses, c.compaction_rollovers, c.state, c.updated_at_ms,
+	'', c.thought_level, c.cwd, '', '', ''
+FROM conversations c
+WHERE c.agy_session_id != '' AND c.msg_count > 0 AND c.updated_at_ms >= ?
+  AND NOT EXISTS (SELECT 1 FROM conversation_hot h WHERE h.conv_key = c.conv_key)
+`, hotBackfillCutoffMs)
+	_, _ = db.Exec(`
+UPDATE conversation_hot
+SET cwd = COALESCE(NULLIF(cwd, ''), (SELECT c.cwd FROM conversations c WHERE c.conv_key = conversation_hot.conv_key), ''),
+    history_fp = COALESCE(NULLIF(history_fp, ''), (SELECT c.history_fp FROM conversations c WHERE c.conv_key = conversation_hot.conv_key), '')
+WHERE (cwd = '' OR history_fp = '')
+  AND EXISTS (SELECT 1 FROM conversations c WHERE c.conv_key = conversation_hot.conv_key AND (c.cwd != '' OR c.history_fp != ''))
+`)
+
 	st.db = db
+	if st.casReadCache == nil {
+		st.casReadCache = newBlobCASCache(blobCASReadCacheMaxEntries, blobCASReadCacheMaxBytes)
+	}
 	st.backfillClientAndTimingLocked()
 
+	// W2-03: one-time boot migration to auto_vacuum=INCREMENTAL for fragmented legacy DBs
+	// (>24 MiB and >25% freelist pages).
+	var avMode int
+	var pageCnt, pageSz, freeCnt int64
+	_ = db.QueryRow(`PRAGMA auto_vacuum`).Scan(&avMode)
+	_ = db.QueryRow(`PRAGMA page_count`).Scan(&pageCnt)
+	_ = db.QueryRow(`PRAGMA page_size`).Scan(&pageSz)
+	_ = db.QueryRow(`PRAGMA freelist_count`).Scan(&freeCnt)
+	if avMode != 2 && pageCnt > 0 && pageCnt*pageSz > autoVacuumMigrateMinBytes && freeCnt*4 > pageCnt {
+		if _, errAV := db.Exec(`PRAGMA auto_vacuum = INCREMENTAL; VACUUM;`); errAV == nil {
+			LogEvent("STORE_MIGRATE", "Migrated legacy gateway.db to auto_vacuum=INCREMENTAL via one-time VACUUM", map[string]any{
+				"dbBytes":       pageCnt * pageSz,
+				"freelistPages": freeCnt,
+				"totalPages":    pageCnt,
+			})
+		}
+	}
+
 	cursors := make(map[string]cursorMeta)
-	if rows, err := db.Query(`SELECT session_id, db_size, db_mtime_ns, wal_size, wal_mtime_ns, last_step_idx, fork_dedup_ver FROM ingest_cursor`); err == nil {
+	if rows, err := db.Query(`SELECT session_id, db_size, db_mtime_ns, wal_size, wal_mtime_ns, last_step_idx, fork_dedup_ver, last_gen_meta_idx FROM ingest_cursor`); err == nil {
 		for rows.Next() {
 			var sid string
 			var c cursorMeta
-			if rows.Scan(&sid, &c.dbSize, &c.dbMtimeNs, &c.walSize, &c.walMtimeNs, &c.lastStepIdx, &c.forkDedupVer) == nil {
+			if rows.Scan(&sid, &c.dbSize, &c.dbMtimeNs, &c.walSize, &c.walMtimeNs, &c.lastStepIdx, &c.forkDedupVer, &c.lastGenMetaIdx) == nil {
 				cursors[sid] = c
 			}
 		}
@@ -368,18 +862,27 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 	}
 	st.cursorMu.Lock()
 	st.cursors = cursors
+	st.backfillChecked = make(map[string]backfillCheckState)
 	st.cursorMu.Unlock()
+	st.resetCachesOnInit()
+	st.walWriteSeq.Store(0)
+	st.lastCheckpointSeq.Store(0)
+	if !primaryAccountDisabled() {
+		_ = st.hydratePrometheusTotalsFromDB(st.db)
+	}
 	dbPathCopy := st.dbPath
 	st.mu.Unlock()
 
-	readCacheKB := -1000
+	readCacheKB := -8000
+	readMaxConns := 4
 	if isChildAccountWorker() {
-		readCacheKB = -500
+		readCacheKB = -4000
+		readMaxConns = 2
 	}
-	readDSN := sqliteFileURI(dbPathCopy, fmt.Sprintf("mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=cache_size(%d)", readCacheKB))
+	readDSN := sqliteFileURI(dbPathCopy, fmt.Sprintf("mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)&_pragma=temp_store(MEMORY)&_pragma=cache_size(%d)", readCacheKB))
 	if rDB, errR := sql.Open("sqlite", readDSN); errR == nil {
-		rDB.SetMaxOpenConns(4)
-		rDB.SetMaxIdleConns(1)
+		rDB.SetMaxOpenConns(readMaxConns)
+		rDB.SetMaxIdleConns(readMaxConns)
 		if pErr := rDB.Ping(); pErr == nil {
 			st.readMu.Lock()
 			st.readDB = rDB
@@ -389,8 +892,10 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 		}
 	}
 
-	st.resetCachesOnInit()
-	st.version.Add(1)
+	st.convVersion.Add(1)
+	st.turnsVersion.Add(1)
+	st.usageVersion.Add(1)
+	st.sidSetVersion.Add(1)
 	st.ready.Store(true)
 }
 
@@ -416,13 +921,15 @@ func (st *StateStore) resetCachesOnInit() {
 	st.tailCacheMu.Unlock()
 
 	st.promMu.Lock()
-	st.promCacheVer = 0
+	st.promHydrated = false
 	st.promTurns = nil
 	st.promTokens = nil
+	st.promConvCounters = nil
 	st.promCompactions = 0
 	st.promReuses = 0
 	st.promHasRows = false
 	st.promMu.Unlock()
+	st.promDBQueries.Store(0)
 }
 
 func (st *StateStore) Close() {
@@ -442,15 +949,66 @@ func (st *StateStore) Close() {
 		_ = st.db.Close()
 		st.db = nil
 	}
+	st.committedMu.Lock()
 	st.committedBlobGen = nil
 	st.committedSnapSeq = nil
+	st.committedBaseSysHash = nil
+	st.sessionCodecKeys = nil
+	st.committedMu.Unlock()
+	st.casKnown = nil
+	st.accountCodecSecret = ""
+	if st.casReadCache != nil {
+		st.casReadCache.Clear()
+	}
 	st.mu.Unlock()
 	st.snapMu.Lock()
 	st.pendingSnaps = nil
+	st.flushingSnaps = nil
 	st.pendingKnownSids = nil
+	st.flushingKnownSids = nil
 	st.snapMu.Unlock()
 
+	st.walWriteSeq.Store(0)
+	st.lastCheckpointSeq.Store(0)
 	st.resetCachesOnInit()
+}
+
+// ShouldCheckpointWAL reports whether at least one SQLite write has occurred since the last WAL checkpoint.
+func (st *StateStore) ShouldCheckpointWAL() bool {
+	if st == nil || !st.ready.Load() {
+		return false
+	}
+	return st.walWriteSeq.Load() > st.lastCheckpointSeq.Load()
+}
+
+// MarkWALCheckpointed records that WAL writes up to the current sequence have been checkpointed.
+func (st *StateStore) MarkWALCheckpointed() {
+	if st == nil {
+		return
+	}
+	st.lastCheckpointSeq.Store(st.walWriteSeq.Load())
+}
+
+// CheckpointWALPassive runs PRAGMA wal_checkpoint(PASSIVE) only when dirty writes occurred
+// since the last checkpoint, advancing lastCheckpointSeq atomically under st.mu.
+func (st *StateStore) CheckpointWALPassive() bool {
+	if !st.ShouldCheckpointWAL() {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.db == nil {
+		return false
+	}
+	seq := st.walWriteSeq.Load()
+	if seq <= st.lastCheckpointSeq.Load() {
+		return false
+	}
+	if _, err := st.db.Exec(`PRAGMA wal_checkpoint(PASSIVE);`); err != nil {
+		return false
+	}
+	st.lastCheckpointSeq.Store(seq)
+	return true
 }
 
 func (st *StateStore) acquireReadDB() (*sql.DB, func()) {
@@ -503,8 +1061,172 @@ func (st *StateStore) IsReady() bool {
 	return st.ready.Load()
 }
 
+// Version returns the combined monotonic version across all StateStore partitions.
 func (st *StateStore) Version() uint64 {
-	return st.version.Load()
+	return st.convVersion.Load() + st.turnsVersion.Load() + st.usageVersion.Load() + st.sidSetVersion.Load()
+}
+
+// ConvVersion increments on conversations / conversation_hot writes (e.g. 10ms session snapshots).
+func (st *StateStore) ConvVersion() uint64 {
+	return st.convVersion.Load()
+}
+
+// TurnsVersion increments only when rows are inserted into the turns table (or on Init).
+func (st *StateStore) TurnsVersion() uint64 {
+	return st.turnsVersion.Load()
+}
+
+// UsageVersion increments only when usage_steps rows are ingested/purged/patched (or on Init).
+func (st *StateStore) UsageVersion() uint64 {
+	return st.usageVersion.Load()
+}
+
+// SidSetVersion increments only when a new session_id is added to known_gateway_sids (or on Init).
+func (st *StateStore) SidSetVersion() uint64 {
+	return st.sidSetVersion.Load()
+}
+
+// TurnsAndUsageVersion returns the combined version of turns + usage_steps so dashboard usage
+// caches are never busted by frequent 10ms session snapshot writes.
+func (st *StateStore) TurnsAndUsageVersion() uint64 {
+	return st.turnsVersion.Load() + st.usageVersion.Load()
+}
+
+// GetOrCreateAccountCodecSecret returns the stable 32-byte lowercase hex secret persisted in
+// gateway_meta for this account's gateway.db, creating it atomically on first call.
+func (st *StateStore) GetOrCreateAccountCodecSecret() string {
+	if st == nil {
+		return ""
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.accountCodecSecret != "" {
+		return st.accountCodecSecret
+	}
+	if st.db == nil {
+		return ""
+	}
+	var existing string
+	if err := st.db.QueryRow(`SELECT value FROM gateway_meta WHERE key = 'account_codec_secret'`).Scan(&existing); err == nil && existing != "" {
+		st.accountCodecSecret = existing
+		return existing
+	}
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return ""
+	}
+	candidate := hex.EncodeToString(raw[:])
+	nowMs := time.Now().UnixMilli()
+	res, err := st.db.Exec(
+		`INSERT OR IGNORE INTO gateway_meta (key, value, updated_ms) VALUES ('account_codec_secret', ?, ?)`,
+		candidate, nowMs,
+	)
+	if err != nil {
+		return ""
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		st.walWriteSeq.Add(1)
+	}
+	var finalVal string
+	if err := st.db.QueryRow(`SELECT value FROM gateway_meta WHERE key = 'account_codec_secret'`).Scan(&finalVal); err == nil && finalVal != "" {
+		st.accountCodecSecret = finalVal
+		return finalVal
+	}
+	st.accountCodecSecret = candidate
+	return candidate
+}
+
+// SetSessionCodecKey associates a persisted codec_key with convKey for upcoming snapshot writes.
+func (st *StateStore) SetSessionCodecKey(convKey, codecKey string) {
+	if st == nil || convKey == "" {
+		return
+	}
+	st.committedMu.Lock()
+	if codecKey == "" {
+		delete(st.sessionCodecKeys, convKey)
+	} else {
+		if st.sessionCodecKeys == nil {
+			st.sessionCodecKeys = make(map[string]string)
+		}
+		st.sessionCodecKeys[convKey] = codecKey
+	}
+	st.committedMu.Unlock()
+}
+
+// LookupSessionCodecKey returns the persisted codec_key for convKey (checking memory first, then conversation_hot).
+func (st *StateStore) LookupSessionCodecKey(convKey string) string {
+	if st == nil || convKey == "" {
+		return ""
+	}
+	st.committedMu.RLock()
+	cached := st.sessionCodecKeys[convKey]
+	st.committedMu.RUnlock()
+	if cached != "" {
+		return cached
+	}
+	rDB, relRead := st.acquireReadDB()
+	if rDB == nil {
+		return ""
+	}
+	defer relRead()
+	var val string
+	_ = rDB.QueryRow(`SELECT codec_key FROM conversation_hot WHERE conv_key = ?`, convKey).Scan(&val)
+	return val
+}
+
+// IsBlobGenCommitted reports whether convKey's given blobGen has already been durably written to SQLite.
+func (st *StateStore) IsBlobGenCommitted(convKey string, blobGen uint64) bool {
+	if st == nil || convKey == "" || blobGen == 0 {
+		return false
+	}
+	st.committedMu.RLock()
+	committed := st.committedBlobGen != nil && st.committedBlobGen[convKey] == blobGen
+	st.committedMu.RUnlock()
+	return committed
+}
+
+// ReleaseCommittedJSONCaches clears retained serialized tool catalog JSON strings on s once its
+// current snapBlobGen has been committed to SQLite.
+func (st *StateStore) ReleaseCommittedJSONCaches(s *AcpProjectSession) {
+	if st == nil || s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.snapBlobGen > 0 && st.IsBlobGenCommitted(s.ConvKey, s.snapBlobGen) {
+		s.cachedInitToolsJSON = ""
+		s.cachedCurToolsJSON = ""
+	}
+	s.mu.Unlock()
+}
+
+// PruneCommittedSessionKey evicts per-conversation commit tracking entries when a session is reaped
+// from memory, bounding committedBlobGen / committedSnapSeq / committedBaseSysHash maps.
+func (st *StateStore) PruneCommittedSessionKey(convKey string) {
+	if st == nil || convKey == "" {
+		return
+	}
+	st.committedMu.Lock()
+	delete(st.committedBlobGen, convKey)
+	delete(st.committedSnapSeq, convKey)
+	delete(st.committedBaseSysHash, convKey)
+	delete(st.sessionCodecKeys, convKey)
+	st.committedMu.Unlock()
+	deleteRecordedSnapshotCodecKey(convKey)
+}
+
+func (st *StateStore) resolveSnapshotCodecKey(snap SessionSnapshot) string {
+	if snap.ConvKey == "" {
+		return ""
+	}
+	if st != nil {
+		st.committedMu.RLock()
+		ck := st.sessionCodecKeys[snap.ConvKey]
+		st.committedMu.RUnlock()
+		if ck != "" {
+			return ck
+		}
+	}
+	return lookupRecordedSnapshotCodecKey(snap.ConvKey)
 }
 
 func (st *StateStore) DBPath() string {
@@ -568,6 +1290,17 @@ func toolCatalogsIdentical(a, b []ToolDef) bool {
 }
 
 func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
+	if s == nil {
+		return SessionSnapshot{}, false
+	}
+	var st *StateStore
+	if ss, ok := s.Store.(*StateStore); ok {
+		st = ss
+	}
+	return captureSessionSnapshotForStore(s, st)
+}
+
+func captureSessionSnapshotForStore(s *AcpProjectSession, st *StateStore) (SessionSnapshot, bool) {
 	if s == nil || strings.HasPrefix(s.ConvKey, "util:") {
 		return SessionSnapshot{}, false
 	}
@@ -577,61 +1310,57 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 	if sid == "" {
 		sid = s.HibernatedSessionID
 	}
+	sid = strings.ToLower(strings.TrimSpace(sid))
 	tenantKey := s.TenantKey
+	codecKey := getSessionCodecKeyLocked(s)
 	cwd := s.Cwd
 	modelID := s.ModelID
 	tier := s.ThoughtLevel
 	toolFp := s.ToolFingerprint
 	initPtr := toolSliceDataPtr(s.InitialToolsCatalog)
 	initLen := len(s.InitialToolsCatalog)
+	var initToolsFp string
 	if initLen == 0 {
 		s.cachedInitToolsPtr = nil
 		s.cachedInitToolsLen = 0
 		s.cachedInitToolsFp = ""
 		s.cachedInitToolsJSON = ""
-	} else if s.cachedInitToolsPtr != initPtr || s.cachedInitToolsLen != initLen || s.cachedInitToolsJSON == "" {
-		if s.cachedInitToolsPtr != initPtr || s.cachedInitToolsLen != initLen {
-			s.cachedInitToolsFp = ""
-		}
-		if b, err := json.Marshal(s.InitialToolsCatalog); err == nil {
-			s.cachedInitToolsJSON = string(b)
+	} else {
+		if s.cachedInitToolsPtr == initPtr && s.cachedInitToolsLen == initLen && s.cachedInitToolsFp != "" {
+			initToolsFp = s.cachedInitToolsFp
 		} else {
+			initToolsFp = toolCatalogFingerprint(s.InitialToolsCatalog)
 			s.cachedInitToolsJSON = ""
 		}
 		s.cachedInitToolsPtr = initPtr
 		s.cachedInitToolsLen = initLen
+		s.cachedInitToolsFp = initToolsFp
 	}
-	initToolsJSON := s.cachedInitToolsJSON
 
 	curPtr := toolSliceDataPtr(s.ToolsCatalog)
 	curLen := len(s.ToolsCatalog)
-	var curToolsJSON string
+	var curToolsFp string
+	curSameAsInit := false
 	if curLen == 0 {
 		s.cachedCurToolsPtr = nil
 		s.cachedCurToolsLen = 0
 		s.cachedCurToolsFp = ""
 		s.cachedCurToolsJSON = ""
-	} else if initLen > 0 && toolCatalogsIdentical(s.InitialToolsCatalog, s.ToolsCatalog) {
-		// Identical to InitialToolsCatalog: store once in init_tools_json and clear cur_tools_json.
-		s.cachedCurToolsPtr = curPtr
-		s.cachedCurToolsLen = curLen
-		s.cachedCurToolsFp = toolFp
-		s.cachedCurToolsJSON = ""
-	} else if s.cachedCurToolsPtr != curPtr || s.cachedCurToolsLen != curLen || s.cachedCurToolsFp != toolFp || s.cachedCurToolsJSON == "" {
-		if b, err := json.Marshal(s.ToolsCatalog); err == nil {
-			s.cachedCurToolsJSON = string(b)
+	} else {
+		if s.cachedCurToolsPtr == curPtr && s.cachedCurToolsLen == curLen && s.cachedCurToolsFp != "" {
+			curToolsFp = s.cachedCurToolsFp
 		} else {
+			curToolsFp = toolCatalogFingerprint(s.ToolsCatalog)
+			s.cachedCurToolsJSON = ""
+		}
+		if initLen > 0 && ((initToolsFp != "" && curToolsFp == initToolsFp) || toolCatalogsIdentical(s.InitialToolsCatalog, s.ToolsCatalog)) {
+			// Identical to InitialToolsCatalog: store once in init_tools_json/cas and leave cur_tools empty.
+			curSameAsInit = true
 			s.cachedCurToolsJSON = ""
 		}
 		s.cachedCurToolsPtr = curPtr
 		s.cachedCurToolsLen = curLen
-		s.cachedCurToolsFp = toolFp
-		curToolsJSON = s.cachedCurToolsJSON
-	} else {
-		curToolsJSON = s.cachedCurToolsJSON
-	}
-	if initToolsJSON != "" && curToolsJSON == initToolsJSON {
-		curToolsJSON = ""
+		s.cachedCurToolsFp = curToolsFp
 	}
 
 	sysText := s.SystemText
@@ -656,21 +1385,18 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 			}
 		}
 	}
+	// Key sessionBlobSig strictly on deterministic content fingerprints and stable cold-start metadata.
+	// Raw slice pointers (initToolsPtr/curToolsPtr) and volatile per-turn fields (hibParkedJSON, tier,
+	// sysText, cwd) are intentionally excluded so normal turns and hibernates write ONLY conversation_hot.
 	sig := sessionBlobSig{
 		sid:              sid,
 		tenantKey:        tenantKey,
-		cwd:              cwd,
 		modelID:          modelID,
-		tier:             tier,
-		toolFp:           toolFp,
-		sysText:          sysText,
+		toolFp:           curToolsFp + "\x00" + initToolsFp,
 		initSysText:      initSysText,
 		initAppendPrompt: initAppendPrompt,
 		sessionAgentMode: sessionAgentMode,
-		hibParkedJSON:    hibParkedJSON,
-		initToolsPtr:     initPtr,
 		initToolsLen:     initLen,
-		curToolsPtr:      curPtr,
 		curToolsLen:      curLen,
 	}
 	msgCnt := s.MessageCount
@@ -685,6 +1411,33 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 	}
 	s.persistedInDB = true
 	blobGen := s.snapBlobGen
+
+	// W2-07: Once snapBlobGen is committed in SQLite, skip marshaling tool catalogs on hot turns and
+	// never retain heavy serialized JSON strings on AcpProjectSession (Ptr/Len/Fp stay cached).
+	var initToolsJSON, curToolsJSON string
+	alreadyCommitted := st != nil && st.IsBlobGenCommitted(convKey, blobGen)
+	if !alreadyCommitted {
+		if initLen > 0 {
+			if s.cachedInitToolsJSON != "" {
+				initToolsJSON = s.cachedInitToolsJSON
+			} else if b, err := json.Marshal(s.InitialToolsCatalog); err == nil {
+				initToolsJSON = string(b)
+			}
+		}
+		if curLen > 0 && !curSameAsInit {
+			if s.cachedCurToolsJSON != "" {
+				curToolsJSON = s.cachedCurToolsJSON
+			} else if b, err := json.Marshal(s.ToolsCatalog); err == nil {
+				curToolsJSON = string(b)
+			}
+			if initToolsJSON != "" && curToolsJSON == initToolsJSON {
+				curToolsJSON = ""
+			}
+		}
+	}
+	s.cachedInitToolsJSON = ""
+	s.cachedCurToolsJSON = ""
+
 	snapSeq := globalSnapSeq.Add(1)
 	histFp := s.HistoryFingerprint
 	lastCached := s.LastCachedReadTokens
@@ -696,9 +1449,13 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 	reuses := s.SessionReuses
 	rollovers := s.CompactionRollovers
 	state := s.sessionStateLabelLocked()
+	s.notifyGaugeChangeLocked()
 	createdMs := s.CreatedAt.UnixMilli()
 	updatedMs := s.LastUsedAt.UnixMilli()
 	s.mu.Unlock()
+	if codecKey != "" {
+		recordSnapshotCodecKey(convKey, snapSeq, codecKey)
+	}
 	return SessionSnapshot{
 		ConvKey:              convKey,
 		SessionID:            sid,
@@ -735,10 +1492,12 @@ func captureSessionSnapshot(s *AcpProjectSession) (SessionSnapshot, bool) {
 const upsertConversationSQL = `
 INSERT INTO conversations (
 	conv_key, agy_session_id, tenant_key, cwd, model_id, thought_level,
-	tool_fp, init_tools_json, cur_tools_json, system_text, init_system_text, init_append_prompt, session_agent_mode, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
+	tool_fp, init_tools_json, cur_tools_json, system_text, init_system_text, init_append_prompt,
+	init_tools_cas, cur_tools_cas, system_text_cas, init_system_text_cas, init_append_prompt_cas,
+	session_agent_mode, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
 	client_id, client_label, protocol,
 	session_reuses, compaction_rollovers, state, created_at_ms, updated_at_ms, hibernated_parked_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(conv_key) DO UPDATE SET
 	agy_session_id = excluded.agy_session_id,
 	tenant_key = excluded.tenant_key,
@@ -746,11 +1505,16 @@ ON CONFLICT(conv_key) DO UPDATE SET
 	model_id = excluded.model_id,
 	thought_level = excluded.thought_level,
 	tool_fp = excluded.tool_fp,
-	init_tools_json = CASE WHEN excluded.init_tools_json != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_tools_json ELSE conversations.init_tools_json END,
-	cur_tools_json = CASE WHEN excluded.cur_tools_json != '' OR excluded.init_tools_json != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.cur_tools_json ELSE conversations.cur_tools_json END,
+	init_tools_json = CASE WHEN excluded.init_tools_json != '' OR excluded.init_tools_cas != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_tools_json ELSE conversations.init_tools_json END,
+	init_tools_cas = CASE WHEN excluded.init_tools_json != '' OR excluded.init_tools_cas != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_tools_cas ELSE conversations.init_tools_cas END,
+	cur_tools_json = CASE WHEN excluded.cur_tools_json != '' OR excluded.cur_tools_cas != '' OR excluded.init_tools_json != '' OR excluded.init_tools_cas != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.cur_tools_json ELSE conversations.cur_tools_json END,
+	cur_tools_cas = CASE WHEN excluded.cur_tools_json != '' OR excluded.cur_tools_cas != '' OR excluded.init_tools_json != '' OR excluded.init_tools_cas != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.cur_tools_cas ELSE conversations.cur_tools_cas END,
 	system_text = excluded.system_text,
-	init_system_text = CASE WHEN excluded.init_system_text != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_system_text ELSE conversations.init_system_text END,
-	init_append_prompt = CASE WHEN excluded.init_append_prompt != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_append_prompt ELSE conversations.init_append_prompt END,
+	system_text_cas = excluded.system_text_cas,
+	init_system_text = CASE WHEN excluded.init_system_text != '' OR excluded.init_system_text_cas != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_system_text ELSE conversations.init_system_text END,
+	init_system_text_cas = CASE WHEN excluded.init_system_text != '' OR excluded.init_system_text_cas != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_system_text_cas ELSE conversations.init_system_text_cas END,
+	init_append_prompt = CASE WHEN excluded.init_append_prompt != '' OR excluded.init_append_prompt_cas != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_append_prompt ELSE conversations.init_append_prompt END,
+	init_append_prompt_cas = CASE WHEN excluded.init_append_prompt != '' OR excluded.init_append_prompt_cas != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.init_append_prompt_cas ELSE conversations.init_append_prompt_cas END,
 	session_agent_mode = CASE WHEN excluded.session_agent_mode != '' OR excluded.agy_session_id != conversations.agy_session_id THEN excluded.session_agent_mode ELSE conversations.session_agent_mode END,
 	msg_count = excluded.msg_count,
 	history_fp = excluded.history_fp,
@@ -767,6 +1531,25 @@ ON CONFLICT(conv_key) DO UPDATE SET
 	hibernated_parked_json = excluded.hibernated_parked_json
 `
 
+const (
+	hotHibernatedParkedEmptySentinel = "{}"
+	hotSystemTextEmptySentinel       = "\x00"
+)
+
+func encodeHotHibernatedParkedJSON(raw string) string {
+	if raw == "" {
+		return hotHibernatedParkedEmptySentinel
+	}
+	return raw
+}
+
+func normalizeSnapshotSessionID(snap SessionSnapshot) SessionSnapshot {
+	if snap.SessionID != "" {
+		snap.SessionID = strings.ToLower(strings.TrimSpace(snap.SessionID))
+	}
+	return snap
+}
+
 const updateConversationHotSQL = `
 UPDATE conversation_hot SET
 	msg_count = ?,
@@ -780,15 +1563,22 @@ UPDATE conversation_hot SET
 	session_reuses = MAX(session_reuses, ?),
 	compaction_rollovers = MAX(compaction_rollovers, ?),
 	state = ?,
-	updated_at_ms = ?
+	updated_at_ms = ?,
+	hibernated_parked_json = ?,
+	thought_level = CASE WHEN ? != '' THEN ? ELSE thought_level END,
+	cwd = CASE WHEN ? != '' THEN ? ELSE cwd END,
+	latest_system_text = ?,
+	latest_system_text_cas = ?,
+	codec_key = CASE WHEN ? != '' THEN ? ELSE codec_key END
 WHERE conv_key = ? AND agy_session_id = ?
 `
 
 const upsertConversationHotSQL = `
 INSERT INTO conversation_hot (
 	conv_key, agy_session_id, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
-	client_id, client_label, protocol, session_reuses, compaction_rollovers, state, updated_at_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	client_id, client_label, protocol, session_reuses, compaction_rollovers, state, updated_at_ms,
+	hibernated_parked_json, thought_level, cwd, latest_system_text, latest_system_text_cas, codec_key
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(conv_key) DO UPDATE SET
 	agy_session_id = excluded.agy_session_id,
 	msg_count = excluded.msg_count,
@@ -802,41 +1592,139 @@ ON CONFLICT(conv_key) DO UPDATE SET
 	session_reuses = MAX(conversation_hot.session_reuses, excluded.session_reuses),
 	compaction_rollovers = MAX(conversation_hot.compaction_rollovers, excluded.compaction_rollovers),
 	state = excluded.state,
-	updated_at_ms = excluded.updated_at_ms
+	updated_at_ms = excluded.updated_at_ms,
+	hibernated_parked_json = excluded.hibernated_parked_json,
+	thought_level = CASE WHEN excluded.thought_level != '' THEN excluded.thought_level ELSE conversation_hot.thought_level END,
+	cwd = CASE WHEN excluded.cwd != '' THEN excluded.cwd ELSE conversation_hot.cwd END,
+	latest_system_text = excluded.latest_system_text,
+	latest_system_text_cas = excluded.latest_system_text_cas,
+	codec_key = CASE WHEN excluded.codec_key != '' OR excluded.agy_session_id != conversation_hot.agy_session_id THEN excluded.codec_key ELSE conversation_hot.codec_key END
 `
 
 type sqlExecer interface {
 	Exec(query string, args ...any) (sql.Result, error)
 }
 
-func snapshotExecArgs(snap SessionSnapshot) []any {
-	return []any{
-		snap.ConvKey, snap.SessionID, snap.TenantKey, snap.Cwd, snap.ModelID, snap.ThoughtLevel,
-		snap.ToolFingerprint, snap.InitToolsJSON, snap.CurToolsJSON, snap.SystemText, snap.InitSystemText, snap.InitAppendPrompt, snap.SessionAgentMode, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
-		snap.ClientID, snap.ClientLabel, snap.Protocol,
-		snap.SessionReuses, snap.Rollovers, snap.State, snap.CreatedAtMs, snap.UpdatedAtMs, snap.HibernatedParkedJSON,
+type encodedCASField struct {
+	inline string
+	cas    string
+	raw    string
+}
+
+func encodeCASField(raw string) encodedCASField {
+	if len(raw) < casBlobThresholdBytes {
+		return encodedCASField{inline: raw}
+	}
+	return encodedCASField{
+		cas: sha256HexString(raw),
+		raw: raw,
 	}
 }
 
-func snapshotHotUpdateArgs(snap SessionSnapshot) []any {
+func (st *StateStore) putBlobCASLocked(execer sqlExecer, casHash, raw string, nowMs int64, pendingKnown map[string]int64) error {
+	if casHash == "" || raw == "" {
+		return nil
+	}
+	if pendingKnown != nil {
+		if lastTouch, ok := pendingKnown[casHash]; ok && nowMs-lastTouch < blobCASRefTouchIntervalMs {
+			return nil
+		}
+	}
+	if st.casKnown != nil {
+		if lastTouch, ok := st.casKnown[casHash]; ok {
+			if nowMs-lastTouch < blobCASRefTouchIntervalMs {
+				return nil
+			}
+			if res, err := execer.Exec(`UPDATE blob_cas SET last_ref_ms = ? WHERE sha256 = ?`, nowMs, casHash); err == nil && res != nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					if pendingKnown != nil {
+						pendingKnown[casHash] = nowMs
+					}
+					return nil
+				}
+			}
+		}
+	}
+	zblob, err := compressBlobCAS(raw)
+	if err != nil {
+		return err
+	}
+	if _, err := execer.Exec(
+		`INSERT INTO blob_cas (sha256, zblob, last_ref_ms) VALUES (?, ?, ?) ON CONFLICT(sha256) DO UPDATE SET last_ref_ms = excluded.last_ref_ms`,
+		casHash, zblob, nowMs,
+	); err != nil {
+		return err
+	}
+	if pendingKnown != nil {
+		pendingKnown[casHash] = nowMs
+	}
+	return nil
+}
+
+func (st *StateStore) commitPendingCASKnownLocked(pendingKnown map[string]int64) {
+	if len(pendingKnown) == 0 {
+		return
+	}
+	if st.casKnown == nil {
+		st.casKnown = make(map[string]int64, len(pendingKnown))
+	}
+	if len(st.casKnown)+len(pendingKnown) >= 4096 {
+		clear(st.casKnown)
+	}
+	for k, v := range pendingKnown {
+		st.casKnown[k] = v
+	}
+}
+
+func (st *StateStore) hotLatestSystemTextLocked(snap SessionSnapshot) (inline string, casHash string, raw string) {
+	st.committedMu.RLock()
+	baseDigest, ok := st.committedBaseSysHash[snap.ConvKey]
+	st.committedMu.RUnlock()
+	if ok && baseDigest == computeSysTextDigest(snap.SystemText) {
+		return "", "", ""
+	}
+	if snap.SystemText == "" {
+		return hotSystemTextEmptySentinel, "", ""
+	}
+	if len(snap.SystemText) >= casBlobThresholdBytes {
+		return "", sha256HexString(snap.SystemText), snap.SystemText
+	}
+	return snap.SystemText, "", ""
+}
+
+func (st *StateStore) snapshotHotUpdateArgsLocked(snap SessionSnapshot, hotSysInline, hotSysCAS, codecKey string) []any {
 	return []any{
 		snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
 		snap.ClientID, snap.ClientID, snap.ClientLabel, snap.ClientLabel, snap.Protocol, snap.Protocol,
 		snap.SessionReuses, snap.Rollovers, snap.State, snap.UpdatedAtMs,
+		encodeHotHibernatedParkedJSON(snap.HibernatedParkedJSON),
+		snap.ThoughtLevel, snap.ThoughtLevel,
+		snap.Cwd, snap.Cwd,
+		hotSysInline, hotSysCAS,
+		codecKey, codecKey,
 		snap.ConvKey, snap.SessionID,
 	}
 }
 
-func snapshotHotUpsertArgs(snap SessionSnapshot) []any {
+func snapshotHotUpsertArgs(snap SessionSnapshot, codecKey string) []any {
 	return []any{
 		snap.ConvKey, snap.SessionID, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
 		snap.ClientID, snap.ClientLabel, snap.Protocol, snap.SessionReuses, snap.Rollovers, snap.State, snap.UpdatedAtMs,
+		encodeHotHibernatedParkedJSON(snap.HibernatedParkedJSON),
+		snap.ThoughtLevel, snap.Cwd, "", "", codecKey,
 	}
 }
 
-func (st *StateStore) execSnapshotUpsertOrHotLocked(execer sqlExecer, snap SessionSnapshot) (usedHot bool, err error) {
-	if snap.BlobGen > 0 && st.committedBlobGen != nil && st.committedBlobGen[snap.ConvKey] == snap.BlobGen {
-		res, uErr := execer.Exec(updateConversationHotSQL, snapshotHotUpdateArgs(snap)...)
+func (st *StateStore) execSnapshotUpsertOrHotLocked(execer sqlExecer, snap SessionSnapshot, nowMs int64, pendingCAS map[string]int64) (usedHot bool, err error) {
+	codecKey := st.resolveSnapshotCodecKey(snap)
+	if snap.BlobGen > 0 && st.IsBlobGenCommitted(snap.ConvKey, snap.BlobGen) {
+		hotSysInline, hotSysCAS, hotSysRaw := st.hotLatestSystemTextLocked(snap)
+		if hotSysCAS != "" {
+			if cErr := st.putBlobCASLocked(execer, hotSysCAS, hotSysRaw, nowMs, pendingCAS); cErr != nil {
+				return false, cErr
+			}
+		}
+		res, uErr := execer.Exec(updateConversationHotSQL, st.snapshotHotUpdateArgsLocked(snap, hotSysInline, hotSysCAS, codecKey)...)
 		if uErr != nil {
 			return false, uErr
 		}
@@ -844,45 +1732,82 @@ func (st *StateStore) execSnapshotUpsertOrHotLocked(execer sqlExecer, snap Sessi
 			return true, nil
 		}
 	}
-	if _, err := execer.Exec(upsertConversationSQL, snapshotExecArgs(snap)...); err != nil {
+	initTools := encodeCASField(snap.InitToolsJSON)
+	curTools := encodeCASField(snap.CurToolsJSON)
+	sysText := encodeCASField(snap.SystemText)
+	initSys := encodeCASField(snap.InitSystemText)
+	initAppend := encodeCASField(snap.InitAppendPrompt)
+	for _, f := range []encodedCASField{initTools, curTools, sysText, initSys, initAppend} {
+		if f.cas != "" {
+			if cErr := st.putBlobCASLocked(execer, f.cas, f.raw, nowMs, pendingCAS); cErr != nil {
+				return false, cErr
+			}
+		}
+	}
+	args := []any{
+		snap.ConvKey, snap.SessionID, snap.TenantKey, snap.Cwd, snap.ModelID, snap.ThoughtLevel,
+		snap.ToolFingerprint, initTools.inline, curTools.inline, sysText.inline, initSys.inline, initAppend.inline,
+		initTools.cas, curTools.cas, sysText.cas, initSys.cas, initAppend.cas,
+		snap.SessionAgentMode, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
+		snap.ClientID, snap.ClientLabel, snap.Protocol,
+		snap.SessionReuses, snap.Rollovers, snap.State, snap.CreatedAtMs, snap.UpdatedAtMs, snap.HibernatedParkedJSON,
+	}
+	if _, err := execer.Exec(upsertConversationSQL, args...); err != nil {
 		return false, err
 	}
-	if _, err := execer.Exec(upsertConversationHotSQL, snapshotHotUpsertArgs(snap)...); err != nil {
+	if _, err := execer.Exec(upsertConversationHotSQL, snapshotHotUpsertArgs(snap, codecKey)...); err != nil {
 		return false, err
 	}
 	return false, nil
 }
 
-func (st *StateStore) recordCommittedBlobGenLocked(snap SessionSnapshot) {
-	if snap.BlobGen == 0 {
-		if st.committedBlobGen != nil {
-			delete(st.committedBlobGen, snap.ConvKey)
-		}
+func (st *StateStore) recordCommittedBaseSysHashLocked(snap SessionSnapshot) {
+	if snap.ConvKey == "" {
 		return
 	}
-	if st.committedBlobGen == nil {
-		st.committedBlobGen = make(map[string]uint64)
+	st.committedMu.Lock()
+	if st.committedBaseSysHash == nil {
+		st.committedBaseSysHash = make(map[string]sysTextDigest)
 	}
-	st.committedBlobGen[snap.ConvKey] = snap.BlobGen
+	st.committedBaseSysHash[snap.ConvKey] = computeSysTextDigest(snap.SystemText)
+	st.committedMu.Unlock()
+}
+
+func (st *StateStore) recordCommittedBlobGenLocked(snap SessionSnapshot) {
+	st.committedMu.Lock()
+	if snap.BlobGen == 0 {
+		delete(st.committedBlobGen, snap.ConvKey)
+	} else {
+		if st.committedBlobGen == nil {
+			st.committedBlobGen = make(map[string]uint64)
+		}
+		st.committedBlobGen[snap.ConvKey] = snap.BlobGen
+	}
+	st.committedMu.Unlock()
 }
 
 func (st *StateStore) isStaleSnapshotLocked(snap SessionSnapshot) bool {
-	if snap.SnapSeq == 0 || st.committedSnapSeq == nil {
+	if snap.SnapSeq == 0 {
 		return false
 	}
-	return snap.SnapSeq < st.committedSnapSeq[snap.ConvKey]
+	st.committedMu.RLock()
+	stale := st.committedSnapSeq != nil && snap.SnapSeq < st.committedSnapSeq[snap.ConvKey]
+	st.committedMu.RUnlock()
+	return stale
 }
 
 func (st *StateStore) recordCommittedSnapSeqLocked(snap SessionSnapshot) {
 	if snap.ConvKey == "" || snap.SnapSeq == 0 {
 		return
 	}
+	st.committedMu.Lock()
 	if st.committedSnapSeq == nil {
 		st.committedSnapSeq = make(map[string]uint64)
 	}
 	if snap.SnapSeq > st.committedSnapSeq[snap.ConvKey] {
 		st.committedSnapSeq[snap.ConvKey] = snap.SnapSeq
 	}
+	st.committedMu.Unlock()
 }
 
 func (st *StateStore) writeSnapshotBatch(batch []SessionSnapshot) {
@@ -901,6 +1826,7 @@ func (st *StateStore) writeSnapshotAndKnownSidsBatch(batch []SessionSnapshot, kn
 	if len(batch) > 0 {
 		filtered := batch[:0]
 		for _, snap := range batch {
+			snap = normalizeSnapshotSessionID(snap)
 			if !st.isStaleSnapshotLocked(snap) {
 				filtered = append(filtered, snap)
 			}
@@ -914,7 +1840,8 @@ func (st *StateStore) writeSnapshotAndKnownSidsBatch(batch []SessionSnapshot, kn
 		if len(knownSids) == 1 {
 			if res, err := st.db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, knownSids[0]); err == nil {
 				if n, _ := res.RowsAffected(); n > 0 {
-					st.version.Add(1)
+					st.walWriteSeq.Add(1)
+					st.sidSetVersion.Add(1)
 				}
 			} else {
 				LogEvent("STORE_WRITE_ERR", "insert known gateway sid failed", map[string]any{"error": err.Error()})
@@ -943,18 +1870,26 @@ func (st *StateStore) writeSnapshotAndKnownSidsBatch(batch []SessionSnapshot, kn
 			return
 		}
 		if inserted {
-			st.version.Add(1)
+			st.walWriteSeq.Add(1)
+			st.sidSetVersion.Add(1)
 		}
 		return
 	}
+	nowMs := time.Now().UnixMilli()
 	if len(batch) == 1 && len(knownSids) == 0 {
 		snap := batch[0]
-		if snap.BlobGen > 0 && st.committedBlobGen != nil && st.committedBlobGen[snap.ConvKey] == snap.BlobGen {
-			if res, err := st.db.Exec(updateConversationHotSQL, snapshotHotUpdateArgs(snap)...); err == nil {
-				if n, _ := res.RowsAffected(); n > 0 {
-					st.recordCommittedSnapSeqLocked(snap)
-					st.version.Add(1)
-					return
+		if snap.BlobGen > 0 && st.IsBlobGenCommitted(snap.ConvKey, snap.BlobGen) {
+			hotSysInline, hotSysCAS, _ := st.hotLatestSystemTextLocked(snap)
+			if hotSysCAS == "" {
+				codecKey := st.resolveSnapshotCodecKey(snap)
+				if res, err := st.db.Exec(updateConversationHotSQL, st.snapshotHotUpdateArgsLocked(snap, hotSysInline, "", codecKey)...); err == nil {
+					if n, _ := res.RowsAffected(); n > 0 {
+						st.recordCommittedSnapSeqLocked(snap)
+						st.recordPromConvCounters(snap.ConvKey, snap.Rollovers, snap.SessionReuses)
+						st.walWriteSeq.Add(1)
+						st.convVersion.Add(1)
+						return
+					}
 				}
 			}
 		}
@@ -971,28 +1906,45 @@ func (st *StateStore) writeSnapshotAndKnownSidsBatch(batch []SessionSnapshot, kn
 			sidSet[strings.ToLower(sid)] = struct{}{}
 		}
 	}
-	for _, snap := range batch {
-		usedHot, err := st.execSnapshotUpsertOrHotLocked(tx, snap)
+	pendingCAS := make(map[string]int64)
+	batchUsedHot := make([]bool, len(batch))
+	for i, snap := range batch {
+		usedHot, err := st.execSnapshotUpsertOrHotLocked(tx, snap, nowMs, pendingCAS)
 		if err != nil {
 			LogEvent("STORE_WRITE_ERR", "upsert session batch exec failed", map[string]any{"error": err.Error()})
 			return
 		}
+		batchUsedHot[i] = usedHot
 		if !usedHot && snap.SessionID != "" {
 			sidSet[strings.ToLower(snap.SessionID)] = struct{}{}
 		}
 	}
+	insertedNewSid := false
 	for sid := range sidSet {
-		_, _ = tx.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, sid)
+		if res, errS := tx.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, sid); errS == nil && res != nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				insertedNewSid = true
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		LogEvent("STORE_WRITE_ERR", "upsert session batch commit failed", map[string]any{"error": err.Error()})
 		return
 	}
-	for _, snap := range batch {
+	st.commitPendingCASKnownLocked(pendingCAS)
+	for i, snap := range batch {
 		st.recordCommittedBlobGenLocked(snap)
+		if !batchUsedHot[i] {
+			st.recordCommittedBaseSysHashLocked(snap)
+		}
 		st.recordCommittedSnapSeqLocked(snap)
+		st.recordPromConvCounters(snap.ConvKey, snap.Rollovers, snap.SessionReuses)
 	}
-	st.version.Add(1)
+	st.walWriteSeq.Add(1)
+	st.convVersion.Add(1)
+	if insertedNewSid {
+		st.sidSetVersion.Add(1)
+	}
 }
 
 func (st *StateStore) startSnapshotFlusherLocked() {
@@ -1064,21 +2016,29 @@ func (st *StateStore) drainPendingSnapshots() {
 			continue
 		}
 		var batch []SessionSnapshot
+		var flushingSnaps map[string]SessionSnapshot
 		if len(st.pendingSnaps) > 0 {
 			batch = make([]SessionSnapshot, 0, len(st.pendingSnaps))
+			flushingSnaps = make(map[string]SessionSnapshot, len(st.pendingSnaps))
 			for k, snap := range st.pendingSnaps {
 				batch = append(batch, snap)
+				flushingSnaps[k] = snap
 				delete(st.pendingSnaps, k)
 			}
 		}
 		var knownSids []string
+		var flushingKnown map[string]struct{}
 		if len(st.pendingKnownSids) > 0 {
 			knownSids = make([]string, 0, len(st.pendingKnownSids))
+			flushingKnown = make(map[string]struct{}, len(st.pendingKnownSids))
 			for k := range st.pendingKnownSids {
 				knownSids = append(knownSids, k)
+				flushingKnown[k] = struct{}{}
 				delete(st.pendingKnownSids, k)
 			}
 		}
+		st.flushingSnaps = flushingSnaps
+		st.flushingKnownSids = flushingKnown
 		st.snapFlushing = true
 		flushDone := make(chan struct{})
 		st.snapFlushDone = flushDone
@@ -1087,6 +2047,8 @@ func (st *StateStore) drainPendingSnapshots() {
 		st.writeSnapshotAndKnownSidsBatch(batch, knownSids)
 
 		st.snapMu.Lock()
+		st.flushingSnaps = nil
+		st.flushingKnownSids = nil
 		st.snapFlushing = false
 		st.snapFlushDone = nil
 		close(flushDone)
@@ -1139,18 +2101,75 @@ func (st *StateStore) Flush() {
 		flushing := st.snapFlushing
 		doneCh := st.snapFlushDone
 		hasMore := len(st.pendingSnaps) > 0 || len(st.pendingKnownSids) > 0
+		var syncDone chan struct{}
+		for _, e := range st.syncFlushingSnaps {
+			if e.done != nil {
+				syncDone = e.done
+				break
+			}
+		}
 		st.snapMu.Unlock()
-		if !flushing && !hasMore {
+		if !flushing && !hasMore && syncDone == nil {
 			return
 		}
 		if flushing && doneCh != nil {
 			<-doneCh
 		}
+		if syncDone != nil {
+			<-syncDone
+		}
+	}
+}
+
+// beginSyncSnapshotFlush atomically transitions a synchronous snapshot write into
+// syncFlushingSnaps inside the same snapMu critical section that removes any superseded
+// pendingSnaps entry, eliminating the visibility gap between snapMu.Unlock() and tx.Commit().
+func (st *StateStore) beginSyncSnapshotFlush(snap SessionSnapshot) func() {
+	norm := normalizeSnapshotSessionID(snap)
+	var done chan struct{}
+	for {
+		st.snapMu.Lock()
+		if st.snapFlushing {
+			doneCh := st.snapFlushDone
+			st.snapMu.Unlock()
+			if doneCh != nil {
+				<-doneCh
+			}
+			continue
+		}
+		if prev, exists := st.syncFlushingSnaps[norm.ConvKey]; exists && prev.done != nil {
+			prevDone := prev.done
+			st.snapMu.Unlock()
+			<-prevDone
+			continue
+		}
+		if st.pendingSnaps != nil {
+			if prev, exists := st.pendingSnaps[norm.ConvKey]; exists {
+				if norm.SnapSeq == 0 || prev.SnapSeq == 0 || norm.SnapSeq >= prev.SnapSeq {
+					delete(st.pendingSnaps, norm.ConvKey)
+				}
+			}
+		}
+		if st.syncFlushingSnaps == nil {
+			st.syncFlushingSnaps = make(map[string]syncFlushingEntry)
+		}
+		done = make(chan struct{})
+		st.syncFlushingSnaps[norm.ConvKey] = syncFlushingEntry{snap: norm, done: done}
+		st.snapMu.Unlock()
+		break
+	}
+	return func() {
+		st.snapMu.Lock()
+		if cur, ok := st.syncFlushingSnaps[norm.ConvKey]; ok && cur.done == done {
+			delete(st.syncFlushingSnaps, norm.ConvKey)
+		}
+		close(done)
+		st.snapMu.Unlock()
 	}
 }
 
 func (st *StateStore) UpsertSession(s *AcpProjectSession) {
-	snap, ok := captureSessionSnapshot(s)
+	snap, ok := captureSessionSnapshotForStore(s, st)
 	if !ok {
 		return
 	}
@@ -1161,21 +2180,9 @@ func (st *StateStore) UpsertSessionSnapshot(snap SessionSnapshot) {
 	if snap.ConvKey == "" || strings.HasPrefix(snap.ConvKey, "util:") {
 		return
 	}
-	for {
-		st.snapMu.Lock()
-		if st.pendingSnaps != nil {
-			delete(st.pendingSnaps, snap.ConvKey)
-		}
-		flushing := st.snapFlushing
-		doneCh := st.snapFlushDone
-		st.snapMu.Unlock()
-		if !flushing {
-			break
-		}
-		if doneCh != nil {
-			<-doneCh
-		}
-	}
+	snap = normalizeSnapshotSessionID(snap)
+	finishSync := st.beginSyncSnapshotFlush(snap)
+	defer finishSync()
 	st.writeSnapshotBatch([]SessionSnapshot{snap})
 }
 
@@ -1183,7 +2190,7 @@ func (st *StateStore) UpsertSessionAsync(s *AcpProjectSession) {
 	if !st.ready.Load() {
 		return
 	}
-	snap, ok := captureSessionSnapshot(s)
+	snap, ok := captureSessionSnapshotForStore(s, st)
 	if !ok {
 		return
 	}
@@ -1219,14 +2226,36 @@ func (st *StateStore) UpsertSessionSnapshotAsync(snap SessionSnapshot) {
 			return
 		}
 		if len(st.pendingSnaps) >= maxPendingSessionSnapshots {
-			flushing := st.snapFlushing
-			doneCh := st.snapFlushDone
-			st.snapMu.Unlock()
-			if flushing && doneCh != nil {
+			if st.snapFlushing && st.snapFlushDone != nil {
+				doneCh := st.snapFlushDone
+				st.snapMu.Unlock()
 				<-doneCh
 				continue
 			}
-			st.writeSnapshotBatch([]SessionSnapshot{snap})
+			if prev, exists := st.syncFlushingSnaps[snap.ConvKey]; exists && prev.done != nil {
+				prevDone := prev.done
+				st.snapMu.Unlock()
+				<-prevDone
+				continue
+			}
+			norm := normalizeSnapshotSessionID(snap)
+			if st.syncFlushingSnaps == nil {
+				st.syncFlushingSnaps = make(map[string]syncFlushingEntry)
+			}
+			done := make(chan struct{})
+			st.syncFlushingSnaps[norm.ConvKey] = syncFlushingEntry{snap: norm, done: done}
+			st.snapMu.Unlock()
+			func() {
+				defer func() {
+					st.snapMu.Lock()
+					if cur, ok := st.syncFlushingSnaps[norm.ConvKey]; ok && cur.done == done {
+						delete(st.syncFlushingSnaps, norm.ConvKey)
+					}
+					close(done)
+					st.snapMu.Unlock()
+				}()
+				st.writeSnapshotBatch([]SessionSnapshot{norm})
+			}()
 			return
 		}
 		st.pendingSnaps[snap.ConvKey] = snap
@@ -1247,7 +2276,7 @@ func (st *StateStore) InsertTurnAndUpsertSession(s *AcpProjectSession, entry Tur
 	if s == nil || strings.HasPrefix(s.ConvKey, "util:") {
 		return
 	}
-	snap, hasSnap := captureSessionSnapshot(s)
+	snap, hasSnap := captureSessionSnapshotForStore(s, st)
 	st.InsertTurnWithSnapshot(snap, hasSnap, s.ConvKey, entry)
 }
 
@@ -1259,21 +2288,10 @@ func (st *StateStore) InsertTurnWithSnapshot(snap SessionSnapshot, hasSnap bool,
 		st.InsertTurn(convKey, entry)
 		return
 	}
-	for {
-		st.snapMu.Lock()
-		if st.pendingSnaps != nil {
-			delete(st.pendingSnaps, snap.ConvKey)
-		}
-		flushing := st.snapFlushing
-		doneCh := st.snapFlushDone
-		st.snapMu.Unlock()
-		if !flushing {
-			break
-		}
-		if doneCh != nil {
-			<-doneCh
-		}
-	}
+	snap = normalizeSnapshotSessionID(snap)
+	finishSync := st.beginSyncSnapshotFlush(snap)
+	defer finishSync()
+	entry.SessionID = strings.ToLower(strings.TrimSpace(entry.SessionID))
 	inTok, crTok, outTok, rawIn, rawCr, steps := extractTurnInsertTokens(entry)
 	src := extractTurnInsertSource(entry)
 
@@ -1297,32 +2315,57 @@ func (st *StateStore) InsertTurnWithSnapshot(snap SessionSnapshot, hasSnap bool,
 		LogEvent("STORE_WRITE_ERR", "insert turn failed", map[string]any{"error": err.Error()})
 		return
 	}
+	nowMs := time.Now().UnixMilli()
+	pendingCAS := make(map[string]int64)
 	usedHot := false
-	if !st.isStaleSnapshotLocked(snap) {
+	staleSnap := st.isStaleSnapshotLocked(snap)
+	if !staleSnap {
 		var upErr error
-		usedHot, upErr = st.execSnapshotUpsertOrHotLocked(tx, snap)
+		usedHot, upErr = st.execSnapshotUpsertOrHotLocked(tx, snap, nowMs, pendingCAS)
 		if upErr != nil {
 			LogEvent("STORE_WRITE_ERR", "upsert session failed", map[string]any{"error": upErr.Error()})
 			return
 		}
 	}
+	insertedNewSid := false
 	if !usedHot || entry.SessionID != snap.SessionID {
 		if entry.SessionID != "" {
-			_, _ = tx.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, strings.ToLower(entry.SessionID))
+			if res, errS := tx.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, strings.ToLower(entry.SessionID)); errS == nil && res != nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					insertedNewSid = true
+				}
+			}
 		}
 		if snap.SessionID != "" && snap.SessionID != entry.SessionID {
-			_, _ = tx.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, strings.ToLower(snap.SessionID))
+			if res, errS := tx.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, strings.ToLower(snap.SessionID)); errS == nil && res != nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					insertedNewSid = true
+				}
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		LogEvent("STORE_WRITE_ERR", "insert turn+session commit failed", map[string]any{"error": err.Error()})
 		return
 	}
-	if !st.isStaleSnapshotLocked(snap) {
+	st.commitPendingCASKnownLocked(pendingCAS)
+	st.recordPromTurn(entry, inTok, crTok, outTok, src)
+	if !staleSnap {
 		st.recordCommittedBlobGenLocked(snap)
+		if !usedHot {
+			st.recordCommittedBaseSysHashLocked(snap)
+		}
 		st.recordCommittedSnapSeqLocked(snap)
+		st.recordPromConvCounters(snap.ConvKey, snap.Rollovers, snap.SessionReuses)
 	}
-	st.version.Add(1)
+	st.walWriteSeq.Add(1)
+	st.turnsVersion.Add(1)
+	if !staleSnap {
+		st.convVersion.Add(1)
+	}
+	if insertedNewSid {
+		st.sidSetVersion.Add(1)
+	}
 }
 
 const insertTurnSQL = `
@@ -1360,6 +2403,7 @@ func (st *StateStore) InsertTurn(convKey string, entry TurnHistoryEntry) {
 	if strings.HasPrefix(convKey, "util:") {
 		return
 	}
+	entry.SessionID = strings.ToLower(strings.TrimSpace(entry.SessionID))
 	inTok, crTok, outTok, rawIn, rawCr, steps := extractTurnInsertTokens(entry)
 	src := extractTurnInsertSource(entry)
 	st.mu.Lock()
@@ -1377,22 +2421,170 @@ func (st *StateStore) InsertTurn(convKey string, entry TurnHistoryEntry) {
 		LogEvent("STORE_WRITE_ERR", "insert turn failed", map[string]any{"error": err.Error()})
 		return
 	}
+	insertedNewSid := false
 	if entry.SessionID != "" {
-		_, _ = st.db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, strings.ToLower(entry.SessionID))
+		if res, errS := st.db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, strings.ToLower(entry.SessionID)); errS == nil && res != nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				insertedNewSid = true
+			}
+		}
 	}
-	st.version.Add(1)
+	st.recordPromTurn(entry, inTok, crTok, outTok, src)
+	st.walWriteSeq.Add(1)
+	st.turnsVersion.Add(1)
+	if insertedNewSid {
+		st.sidSetVersion.Add(1)
+	}
 }
 
 func scanRestoredConvRow(scan func(dest ...any) error) (restoredConvRow, error) {
 	var r restoredConvRow
 	err := scan(
 		&r.convKey, &r.sid, &r.tenantKey, &r.cwd, &r.modelID, &r.tier,
-		&r.toolFp, &r.initToolsJSON, &r.curToolsJSON, &r.sysText, &r.initSysText, &r.initAppendPrompt, &r.sessionAgentMode,
+		&r.toolFp,
+		&r.initToolsJSON, &r.initToolsCAS,
+		&r.curToolsJSON, &r.curToolsCAS,
+		&r.sysText, &r.sysTextCAS,
+		&r.initSysText, &r.initSysTextCAS,
+		&r.initAppendPrompt, &r.initAppendCAS,
+		&r.sessionAgentMode,
 		&r.msgCnt, &r.histFp, &r.lastCached, &r.lastDbIdx, &r.lastGenIdx,
 		&r.clientID, &r.clientLabel, &r.protocol,
 		&r.reuses, &r.rolls, &r.createdMs, &r.updatedMs, &r.hibParkedJSON,
+		&r.codecKey,
 	)
 	return r, err
+}
+
+func (st *StateStore) fetchBlobCASBatch(rDB *sql.DB, hashes []string) map[string]string {
+	out := make(map[string]string, len(hashes))
+	if len(hashes) == 0 {
+		return out
+	}
+	var missing []string
+	seen := make(map[string]struct{}, len(hashes))
+	for _, h := range hashes {
+		if h == "" {
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		if st != nil && st.casReadCache != nil {
+			if val, ok := st.casReadCache.Get(h); ok {
+				out[h] = val
+				continue
+			}
+		}
+		missing = append(missing, h)
+	}
+	if len(missing) == 0 || rDB == nil {
+		return out
+	}
+	const chunkSize = 200
+	for start := 0; start < len(missing); start += chunkSize {
+		end := start + chunkSize
+		if end > len(missing) {
+			end = len(missing)
+		}
+		chunk := missing[start:end]
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			args[i] = h
+		}
+		rows, err := rDB.Query(`SELECT sha256, zblob FROM blob_cas WHERE sha256 IN (`+sqlInPlaceholders(len(chunk))+`)`, args...)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var h string
+			var zblob []byte
+			if rows.Scan(&h, &zblob) != nil {
+				continue
+			}
+			val, dErr := decompressBlobCAS(zblob)
+			if dErr != nil {
+				LogEvent("STORE_CAS_ERR", "failed to decompress blob_cas entry", map[string]any{"sha256": h, "error": dErr.Error()})
+				continue
+			}
+			out[h] = val
+			if st != nil && st.casReadCache != nil {
+				st.casReadCache.Put(h, val)
+			}
+		}
+		_ = rows.Close()
+	}
+	return out
+}
+
+func (st *StateStore) resolveRestoredConvRows(rDB *sql.DB, rows []restoredConvRow) {
+	if len(rows) == 0 {
+		return
+	}
+	var hashes []string
+	for i := range rows {
+		r := &rows[i]
+		if r.initToolsCAS != "" {
+			hashes = append(hashes, r.initToolsCAS)
+		}
+		if r.curToolsCAS != "" {
+			hashes = append(hashes, r.curToolsCAS)
+		}
+		if r.sysTextCAS != "" {
+			hashes = append(hashes, r.sysTextCAS)
+		}
+		if r.initSysTextCAS != "" {
+			hashes = append(hashes, r.initSysTextCAS)
+		}
+		if r.initAppendCAS != "" {
+			hashes = append(hashes, r.initAppendCAS)
+		}
+	}
+	if len(hashes) == 0 {
+		return
+	}
+	resolved := st.fetchBlobCASBatch(rDB, hashes)
+	for i := range rows {
+		r := &rows[i]
+		if r.initToolsCAS != "" {
+			if val, ok := resolved[r.initToolsCAS]; ok {
+				r.initToolsJSON = val
+			}
+		}
+		if r.curToolsCAS != "" {
+			if val, ok := resolved[r.curToolsCAS]; ok {
+				r.curToolsJSON = val
+			}
+		}
+		if r.sysTextCAS != "" {
+			if val, ok := resolved[r.sysTextCAS]; ok {
+				r.sysText = val
+			}
+		}
+		if r.initSysTextCAS != "" {
+			if val, ok := resolved[r.initSysTextCAS]; ok {
+				r.initSysText = val
+			}
+		}
+		if r.initAppendCAS != "" {
+			if val, ok := resolved[r.initAppendCAS]; ok {
+				r.initAppendPrompt = val
+			}
+		}
+	}
+}
+
+func (st *StateStore) resolveRestoredConvRow(rDB *sql.DB, r *restoredConvRow) {
+	if r == nil {
+		return
+	}
+	if r.initToolsCAS == "" && r.curToolsCAS == "" && r.sysTextCAS == "" && r.initSysTextCAS == "" && r.initAppendCAS == "" {
+		return
+	}
+	slice := []restoredConvRow{*r}
+	st.resolveRestoredConvRows(rDB, slice)
+	*r = slice[0]
 }
 
 type genMetaBackfill struct {
@@ -1412,7 +2604,14 @@ func buildSessionFromRow(rDB *sql.DB, r restoredConvRow, backfills *[]genMetaBac
 	sess.SessionAgentMode = r.sessionAgentMode
 	if r.tenantKey != "" {
 		sess.TenantKey = r.tenantKey
-		sess.Codec.SetTenantKey(r.tenantKey)
+	}
+	effectiveCodecKey := strings.TrimSpace(r.codecKey)
+	if effectiveCodecKey == "" {
+		effectiveCodecKey = sess.TenantKey
+	}
+	if effectiveCodecKey != "" {
+		setSessionCodecKeyLocked(sess, effectiveCodecKey)
+		sess.Codec.SetTenantKey(effectiveCodecKey)
 	}
 	sess.HibernatedSessionID = r.sid
 	if r.hibParkedJSON != "" {
@@ -1488,7 +2687,9 @@ func buildSessionFromRow(rDB *sql.DB, r restoredConvRow, backfills *[]genMetaBac
 	sess.LastUsedAt = time.UnixMilli(r.updatedMs)
 
 	var totalCnt, maxTurnIdx int
-	_ = rDB.QueryRow(`SELECT COUNT(*), COALESCE(MAX(turn_idx), 0) FROM turns WHERE conv_key = ?`, r.convKey).Scan(&totalCnt, &maxTurnIdx)
+	if rDB != nil {
+		_ = rDB.QueryRow(`SELECT COUNT(*), COALESCE(MAX(turn_idx), 0) FROM turns WHERE conv_key = ?`, r.convKey).Scan(&totalCnt, &maxTurnIdx)
+	}
 	if maxTurnIdx > totalCnt {
 		totalCnt = maxTurnIdx
 	}
@@ -1496,7 +2697,8 @@ func buildSessionFromRow(rDB *sql.DB, r restoredConvRow, backfills *[]genMetaBac
 
 	// Load up to 16 most recent turns for this conversation in chronological order
 	// (matching hibernated retention to keep restored session RAM bounded).
-	tRows, err := rDB.Query(`
+	if rDB != nil {
+		tRows, err := rDB.Query(`
 SELECT turn_idx, completed_at_ms, agy_session_id, mode, elapsed_ms, ttft_ms, upstream_ttft_ms, stream_ms, tps, decode_tps,
        thinking_tok, thinking_ms, retry_count, in_tok, cached_tok, out_tok, raw_in_tok, raw_cr_tok,
        steps_in_prompt, usage_source, cache_hit_rate, stop_reason, model_id, thought_level,
@@ -1513,53 +2715,54 @@ FROM (
 )
 ORDER BY id ASC
 `, r.convKey)
-	if err == nil {
-		for tRows.Next() {
-			var te TurnHistoryEntry
-			var u TurnUsage
-			if err := tRows.Scan(
-				&te.TurnIndex, &te.CompletedAtMs, &te.SessionID, &te.Mode, &te.ElapsedMs, &te.TtftMs, &te.UpstreamTtftMs, &te.StreamMs, &te.Tps, &te.DecodeTps,
-				&te.ThinkingTokens, &te.ThinkingMs, &te.RetryCount, &u.InputTokens, &u.CachedReadTokens, &u.OutputTokens, &u.RawUncachedInputTokens, &u.RawTpuCachedTokens,
-				&u.StepsInPrompt, &u.UsageSource, &te.CacheHitRate, &te.StopReason, &te.Model, &te.ThoughtLevel,
-				&te.ServedModel, &te.CacheMiss, &te.ClientID, &te.ClientLabel, &te.Protocol,
-			); err == nil {
-				te.Ts = time.UnixMilli(te.CompletedAtMs).UTC().Format(time.RFC3339)
-				te.HasThinking = te.ThinkingTokens > 0
-				if te.ClientID == "" {
-					te.ClientID = sess.ClientID
-					te.ClientLabel = sess.ClientLabel
-				}
-				if te.Protocol == "" {
-					te.Protocol = sess.Protocol
-				}
-				if te.StreamMs > te.ElapsedMs && te.ElapsedMs > 0 {
-					if te.ElapsedMs > te.TtftMs && te.TtftMs > 0 {
-						te.StreamMs = te.ElapsedMs - te.TtftMs
-					} else {
-						te.StreamMs = te.ElapsedMs
+		if err == nil {
+			for tRows.Next() {
+				var te TurnHistoryEntry
+				var u TurnUsage
+				if err := tRows.Scan(
+					&te.TurnIndex, &te.CompletedAtMs, &te.SessionID, &te.Mode, &te.ElapsedMs, &te.TtftMs, &te.UpstreamTtftMs, &te.StreamMs, &te.Tps, &te.DecodeTps,
+					&te.ThinkingTokens, &te.ThinkingMs, &te.RetryCount, &u.InputTokens, &u.CachedReadTokens, &u.OutputTokens, &u.RawUncachedInputTokens, &u.RawTpuCachedTokens,
+					&u.StepsInPrompt, &u.UsageSource, &te.CacheHitRate, &te.StopReason, &te.Model, &te.ThoughtLevel,
+					&te.ServedModel, &te.CacheMiss, &te.ClientID, &te.ClientLabel, &te.Protocol,
+				); err == nil {
+					te.Ts = time.UnixMilli(te.CompletedAtMs).UTC().Format(time.RFC3339)
+					te.HasThinking = te.ThinkingTokens > 0
+					if te.ClientID == "" {
+						te.ClientID = sess.ClientID
+						te.ClientLabel = sess.ClientLabel
 					}
+					if te.Protocol == "" {
+						te.Protocol = sess.Protocol
+					}
+					if te.StreamMs > te.ElapsedMs && te.ElapsedMs > 0 {
+						if te.ElapsedMs > te.TtftMs && te.TtftMs > 0 {
+							te.StreamMs = te.ElapsedMs - te.TtftMs
+						} else {
+							te.StreamMs = te.ElapsedMs
+						}
+					}
+					if u.OutputTokens > 0 && (te.StreamMs > 0 || (te.TtftMs > 0 && te.ElapsedMs > te.TtftMs)) {
+						_, te.StreamMs, _, _, te.DecodeTps = computeStepTiming(te.TtftMs, te.StreamMs, te.ElapsedMs, u.OutputTokens)
+					}
+					if te.StreamMs > 0 && te.ThinkingMs > te.StreamMs {
+						te.ThinkingMs = te.StreamMs
+					}
+					if te.ThinkingMs == 0 && te.ThinkingTokens > 0 && te.StreamMs > 0 && u.OutputTokens >= te.ThinkingTokens {
+						te.ThinkingMs = int(math.Round(float64(te.StreamMs) * float64(te.ThinkingTokens) / float64(u.OutputTokens)))
+					}
+					u.GenTtftMs = te.UpstreamTtftMs
+					u.StreamMs = te.StreamMs
+					u.DecodeTps = te.DecodeTps
+					if (u.UsageSource == "db" || u.UsageSource == "acp") && u.StepsInPrompt > 0 {
+						u.Generations = u.StepsInPrompt
+					}
+					uCopy := u
+					te.Usage = &uCopy
+					sess.TurnHistory = append(sess.TurnHistory, te)
 				}
-				if u.OutputTokens > 0 && (te.StreamMs > 0 || (te.TtftMs > 0 && te.ElapsedMs > te.TtftMs)) {
-					_, te.StreamMs, _, _, te.DecodeTps = computeStepTiming(te.TtftMs, te.StreamMs, te.ElapsedMs, u.OutputTokens)
-				}
-				if te.StreamMs > 0 && te.ThinkingMs > te.StreamMs {
-					te.ThinkingMs = te.StreamMs
-				}
-				if te.ThinkingMs == 0 && te.ThinkingTokens > 0 && te.StreamMs > 0 && u.OutputTokens >= te.ThinkingTokens {
-					te.ThinkingMs = int(math.Round(float64(te.StreamMs) * float64(te.ThinkingTokens) / float64(u.OutputTokens)))
-				}
-				u.GenTtftMs = te.UpstreamTtftMs
-				u.StreamMs = te.StreamMs
-				u.DecodeTps = te.DecodeTps
-				if (u.UsageSource == "db" || u.UsageSource == "acp") && u.StepsInPrompt > 0 {
-					u.Generations = u.StepsInPrompt
-				}
-				uCopy := u
-				te.Usage = &uCopy
-				sess.TurnHistory = append(sess.TurnHistory, te)
 			}
+			_ = tRows.Close()
 		}
-		_ = tRows.Close()
 	}
 	// Repair legacy #151 ring-cap collisions in restored history so dashboard turn numbers are monotonic.
 	if n := len(sess.TurnHistory); n > 1 && sess.TotalTurns >= n {
@@ -1613,7 +2816,9 @@ func (st *StateStore) applyGenMetaBackfills(backfills []genMetaBackfill) {
 	_ = stmtHot.Close()
 	if err := tx.Commit(); err != nil {
 		_ = tx.Rollback()
+		return
 	}
+	st.walWriteSeq.Add(1)
 }
 
 func isUniqueSessionIDWithDB(rDB *sql.DB, sid string) bool {
@@ -1628,8 +2833,29 @@ func isUniqueSessionIDWithDB(rDB *sql.DB, sid string) bool {
 }
 
 const selectRestoredConvPrefix = `
-SELECT c.conv_key, c.agy_session_id, c.tenant_key, c.cwd, c.model_id, c.thought_level,
-       c.tool_fp, c.init_tools_json, c.cur_tools_json, c.system_text, c.init_system_text, c.init_append_prompt, c.session_agent_mode,
+SELECT c.conv_key, c.agy_session_id, c.tenant_key,
+       COALESCE(NULLIF(h.cwd, ''), c.cwd),
+       c.model_id,
+       COALESCE(NULLIF(h.thought_level, ''), c.thought_level),
+       c.tool_fp,
+       c.init_tools_json, c.init_tools_cas,
+       c.cur_tools_json, c.cur_tools_cas,
+       CASE
+           WHEN h.latest_system_text = char(0) THEN ''
+           WHEN COALESCE(h.latest_system_text_cas, '') != '' THEN ''
+           WHEN COALESCE(h.latest_system_text, '') != '' THEN h.latest_system_text
+           WHEN COALESCE(c.system_text_cas, '') != '' THEN ''
+           ELSE c.system_text
+       END,
+       CASE
+           WHEN h.latest_system_text = char(0) THEN ''
+           WHEN COALESCE(h.latest_system_text_cas, '') != '' THEN h.latest_system_text_cas
+           WHEN COALESCE(h.latest_system_text, '') != '' THEN ''
+           ELSE c.system_text_cas
+       END,
+       c.init_system_text, c.init_system_text_cas,
+       c.init_append_prompt, c.init_append_prompt_cas,
+       c.session_agent_mode,
        COALESCE(h.msg_count, c.msg_count),
        COALESCE(h.history_fp, c.history_fp),
        COALESCE(h.last_cached_tok, c.last_cached_tok),
@@ -1642,19 +2868,204 @@ SELECT c.conv_key, c.agy_session_id, c.tenant_key, c.cwd, c.model_id, c.thought_
        MAX(c.compaction_rollovers, COALESCE(h.compaction_rollovers, 0)),
        c.created_at_ms,
        MAX(c.updated_at_ms, COALESCE(h.updated_at_ms, 0)),
-       c.hibernated_parked_json
+       CASE
+           WHEN h.hibernated_parked_json = '{}' THEN ''
+           WHEN COALESCE(h.hibernated_parked_json, '') != '' THEN h.hibernated_parked_json
+           ELSE c.hibernated_parked_json
+       END,
+       COALESCE(h.codec_key, '')
 FROM conversations c
 LEFT JOIN conversation_hot h ON h.conv_key = c.conv_key AND h.agy_session_id = c.agy_session_id
 `
 
+const restoreIdentityHotLookupSQL = `
+SELECT conv_key
+FROM conversation_hot
+WHERE history_fp = ? AND cwd = ? AND updated_at_ms >= ?
+  AND agy_session_id != '' AND msg_count > 0
+ORDER BY updated_at_ms DESC
+LIMIT 8
+`
+
+const restoreFpHotLookupSQL = `
+SELECT conv_key
+FROM conversation_hot
+WHERE history_fp = ? AND cwd = ? AND updated_at_ms >= ?
+  AND conv_key GLOB 'fp:*' AND agy_session_id != '' AND msg_count > 0 AND msg_count <= ?
+ORDER BY updated_at_ms DESC
+LIMIT 8
+`
+
 func (st *StateStore) flushIfPending(convKey string) {
-	st.snapMu.Lock()
-	_, hasPending := st.pendingSnaps[convKey]
-	flushing := st.snapFlushing
-	st.snapMu.Unlock()
-	if hasPending || flushing {
-		st.Flush()
+	for {
+		st.snapMu.Lock()
+		_, hasPending := st.pendingSnaps[convKey]
+		flushing := st.snapFlushing
+		var syncDone chan struct{}
+		if entry, ok := st.syncFlushingSnaps[convKey]; ok {
+			syncDone = entry.done
+		}
+		st.snapMu.Unlock()
+		if syncDone != nil {
+			<-syncDone
+			continue
+		}
+		if hasPending || flushing {
+			st.Flush()
+			continue
+		}
+		return
 	}
+}
+
+func mergeInMemorySnap(dst map[string]SessionSnapshot, k string, raw SessionSnapshot) {
+	norm := normalizeSnapshotSessionID(raw)
+	if cur, exists := dst[k]; exists {
+		if cur.SnapSeq > 0 && norm.SnapSeq > 0 && cur.SnapSeq > norm.SnapSeq {
+			return
+		}
+	}
+	dst[k] = norm
+}
+
+func (st *StateStore) snapshotInMemoryPendingSnaps() map[string]SessionSnapshot {
+	st.snapMu.Lock()
+	defer st.snapMu.Unlock()
+	n := len(st.pendingSnaps) + len(st.flushingSnaps) + len(st.syncFlushingSnaps)
+	if n == 0 {
+		return nil
+	}
+	out := make(map[string]SessionSnapshot, n)
+	for k, v := range st.flushingSnaps {
+		mergeInMemorySnap(out, k, v)
+	}
+	for k, e := range st.syncFlushingSnaps {
+		mergeInMemorySnap(out, k, e.snap)
+	}
+	for k, v := range st.pendingSnaps {
+		mergeInMemorySnap(out, k, v)
+	}
+	return out
+}
+
+func isUniqueSessionIDExcludingConvKey(rDB *sql.DB, inMem map[string]SessionSnapshot, convKey, sid string) bool {
+	if sid == "" {
+		return false
+	}
+	for ck, snap := range inMem {
+		if ck != convKey && snap.SessionID == sid {
+			return false
+		}
+	}
+	if rDB == nil {
+		return true
+	}
+	rows, err := rDB.Query(`SELECT conv_key FROM conversations WHERE agy_session_id = ? AND conv_key != ? LIMIT 4`, sid, convKey)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var otherCK string
+		if rows.Scan(&otherCK) != nil {
+			continue
+		}
+		if override, ok := inMem[otherCK]; ok && override.SessionID != sid {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (st *StateStore) restoreRowFromPendingSnap(rDB *sql.DB, snap SessionSnapshot) restoredConvRow {
+	r := restoredConvRow{
+		convKey:          snap.ConvKey,
+		sid:              snap.SessionID,
+		tenantKey:        snap.TenantKey,
+		cwd:              snap.Cwd,
+		modelID:          snap.ModelID,
+		tier:             snap.ThoughtLevel,
+		toolFp:           snap.ToolFingerprint,
+		initToolsJSON:    snap.InitToolsJSON,
+		curToolsJSON:     snap.CurToolsJSON,
+		sysText:          snap.SystemText,
+		initSysText:      snap.InitSystemText,
+		initAppendPrompt: snap.InitAppendPrompt,
+		sessionAgentMode: snap.SessionAgentMode,
+		hibParkedJSON:    snap.HibernatedParkedJSON,
+		codecKey:         st.resolveSnapshotCodecKey(snap),
+		clientID:         snap.ClientID,
+		clientLabel:      snap.ClientLabel,
+		protocol:         snap.Protocol,
+		msgCnt:           snap.MsgCount,
+		histFp:           snap.HistoryFp,
+		lastCached:       snap.LastCachedTok,
+		lastDbIdx:        snap.LastDbStepIdx,
+		lastGenIdx:       snap.LastGenMetaIdx,
+		reuses:           snap.SessionReuses,
+		rolls:            snap.Rollovers,
+		createdMs:        snap.CreatedAtMs,
+		updatedMs:        snap.UpdatedAtMs,
+	}
+	// If this pending snapshot omitted tool catalogs (W2-07 hot-only snapshot) or codec_key,
+	// backfill immutable base fields from the primary key row without calling Flush().
+	if rDB != nil && (r.initToolsJSON == "" || r.codecKey == "" || r.clientID == "") {
+		var base restoredConvRow
+		row := rDB.QueryRow(selectRestoredConvPrefix+`WHERE c.conv_key = ?`, snap.ConvKey)
+		if scanned, err := scanRestoredConvRow(row.Scan); err == nil && scanned.sid == r.sid {
+			base = scanned
+			st.resolveRestoredConvRow(rDB, &base)
+			if r.initToolsJSON == "" {
+				r.initToolsJSON = base.initToolsJSON
+			}
+			if r.curToolsJSON == "" {
+				r.curToolsJSON = base.curToolsJSON
+			}
+			if r.initSysText == "" {
+				r.initSysText = base.initSysText
+			}
+			if r.initAppendPrompt == "" {
+				r.initAppendPrompt = base.initAppendPrompt
+			}
+			if r.sessionAgentMode == "" {
+				r.sessionAgentMode = base.sessionAgentMode
+			}
+			if r.codecKey == "" {
+				r.codecKey = base.codecKey
+			}
+			if r.clientID == "" {
+				r.clientID = base.clientID
+				r.clientLabel = base.clientLabel
+				r.protocol = base.protocol
+			}
+			if base.reuses > r.reuses {
+				r.reuses = base.reuses
+			}
+			if base.rolls > r.rolls {
+				r.rolls = base.rolls
+			}
+		}
+	}
+	return r
+}
+
+func (st *StateStore) restoreByConvKeyWithReadDB(rDB *sql.DB, convKey string, cutoffMs int64, conflictLogMsg string) (*AcpProjectSession, []genMetaBackfill) {
+	row := rDB.QueryRow(selectRestoredConvPrefix+`
+WHERE c.conv_key = ? AND c.agy_session_id != '' AND COALESCE(h.msg_count, c.msg_count) > 0 AND MAX(c.updated_at_ms, COALESCE(h.updated_at_ms, 0)) >= ?
+`, convKey, cutoffMs)
+	r, err := scanRestoredConvRow(row.Scan)
+	if err != nil || r.sid == "" {
+		return nil, nil
+	}
+	if !isUniqueSessionIDWithDB(rDB, r.sid) {
+		LogEvent("STATE_RESTORE_CONFLICT", conflictLogMsg, nil)
+		return nil, nil
+	}
+	st.resolveRestoredConvRow(rDB, &r)
+	var backfills []genMetaBackfill
+	sess := buildSessionFromRow(rDB, r, &backfills)
+	return sess, backfills
 }
 
 // RestoreSingleSession lazily reloads an evicted hibernated session from gateway.db within the 7-day
@@ -1669,105 +3080,179 @@ func (st *StateStore) RestoreSingleSession(convKey string) *AcpProjectSession {
 		return nil
 	}
 	cutoffMs := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
-	row := rDB.QueryRow(selectRestoredConvPrefix+`
-WHERE c.conv_key = ? AND c.agy_session_id != '' AND COALESCE(h.msg_count, c.msg_count) > 0 AND MAX(c.updated_at_ms, COALESCE(h.updated_at_ms, 0)) >= ?
-`, convKey, cutoffMs)
-	r, err := scanRestoredConvRow(row.Scan)
-	if err != nil || r.sid == "" {
-		relRead()
-		return nil
-	}
-	if !isUniqueSessionIDWithDB(rDB, r.sid) {
-		relRead()
-		LogEvent("STATE_RESTORE_CONFLICT", "Skipped ambiguous duplicate ACP session on lazy restore; next request will cold start", nil)
-		return nil
-	}
-	var backfills []genMetaBackfill
-	sess := buildSessionFromRow(rDB, r, &backfills)
+	sess, backfills := st.restoreByConvKeyWithReadDB(rDB, convKey, cutoffMs, "Skipped ambiguous duplicate ACP session on lazy restore; next request will cold start")
 	relRead()
 	st.applyGenMetaBackfills(backfills)
 	return sess
 }
 
+// RestoreSessionByIdentityFingerprint performs a 2-phase continuity restore without blocking Flush():
+// Phase 0 checks unflushed pending/flushing snapshots in memory; Phase 1 queries conversation_hot
+// via covering index idx_conv_hot_lookup; Phase 2 fetches the single matched conv_key by PRIMARY KEY.
 func (st *StateStore) RestoreSessionByIdentityFingerprint(idPrefix, cwd, _ string, historyFp string) *AcpProjectSession {
 	if idPrefix == "" || historyFp == "" {
 		return nil
 	}
-	st.Flush()
-	rDB, relRead := st.acquireReadDB()
-	if rDB == nil {
-		return nil
-	}
 	cutoffMs := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
-	rows, err := rDB.Query(selectRestoredConvPrefix+`
-WHERE c.conv_key LIKE ? AND c.cwd = ? AND COALESCE(h.history_fp, c.history_fp) = ? AND c.agy_session_id != '' AND COALESCE(h.msg_count, c.msg_count) > 0 AND MAX(c.updated_at_ms, COALESCE(h.updated_at_ms, 0)) >= ?
-LIMIT 2
-`, idPrefix+":%", cwd, historyFp, cutoffMs)
-	if err != nil {
-		relRead()
-		return nil
-	}
-	var list []restoredConvRow
-	for rows.Next() {
-		if r, sErr := scanRestoredConvRow(rows.Scan); sErr == nil {
-			list = append(list, r)
+	inMem := st.snapshotInMemoryPendingSnaps()
+
+	matchedKeys := make(map[string]struct{}, 2)
+	var pendingMatch SessionSnapshot
+	hasPendingMatch := false
+	for ck, snap := range inMem {
+		if snap.SessionID != "" && snap.MsgCount > 0 && snap.UpdatedAtMs >= cutoffMs &&
+			snap.Cwd == cwd && snap.HistoryFp == historyFp &&
+			stripSlotSuffix(ck) != "" && explicitConversationIdentity(stripSlotSuffix(ck)) == idPrefix {
+			matchedKeys[ck] = struct{}{}
+			pendingMatch = snap
+			hasPendingMatch = true
 		}
 	}
-	_ = rows.Close()
-	if len(list) != 1 || stripSlotSuffix(list[0].convKey) == "" || explicitConversationIdentity(stripSlotSuffix(list[0].convKey)) != idPrefix {
+
+	rDB, relRead := st.acquireReadDB()
+	if rDB == nil {
+		if len(matchedKeys) == 1 && hasPendingMatch && isUniqueSessionIDExcludingConvKey(nil, inMem, pendingMatch.ConvKey, pendingMatch.SessionID) {
+			r := st.restoreRowFromPendingSnap(nil, pendingMatch)
+			var backfills []genMetaBackfill
+			return buildSessionFromRow(nil, r, &backfills)
+		}
+		return nil
+	}
+
+	if len(matchedKeys) <= 1 {
+		rows, err := rDB.Query(restoreIdentityHotLookupSQL, historyFp, cwd, cutoffMs)
+		if err != nil {
+			relRead()
+			return nil
+		}
+		for rows.Next() {
+			var ck string
+			if rows.Scan(&ck) != nil || ck == "" {
+				continue
+			}
+			if _, overridden := inMem[ck]; overridden {
+				continue
+			}
+			if stripSlotSuffix(ck) == "" || explicitConversationIdentity(stripSlotSuffix(ck)) != idPrefix {
+				continue
+			}
+			matchedKeys[ck] = struct{}{}
+			if len(matchedKeys) > 1 {
+				break
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if len(matchedKeys) != 1 {
 		relRead()
 		return nil
 	}
-	if !isUniqueSessionIDWithDB(rDB, list[0].sid) {
-		relRead()
-		LogEvent("STATE_RESTORE_CONFLICT", "Skipped ambiguous duplicate ACP session on continuity restore", nil)
-		return nil
+	var matchedKey string
+	for ck := range matchedKeys {
+		matchedKey = ck
 	}
-	var backfills []genMetaBackfill
-	sess := buildSessionFromRow(rDB, list[0], &backfills)
+	if hasPendingMatch && matchedKey == pendingMatch.ConvKey {
+		if !isUniqueSessionIDExcludingConvKey(rDB, inMem, pendingMatch.ConvKey, pendingMatch.SessionID) {
+			relRead()
+			LogEvent("STATE_RESTORE_CONFLICT", "Skipped ambiguous duplicate ACP session on continuity restore", nil)
+			return nil
+		}
+		r := st.restoreRowFromPendingSnap(rDB, pendingMatch)
+		var backfills []genMetaBackfill
+		sess := buildSessionFromRow(rDB, r, &backfills)
+		relRead()
+		st.applyGenMetaBackfills(backfills)
+		return sess
+	}
+
+	sess, backfills := st.restoreByConvKeyWithReadDB(rDB, matchedKey, cutoffMs, "Skipped ambiguous duplicate ACP session on continuity restore")
 	relRead()
 	st.applyGenMetaBackfills(backfills)
 	return sess
 }
 
+// RestoreFpSessionByHistoryFingerprint performs a 2-phase headerless continuity restore without
+// blocking Flush(): Phase 0 checks pending/flushing snapshots in memory; Phase 1 queries
+// conversation_hot via covering index idx_conv_hot_lookup; Phase 2 fetches the single matched row by PK.
 func (st *StateStore) RestoreFpSessionByHistoryFingerprint(agentScope, cwd, historyFp string, maxMsgCount int) *AcpProjectSession {
 	if historyFp == "" || maxMsgCount <= 0 {
 		return nil
 	}
-	st.Flush()
-	rDB, relRead := st.acquireReadDB()
-	if rDB == nil {
-		return nil
-	}
 	cutoffMs := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
-	rows, err := rDB.Query(selectRestoredConvPrefix+`
-WHERE c.conv_key LIKE 'fp:%' AND c.cwd = ? AND COALESCE(h.history_fp, c.history_fp) = ? AND c.agy_session_id != '' AND COALESCE(h.msg_count, c.msg_count) > 0 AND COALESCE(h.msg_count, c.msg_count) <= ? AND MAX(c.updated_at_ms, COALESCE(h.updated_at_ms, 0)) >= ?
-LIMIT 4
-`, cwd, historyFp, maxMsgCount, cutoffMs)
-	if err != nil {
-		relRead()
-		return nil
-	}
-	var list []restoredConvRow
-	for rows.Next() {
-		if r, sErr := scanRestoredConvRow(rows.Scan); sErr == nil {
-			if extractFpAgentScope(r.convKey) == agentScope {
-				list = append(list, r)
-			}
+	inMem := st.snapshotInMemoryPendingSnaps()
+
+	matchedKeys := make(map[string]struct{}, 2)
+	var pendingMatch SessionSnapshot
+	hasPendingMatch := false
+	for ck, snap := range inMem {
+		if strings.HasPrefix(ck, "fp:") && extractFpAgentScope(ck) == agentScope &&
+			snap.SessionID != "" && snap.MsgCount > 0 && snap.MsgCount <= maxMsgCount &&
+			snap.UpdatedAtMs >= cutoffMs && snap.Cwd == cwd && snap.HistoryFp == historyFp {
+			matchedKeys[ck] = struct{}{}
+			pendingMatch = snap
+			hasPendingMatch = true
 		}
 	}
-	_ = rows.Close()
-	if len(list) != 1 {
+
+	rDB, relRead := st.acquireReadDB()
+	if rDB == nil {
+		if len(matchedKeys) == 1 && hasPendingMatch && isUniqueSessionIDExcludingConvKey(nil, inMem, pendingMatch.ConvKey, pendingMatch.SessionID) {
+			r := st.restoreRowFromPendingSnap(nil, pendingMatch)
+			var backfills []genMetaBackfill
+			return buildSessionFromRow(nil, r, &backfills)
+		}
+		return nil
+	}
+
+	if len(matchedKeys) <= 1 {
+		rows, err := rDB.Query(restoreFpHotLookupSQL, historyFp, cwd, cutoffMs, maxMsgCount)
+		if err != nil {
+			relRead()
+			return nil
+		}
+		for rows.Next() {
+			var ck string
+			if rows.Scan(&ck) != nil || ck == "" {
+				continue
+			}
+			if _, overridden := inMem[ck]; overridden {
+				continue
+			}
+			if extractFpAgentScope(ck) != agentScope {
+				continue
+			}
+			matchedKeys[ck] = struct{}{}
+			if len(matchedKeys) > 1 {
+				break
+			}
+		}
+		_ = rows.Close()
+	}
+
+	if len(matchedKeys) != 1 {
 		relRead()
 		return nil
 	}
-	if !isUniqueSessionIDWithDB(rDB, list[0].sid) {
-		relRead()
-		LogEvent("STATE_RESTORE_CONFLICT", "Skipped ambiguous duplicate ACP session on headerless continuity restore", nil)
-		return nil
+	var matchedKey string
+	for ck := range matchedKeys {
+		matchedKey = ck
 	}
-	var backfills []genMetaBackfill
-	sess := buildSessionFromRow(rDB, list[0], &backfills)
+	if hasPendingMatch && matchedKey == pendingMatch.ConvKey {
+		if !isUniqueSessionIDExcludingConvKey(rDB, inMem, pendingMatch.ConvKey, pendingMatch.SessionID) {
+			relRead()
+			LogEvent("STATE_RESTORE_CONFLICT", "Skipped ambiguous duplicate ACP session on headerless continuity restore", nil)
+			return nil
+		}
+		r := st.restoreRowFromPendingSnap(rDB, pendingMatch)
+		var backfills []genMetaBackfill
+		sess := buildSessionFromRow(rDB, r, &backfills)
+		relRead()
+		st.applyGenMetaBackfills(backfills)
+		return sess
+	}
+
+	sess, backfills := st.restoreByConvKeyWithReadDB(rDB, matchedKey, cutoffMs, "Skipped ambiguous duplicate ACP session on headerless continuity restore")
 	relRead()
 	st.applyGenMetaBackfills(backfills)
 	return sess
@@ -1783,8 +3268,18 @@ func (st *StateStore) RestoreDetachedSessions(gs *GatewayServer) int {
 		st.mu.Unlock()
 		return 0
 	}
-	_, _ = st.db.Exec(`UPDATE conversations SET state = 'Detached' WHERE state != 'Detached'`)
-	_, _ = st.db.Exec(`UPDATE conversation_hot SET state = 'Detached' WHERE state != 'Detached'`)
+	res1, _ := st.db.Exec(`UPDATE conversations SET state = 'Detached' WHERE state != 'Detached'`)
+	res2, _ := st.db.Exec(`UPDATE conversation_hot SET state = 'Detached' WHERE state != 'Detached'`)
+	var n1, n2 int64
+	if res1 != nil {
+		n1, _ = res1.RowsAffected()
+	}
+	if res2 != nil {
+		n2, _ = res2.RowsAffected()
+	}
+	if n1 > 0 || n2 > 0 {
+		st.walWriteSeq.Add(1)
+	}
 	st.mu.Unlock()
 
 	rDB, relRead := st.acquireReadDB()
@@ -1816,6 +3311,7 @@ ORDER BY c.created_at_ms ASC
 	for _, r := range list {
 		sidCounts[r.sid]++
 	}
+	st.resolveRestoredConvRows(rDB, list)
 	var built []*AcpProjectSession
 	var backfills []genMetaBackfill
 	for _, r := range list {
@@ -1835,27 +3331,58 @@ ORDER BY c.created_at_ms ASC
 		if _, exists := gs.sessions[sess.ConvKey]; exists {
 			continue
 		}
-		sess.onBeforeSpawn = gs.reserveWorkerSlot
+		gs.bindSessionDeps(sess)
 		gs.sessions[sess.ConvKey] = sess
 		gs.tenants[sess.TenantKey] = sess
+		sess.mu.Lock()
+		sess.notifyGaugeChangeLocked()
+		sess.mu.Unlock()
 		RegisterGatewaySessionID(sess.HibernatedSessionID)
 		restored++
 	}
 	return restored
 }
 
+// LoadKnownGatewaySids reads authoritative gateway session IDs directly from known_gateway_sids
+// plus unflushed in-memory snapshots/queues without blocking Flush() or 3-table UNION scans.
 func (st *StateStore) LoadKnownGatewaySids(dest map[string]bool) {
-	st.Flush()
+	if st == nil || dest == nil {
+		return
+	}
+	st.snapMu.Lock()
+	for sid := range st.pendingKnownSids {
+		if sid != "" {
+			dest[strings.ToLower(sid)] = true
+		}
+	}
+	for sid := range st.flushingKnownSids {
+		if sid != "" {
+			dest[strings.ToLower(sid)] = true
+		}
+	}
+	for _, snap := range st.pendingSnaps {
+		if snap.SessionID != "" {
+			dest[strings.ToLower(strings.TrimSpace(snap.SessionID))] = true
+		}
+	}
+	for _, snap := range st.flushingSnaps {
+		if snap.SessionID != "" {
+			dest[strings.ToLower(strings.TrimSpace(snap.SessionID))] = true
+		}
+	}
+	for _, entry := range st.syncFlushingSnaps {
+		if entry.snap.SessionID != "" {
+			dest[strings.ToLower(strings.TrimSpace(entry.snap.SessionID))] = true
+		}
+	}
+	st.snapMu.Unlock()
+
 	rDB, relRead := st.acquireReadDB()
 	if rDB == nil {
 		return
 	}
 	defer relRead()
-	rows, err := rDB.Query(`
-SELECT DISTINCT agy_session_id FROM conversations WHERE agy_session_id != ''
-UNION SELECT DISTINCT agy_session_id FROM turns WHERE agy_session_id != ''
-UNION SELECT session_id FROM known_gateway_sids WHERE session_id != ''
-`)
+	rows, err := rDB.Query(`SELECT session_id FROM known_gateway_sids WHERE session_id != ''`)
 	if err != nil {
 		return
 	}
@@ -1885,63 +3412,260 @@ func (st *StateStore) IsCursorUpToDate(sid string, dbSize, dbMtimeNs, walSize, w
 }
 
 func (st *StateStore) ClearCleanedConversationSid(sid string) {
-	if sid == "" {
+	if strings.TrimSpace(sid) == "" {
 		return
 	}
+	_ = st.ClearCleanedConversationSids([]string{sid})
+}
+
+// ClearCleanedConversationSids removes cleaned-up ACP session IDs from ingest_cursor,
+// conversations, and conversation_hot in a single indexed transaction, preserving
+// known_gateway_sids ownership, monotonic counters, and committedBlobGen for unaffected rows.
+func (st *StateStore) ClearCleanedConversationSids(sids []string) error {
+	if st == nil || len(sids) == 0 {
+		return nil
+	}
+	type sidPair struct {
+		raw string
+		low string
+	}
+	seen := make(map[string]struct{}, len(sids))
+	cleaned := make([]sidPair, 0, len(sids))
+	for _, raw := range sids {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		low := strings.ToLower(trimmed)
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		cleaned = append(cleaned, sidPair{raw: trimmed, low: low})
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+
 	st.Flush()
-	low := strings.ToLower(sid)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.cursorMu.Lock()
 	if st.cursors != nil {
-		delete(st.cursors, sid)
-		delete(st.cursors, low)
+		for _, p := range cleaned {
+			delete(st.cursors, p.raw)
+			delete(st.cursors, p.low)
+		}
+	}
+	if st.backfillChecked != nil {
+		for _, p := range cleaned {
+			delete(st.backfillChecked, p.raw)
+			delete(st.backfillChecked, p.low)
+			delete(st.backfillChecked, "app:"+p.raw)
+			delete(st.backfillChecked, "app:"+p.low)
+		}
 	}
 	st.cursorMu.Unlock()
 	if st.db == nil {
-		return
+		return nil
 	}
-	_, _ = st.db.Exec(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`, low)
-	_, _ = st.db.Exec(`DELETE FROM ingest_cursor WHERE lower(session_id) = ?`, low)
-	_, _ = st.db.Exec(`UPDATE conversations SET agy_session_id = '', hibernated_parked_json = '' WHERE lower(agy_session_id) = ?`, low)
-	_, _ = st.db.Exec(`DELETE FROM conversation_hot WHERE lower(agy_session_id) = ?`, low)
-	st.committedBlobGen = nil
-	st.committedSnapSeq = nil
-	st.version.Add(1)
+
+	tx, err := st.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	stmtKnown, err := tx.Prepare(`INSERT OR IGNORE INTO known_gateway_sids (session_id) VALUES (?)`)
+	if err != nil {
+		return err
+	}
+	defer stmtKnown.Close()
+	stmtCursor, err := tx.Prepare(`DELETE FROM ingest_cursor WHERE session_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmtCursor.Close()
+	stmtFindConv, err := tx.Prepare(`SELECT conv_key FROM conversations WHERE agy_session_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmtFindConv.Close()
+	stmtFindHot, err := tx.Prepare(`SELECT conv_key FROM conversation_hot WHERE agy_session_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmtFindHot.Close()
+	stmtUpdateConv, err := tx.Prepare(`
+UPDATE conversations
+SET agy_session_id = '',
+    hibernated_parked_json = '',
+    init_tools_json = '',
+    cur_tools_json = '',
+    system_text = '',
+    init_system_text = '',
+    init_append_prompt = '',
+    init_tools_cas = '',
+    cur_tools_cas = '',
+    system_text_cas = '',
+    init_system_text_cas = '',
+    init_append_prompt_cas = '',
+    session_reuses = MAX(session_reuses, COALESCE((SELECT h.session_reuses FROM conversation_hot h WHERE h.conv_key = conversations.conv_key AND h.agy_session_id = conversations.agy_session_id), 0)),
+    compaction_rollovers = MAX(compaction_rollovers, COALESCE((SELECT h.compaction_rollovers FROM conversation_hot h WHERE h.conv_key = conversations.conv_key AND h.agy_session_id = conversations.agy_session_id), 0))
+WHERE agy_session_id = ?
+`)
+	if err != nil {
+		return err
+	}
+	defer stmtUpdateConv.Close()
+	stmtDeleteHot, err := tx.Prepare(`DELETE FROM conversation_hot WHERE agy_session_id = ?`)
+	if err != nil {
+		return err
+	}
+	defer stmtDeleteHot.Close()
+
+	affectedConvKeys := make(map[string]struct{})
+	collectKeys := func(stmt *sql.Stmt, sidVal string) {
+		rows, qErr := stmt.Query(sidVal)
+		if qErr != nil {
+			return
+		}
+		for rows.Next() {
+			var ck string
+			if rows.Scan(&ck) == nil && ck != "" {
+				affectedConvKeys[ck] = struct{}{}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	insertedNewSid := false
+	for _, p := range cleaned {
+		if resK, err := stmtKnown.Exec(p.low); err != nil {
+			return err
+		} else if resK != nil {
+			if n, _ := resK.RowsAffected(); n > 0 {
+				insertedNewSid = true
+			}
+		}
+		if _, err := stmtCursor.Exec(p.low); err != nil {
+			return err
+		}
+		collectKeys(stmtFindConv, p.low)
+		collectKeys(stmtFindHot, p.low)
+		if _, err := stmtUpdateConv.Exec(p.low); err != nil {
+			return err
+		}
+		if _, err := stmtDeleteHot.Exec(p.low); err != nil {
+			return err
+		}
+		if p.raw != p.low {
+			if _, err := stmtCursor.Exec(p.raw); err != nil {
+				return err
+			}
+			collectKeys(stmtFindConv, p.raw)
+			collectKeys(stmtFindHot, p.raw)
+			if _, err := stmtUpdateConv.Exec(p.raw); err != nil {
+				return err
+			}
+			if _, err := stmtDeleteHot.Exec(p.raw); err != nil {
+				return err
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	st.committedMu.Lock()
+	for ck := range affectedConvKeys {
+		delete(st.committedBlobGen, ck)
+		delete(st.committedSnapSeq, ck)
+		delete(st.committedBaseSysHash, ck)
+		delete(st.sessionCodecKeys, ck)
+	}
+	st.committedMu.Unlock()
+	for ck := range affectedConvKeys {
+		deleteRecordedSnapshotCodecKey(ck)
+	}
+	st.walWriteSeq.Add(1)
+	st.convVersion.Add(1)
+	if insertedNewSid {
+		st.sidSetVersion.Add(1)
+	}
+	return nil
 }
 
 func (st *StateStore) clearIngestCursorOnly(sid string) {
-	if sid == "" {
+	trimmed := strings.TrimSpace(sid)
+	if trimmed == "" {
 		return
 	}
-	low := strings.ToLower(sid)
+	low := strings.ToLower(trimmed)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.cursorMu.Lock()
 	if st.cursors != nil {
-		delete(st.cursors, sid)
+		delete(st.cursors, trimmed)
 		delete(st.cursors, low)
+	}
+	if st.backfillChecked != nil {
+		delete(st.backfillChecked, trimmed)
+		delete(st.backfillChecked, low)
+		delete(st.backfillChecked, "app:"+trimmed)
+		delete(st.backfillChecked, "app:"+low)
 	}
 	st.cursorMu.Unlock()
 	if st.db == nil {
 		return
 	}
-	_, _ = st.db.Exec(`DELETE FROM ingest_cursor WHERE lower(session_id) = ?`, low)
+	var affected int64
+	if res, err := st.db.Exec(`DELETE FROM ingest_cursor WHERE session_id = ?`, low); err == nil && res != nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			affected += n
+		}
+	}
+	if trimmed != low {
+		if res, err := st.db.Exec(`DELETE FROM ingest_cursor WHERE session_id = ?`, trimmed); err == nil && res != nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				affected += n
+			}
+		}
+	}
+	if affected > 0 {
+		st.walWriteSeq.Add(1)
+	}
 }
 
 func (st *StateStore) SyncUsageStepsFromDir(convDir string, gwSids map[string]bool) int {
-	return st.SyncUsageStepsFromDirWithRODB(convDir, gwSids, nil)
+	return st.SyncUsageStepsFromDirWithRODBBorrow(convDir, gwSids, nil)
 }
 
 func (st *StateStore) SyncUsageStepsFromDirWithRODB(convDir string, gwSids map[string]bool, roDBLookup func(sid string) *sql.DB) int {
-	return st.syncUsageStepsFromSourceDirInternal(convDir, "HOST", "AGY_CLI", "AGY CLI", gwSids, roDBLookup)
+	var borrow func(sid string) (*sql.DB, func())
+	if roDBLookup != nil {
+		cached := make(map[string]*sql.DB)
+		borrow = func(sid string) (*sql.DB, func()) {
+			if db, seen := cached[sid]; seen {
+				return db, func() {}
+			}
+			db := roDBLookup(sid)
+			cached[sid] = db
+			return db, func() {}
+		}
+	}
+	return st.SyncUsageStepsFromDirWithRODBBorrow(convDir, gwSids, borrow)
+}
+
+func (st *StateStore) SyncUsageStepsFromDirWithRODBBorrow(convDir string, gwSids map[string]bool, roDBBorrow func(sid string) (*sql.DB, func())) int {
+	return st.syncUsageStepsFromSourceDirInternal(convDir, "HOST", "AGY_CLI", "AGY CLI", gwSids, roDBBorrow)
 }
 
 func (st *StateStore) SyncUsageStepsFromSourceDir(convDir, defaultSourceSide, defaultSourceCat, defaultSourceLabel string, gwSids map[string]bool) int {
 	return st.syncUsageStepsFromSourceDirInternal(convDir, defaultSourceSide, defaultSourceCat, defaultSourceLabel, gwSids, nil)
 }
 
-func (st *StateStore) syncUsageStepsFromSourceDirInternal(convDir, defaultSourceSide, defaultSourceCat, defaultSourceLabel string, gwSids map[string]bool, roDBLookup func(sid string) *sql.DB) int {
+func (st *StateStore) syncUsageStepsFromSourceDirInternal(convDir, defaultSourceSide, defaultSourceCat, defaultSourceLabel string, gwSids map[string]bool, roDBBorrow func(sid string) (*sql.DB, func())) int {
 	if strings.TrimSpace(convDir) == "" {
 		return 0
 	}
@@ -2043,8 +3767,10 @@ func (st *StateStore) syncUsageStepsFromSourceDirInternal(convDir, defaultSource
 			continue
 		}
 		afterIdx := -1
+		lastGenMetaIdx := -1
 		if hasPrev {
 			afterIdx = prev.lastStepIdx
+			lastGenMetaIdx = prev.lastGenMetaIdx
 		}
 		dedupVer := prev.forkDedupVer
 		if isAppSource {
@@ -2056,12 +3782,13 @@ func (st *StateStore) syncUsageStepsFromSourceDirInternal(convDir, defaultSource
 			filePath:  filePath,
 			isPB:      isPB,
 			meta: cursorMeta{
-				dbSize:       fInfo.Size(),
-				dbMtimeNs:    fInfo.ModTime().UnixNano(),
-				walSize:      walSize,
-				walMtimeNs:   walMtime,
-				lastStepIdx:  afterIdx,
-				forkDedupVer: dedupVer,
+				dbSize:         fInfo.Size(),
+				dbMtimeNs:      fInfo.ModTime().UnixNano(),
+				walSize:        walSize,
+				walMtimeNs:     walMtime,
+				lastStepIdx:    afterIdx,
+				forkDedupVer:   dedupVer,
+				lastGenMetaIdx: lastGenMetaIdx,
 			},
 		})
 	}
@@ -2076,26 +3803,29 @@ func (st *StateStore) syncUsageStepsFromSourceDirInternal(convDir, defaultSource
 		var steps []ParsedModelStep
 		maxForkIdx := -1
 		var ok bool
-		var liveRO *sql.DB
 		var preGenStep map[int]genStepMeta
 		var preGenTok map[[3]int]genStepMeta
+		preMaxGenIdx := -1
 		preGenLoaded := false
 		if item.isPB {
 			steps, ok = ReadModelStepsFromProtobuf(item.filePath, defaultSourceSide, defaultSourceCat, defaultSourceLabel, gwSids, item.meta.lastStepIdx, item.meta.dbMtimeNs/1e9)
 		} else if isAppSource {
-			steps, maxForkIdx, preGenStep, preGenTok, preGenLoaded, ok = gwstore.ReadModelStepsAndGenMetaFromSQLiteAfter(item.filePath, defaultSourceSide, gwSids, item.meta.lastStepIdx)
+			steps, maxForkIdx, preGenStep, preGenTok, preMaxGenIdx, preGenLoaded, ok = gwstore.ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(item.filePath, defaultSourceSide, gwSids, item.meta.lastStepIdx)
 		} else {
-			if roDBLookup != nil {
-				liveRO = roDBLookup(item.sid)
+			if roDBBorrow != nil {
+				liveRO, releaseRO := roDBBorrow(item.sid)
 				if liveRO != nil {
 					steps, ok = queryModelStepsFromDB(liveRO, strings.ToLower(item.sid), defaultSourceSide, gwSids, item.meta.lastStepIdx, item.meta.dbMtimeNs/1e9)
 				}
+				if releaseRO != nil {
+					releaseRO()
+				}
 			}
+			// W3-04: for cold/hibernated sessions (no open live roDB), read via pure-Go
+			// OpenSQLiteImage instead of OpenReadOnlySQLite, eliminating 100% of temporary
+			// <sid>.db-shm create/write/unlink IOPS and cleanup TOCTOU races.
 			if !ok {
-				steps, ok = ReadModelStepsSQL(item.filePath, defaultSourceSide, gwSids, item.meta.lastStepIdx, item.meta.dbMtimeNs/1e9)
-			}
-			if !ok {
-				steps, ok = ReadModelStepsFromSQLiteAfter(item.filePath, defaultSourceSide, gwSids, item.meta.lastStepIdx)
+				steps, _, preGenStep, preGenTok, preMaxGenIdx, preGenLoaded, ok = gwstore.ReadModelStepsAndGenMetaWithMaxIdxFromSQLiteAfter(item.filePath, defaultSourceSide, gwSids, item.meta.lastStepIdx)
 			}
 		}
 		if !ok {
@@ -2117,6 +3847,9 @@ func (st *StateStore) syncUsageStepsFromSourceDirInternal(convDir, defaultSource
 		}
 		persistMeta := item.meta
 		persistMeta.lastStepIdx = maxIdx
+		if preGenLoaded && preMaxGenIdx > persistMeta.lastGenMetaIdx {
+			persistMeta.lastGenMetaIdx = preMaxGenIdx
+		}
 		// Linux coarse-mtime guard: when db/wal mtime is within 20ms of scanStartNs, ingest steps
 		// immediately so telemetry is live, but leave mtime unstamped (0) so the next pass >= 20ms
 		// later verifies no same-jiffy WAL write landed after our read.
@@ -2137,7 +3870,7 @@ func (st *StateStore) syncUsageStepsFromSourceDirInternal(convDir, defaultSource
 			continue
 		}
 		if !item.isPB {
-			st.backfillEmptyServedModels(item.sid, item.filePath, isAppSource, liveRO, preGenStep, preGenTok, preGenLoaded)
+			st.backfillEmptyServedModels(item.sid, item.cursorKey, item.filePath, persistMeta, isAppSource, roDBBorrow, preGenStep, preGenTok, preMaxGenIdx, preGenLoaded)
 		}
 		ingested += n
 	}
@@ -2145,69 +3878,156 @@ func (st *StateStore) syncUsageStepsFromSourceDirInternal(convDir, defaultSource
 }
 
 // backfillEmptyServedModels fills served_model on rows ingested before gen_metadata landed in WAL.
-// When pureImageOnly is true (e.g. AppConversationsDir()), openReadOnlySQLite is bypassed completely
-// so modernc.org/sqlite VFS never creates/unlinks -shm/-wal files in writable host directories.
-func (st *StateStore) backfillEmptyServedModels(sid, dbPath string, pureImageOnly bool, liveRO *sql.DB, preStep map[int]genStepMeta, preTok map[[3]int]genStepMeta, preLoaded bool) {
+// For cold/hibernated sessions (when roDBBorrow returns nil or pureImageOnly is true), it strictly
+// uses pure-Go OpenSQLiteImage so modernc.org/sqlite VFS never creates/unlinks -shm/-wal files.
+// A checked watermark (last_gen_meta_idx in ingest_cursor + per-SID in-memory file signature) ensures
+// steps whose gen_metadata was already inspected and absent are never rescanned every 15s forever.
+func (st *StateStore) backfillEmptyServedModels(sid, cursorKey, dbPath string, fileMeta cursorMeta, pureImageOnly bool, roDBBorrow func(sid string) (*sql.DB, func()), preStep map[int]genStepMeta, preTok map[[3]int]genStepMeta, preMaxGenIdx int, preLoaded bool) {
+	if cursorKey == "" {
+		cursorKey = sid
+	}
+	st.cursorMu.RLock()
+	wm, hasWM := st.backfillChecked[cursorKey]
+	curCursor, hasCur := st.cursors[cursorKey]
+	st.cursorMu.RUnlock()
+
+	prevGenMetaIdx := fileMeta.lastGenMetaIdx
+	if hasCur && curCursor.lastGenMetaIdx > prevGenMetaIdx {
+		prevGenMetaIdx = curCursor.lastGenMetaIdx
+	}
+	if hasWM && wm.lastGenMetaIdx > prevGenMetaIdx {
+		prevGenMetaIdx = wm.lastGenMetaIdx
+	}
+
+	// Only trust a file signature when both .db mtime and (if present) -wal mtime are stamped
+	// outside the coarse-mtime guard window; an unstamped (0) mtime must never fast-skip or
+	// poison st.backfillChecked[cursorKey].
+	fileSigStamped := fileMeta.dbSize > 0 && fileMeta.dbMtimeNs > 0 && (fileMeta.walSize == 0 || fileMeta.walMtimeNs > 0)
+
+	// Fast skip when this exact file state (db/wal size+mtime) was already checked and no new
+	// gen_metadata was preloaded.
+	if hasWM && !preLoaded && fileSigStamped &&
+		wm.dbSize == fileMeta.dbSize &&
+		wm.dbMtimeNs == fileMeta.dbMtimeNs &&
+		wm.walSize == fileMeta.walSize &&
+		wm.walMtimeNs == fileMeta.walMtimeNs {
+		return
+	}
+
 	rDB, relRead := st.acquireReadDB()
 	if rDB == nil {
 		return
 	}
-	var missingCnt int
-	_ = rDB.QueryRow(`SELECT COUNT(*) FROM usage_steps WHERE session_id = ? AND served_model = ''`, strings.ToLower(sid)).Scan(&missingCnt)
+	var missingCnt, maxEmptyIdx int
+	_ = rDB.QueryRow(`SELECT COUNT(*), COALESCE(MAX(step_idx), -1) FROM usage_steps WHERE session_id = ? AND served_model = ''`, strings.ToLower(sid)).Scan(&missingCnt, &maxEmptyIdx)
 	relRead()
+
+	recordWatermark := func(genMetaIdx int) {
+		st.cursorMu.Lock()
+		if fileSigStamped {
+			if st.backfillChecked == nil {
+				st.backfillChecked = make(map[string]backfillCheckState)
+			}
+			st.backfillChecked[cursorKey] = backfillCheckState{
+				dbSize:          fileMeta.dbSize,
+				dbMtimeNs:       fileMeta.dbMtimeNs,
+				walSize:         fileMeta.walSize,
+				walMtimeNs:      fileMeta.walMtimeNs,
+				maxEmptyStepIdx: maxEmptyIdx,
+				lastGenMetaIdx:  genMetaIdx,
+			}
+		} else if st.backfillChecked != nil {
+			delete(st.backfillChecked, cursorKey)
+		}
+		advanceCursor := false
+		if cur, ok := st.cursors[cursorKey]; ok && genMetaIdx > cur.lastGenMetaIdx {
+			cur.lastGenMetaIdx = genMetaIdx
+			st.cursors[cursorKey] = cur
+			advanceCursor = true
+		}
+		st.cursorMu.Unlock()
+		if advanceCursor {
+			st.mu.Lock()
+			if st.db != nil {
+				if res, err := st.db.Exec(`UPDATE ingest_cursor SET last_gen_meta_idx = ? WHERE session_id = ? AND last_gen_meta_idx < ?`, genMetaIdx, cursorKey, genMetaIdx); err == nil && res != nil {
+					if n, _ := res.RowsAffected(); n > 0 {
+						st.walWriteSeq.Add(1)
+					}
+				}
+			}
+			st.mu.Unlock()
+		}
+	}
+
 	if missingCnt == 0 {
+		if preLoaded && preMaxGenIdx > prevGenMetaIdx {
+			recordWatermark(preMaxGenIdx)
+		} else {
+			recordWatermark(prevGenMetaIdx)
+		}
 		return
 	}
+
 	var byStep map[int]string
 	var byTok map[[3]int]string
-	if preLoaded {
-		if len(preStep) > 0 || len(preTok) > 0 {
-			byStep = make(map[int]string, len(preStep))
-			byTok = make(map[[3]int]string, len(preTok))
-			for k, v := range preStep {
-				if v.ServedModel != "" {
-					byStep[k] = v.ServedModel
-				}
-			}
-			for k, v := range preTok {
-				if v.ServedModel != "" {
-					byTok[k] = v.ServedModel
-				}
+	newMaxGenIdx := prevGenMetaIdx
+	extractServed := func(mStep map[int]genStepMeta, mTok map[[3]int]genStepMeta) {
+		if len(mStep) == 0 && len(mTok) == 0 {
+			return
+		}
+		byStep = make(map[int]string, len(mStep))
+		byTok = make(map[[3]int]string, len(mTok))
+		for k, v := range mStep {
+			if v.ServedModel != "" {
+				byStep[k] = v.ServedModel
 			}
 		}
-	} else {
-		if !pureImageOnly {
-			if liveRO != nil {
-				byStep, byTok = readSessionServedModels(liveRO)
-			}
-			if len(byStep) == 0 && len(byTok) == 0 {
-				if srcDB, err := openReadOnlySQLite(dbPath); err == nil {
-					byStep, byTok = readSessionServedModels(srcDB)
-					_ = srcDB.Close()
-				}
-			}
-		}
-		if len(byStep) == 0 && len(byTok) == 0 {
-			if img, errI := openSQLiteImage(dbPath); errI == nil {
-				mStep, mTok := readGenMetaIndexFromImage(img)
-				_ = img.Close()
-				if len(mStep) > 0 || len(mTok) > 0 {
-					byStep = make(map[int]string, len(mStep))
-					byTok = make(map[[3]int]string, len(mTok))
-					for k, v := range mStep {
-						if v.ServedModel != "" {
-							byStep[k] = v.ServedModel
-						}
-					}
-					for k, v := range mTok {
-						if v.ServedModel != "" {
-							byTok[k] = v.ServedModel
-						}
-					}
-				}
+		for k, v := range mTok {
+			if v.ServedModel != "" {
+				byTok[k] = v.ServedModel
 			}
 		}
 	}
+
+	if preLoaded {
+		if preMaxGenIdx > newMaxGenIdx {
+			newMaxGenIdx = preMaxGenIdx
+		}
+		extractServed(preStep, preTok)
+	} else {
+		usedLiveRO := false
+		if !pureImageOnly && roDBBorrow != nil {
+			liveRO, releaseRO := roDBBorrow(sid)
+			if liveRO != nil {
+				usedLiveRO = true
+				st.backfillDBScans.Add(1)
+				mStep, mTok, maxIdx := gwstore.ReadSessionGenMetaIndexAfter(liveRO, prevGenMetaIdx)
+				if maxIdx > newMaxGenIdx {
+					newMaxGenIdx = maxIdx
+				}
+				extractServed(mStep, mTok)
+			}
+			if releaseRO != nil {
+				releaseRO()
+			}
+		}
+		// W3-04: when no live roDB is open (cold/hibernated session), strictly read via pure-Go
+		// OpenSQLiteImage with minRowID > prevGenMetaIdx pruning (ZERO -shm creation!).
+		if !usedLiveRO {
+			if img, errI := openSQLiteImage(dbPath); errI == nil {
+				st.backfillDBScans.Add(1)
+				mStep, mTok, maxIdx := gwstore.ReadGenMetaIndexFromImageAfter(img, prevGenMetaIdx)
+				_ = img.Close()
+				if maxIdx > newMaxGenIdx {
+					newMaxGenIdx = maxIdx
+				}
+				extractServed(mStep, mTok)
+			}
+		}
+	}
+
+	recordWatermark(newMaxGenIdx)
+
 	if len(byStep) == 0 && len(byTok) == 0 {
 		return
 	}
@@ -2246,13 +4066,15 @@ func (st *StateStore) backfillEmptyServedModels(sid, dbPath string, pureImageOnl
 				_ = stmt.Close()
 				if errC := tx.Commit(); errC != nil {
 					_ = tx.Rollback()
+				} else {
+					st.walWriteSeq.Add(1)
 				}
 			} else {
 				_ = tx.Rollback()
 			}
 		}
 		st.coldEpoch.Add(1)
-		st.version.Add(1)
+		st.usageVersion.Add(1)
 	}
 }
 
@@ -2366,12 +4188,13 @@ INSERT OR REPLACE INTO usage_steps (
 			}
 		}
 	}
-	if _, err = tx.Exec(`INSERT OR REPLACE INTO ingest_cursor (session_id,db_size,db_mtime_ns,wal_size,wal_mtime_ns,last_step_idx,fork_dedup_ver) VALUES (?,?,?,?,?,?,?)`, sid, meta.dbSize, meta.dbMtimeNs, meta.walSize, meta.walMtimeNs, meta.lastStepIdx, meta.forkDedupVer); err != nil {
+	if _, err = tx.Exec(`INSERT OR REPLACE INTO ingest_cursor (session_id,db_size,db_mtime_ns,wal_size,wal_mtime_ns,last_step_idx,fork_dedup_ver,last_gen_meta_idx) VALUES (?,?,?,?,?,?,?,?)`, sid, meta.dbSize, meta.dbMtimeNs, meta.walSize, meta.walMtimeNs, meta.lastStepIdx, meta.forkDedupVer, meta.lastGenMetaIdx); err != nil {
 		return 0, err
 	}
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
+	st.walWriteSeq.Add(1)
 	oldestActiveCutoff := time.Now().Unix() - activeUsageStepsWindowSec + 3600
 	invalidateCold := purgedForkRows > 0
 	if !invalidateCold {
@@ -2392,7 +4215,7 @@ INSERT OR REPLACE INTO usage_steps (
 	st.cursors[sid] = meta
 	st.cursorMu.Unlock()
 	if len(steps) > 0 || purgedForkRows > 0 {
-		st.version.Add(1)
+		st.usageVersion.Add(1)
 	}
 	return len(steps), nil
 }
@@ -2701,17 +4524,82 @@ GROUP BY lower(session_id), model_enum, model_id, served_model, is_dsh_bridge, s
 	return roll, true
 }
 
-// CompactExpiredData clears heavy JSON/prompt blobs from expired conversations older than
-// max(keepDays, 14) days while keeping session IDs and client attribution intact, then runs
-// PRAGMA wal_checkpoint(TRUNCATE) and PRAGMA optimize.
+// RefreshUsageHourlyRollup idempotently recomputes hourly usage_hourly_rollup buckets for all
+// hours at or after sinceTsSec (0 recomputes all hours). Safe to run repeatedly.
+func (st *StateStore) RefreshUsageHourlyRollup(sinceTsSec int64) (int, error) {
+	if st == nil {
+		return 0, nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.db == nil {
+		return 0, nil
+	}
+	startHour := int64(0)
+	if sinceTsSec > 0 {
+		startHour = (sinceTsSec / 3600) * 3600
+	}
+	tx, err := st.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if startHour > 0 {
+		if _, err := tx.Exec(`DELETE FROM usage_hourly_rollup WHERE hour_ts >= ?`, startHour); err != nil {
+			return 0, err
+		}
+	} else {
+		if _, err := tx.Exec(`DELETE FROM usage_hourly_rollup`); err != nil {
+			return 0, err
+		}
+	}
+	res, err := tx.Exec(`
+INSERT INTO usage_hourly_rollup (
+	hour_ts, source_cat, model_id, steps_count,
+	raw_in, raw_cr, out_tok, th_tok, cw_tok, cost_usd, saved_usd
+)
+SELECT
+	(ts_sec / 3600) * 3600 AS hour_ts,
+	source_cat,
+	model_id,
+	COUNT(*),
+	COALESCE(SUM(raw_in), 0),
+	COALESCE(SUM(raw_cr), 0),
+	COALESCE(SUM(out_tok), 0),
+	COALESCE(SUM(th_tok), 0),
+	COALESCE(SUM(cw_tok), 0),
+	COALESCE(SUM(cost_usd), 0),
+	COALESCE(SUM(saved_usd), 0)
+FROM usage_steps
+WHERE ts_sec >= ?
+GROUP BY hour_ts, source_cat, model_id
+`, startHour)
+	if err != nil {
+		return 0, err
+	}
+	rowsWritten, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if rowsWritten > 0 {
+		st.walWriteSeq.Add(1)
+	}
+	return int(rowsWritten), nil
+}
+
+// CompactExpiredData clears heavy JSON/prompt blobs and CAS references from expired conversations
+// older than max(keepDays, 7) days while keeping session IDs and client attribution intact,
+// GCs unreferenced blob_cas entries past the safety margin, prunes stale coldRollupTail entries,
+// and runs PRAGMA incremental_vacuum(2000), PRAGMA wal_checkpoint(TRUNCATE), and PRAGMA optimize.
 func (st *StateStore) CompactExpiredData(now time.Time, keepDays int) (int, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if keepDays < 14 {
-		keepDays = 14
+	if keepDays < compactMinRetentionDays {
+		keepDays = compactMinRetentionDays
 	}
 	cutoffMs := now.Add(-time.Duration(keepDays) * 24 * time.Hour).UnixMilli()
+	gcRefCutoffMs := now.Add(-blobCASGCSafetyMargin).UnixMilli()
 	st.Flush()
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -2724,25 +4612,103 @@ SET init_tools_json = '',
     cur_tools_json = '',
     system_text = '',
     init_system_text = '',
-    init_append_prompt = ''
+    init_append_prompt = '',
+    init_tools_cas = '',
+    cur_tools_cas = '',
+    system_text_cas = '',
+    init_system_text_cas = '',
+    init_append_prompt_cas = ''
 WHERE updated_at_ms < ?
   AND COALESCE((SELECT h.updated_at_ms FROM conversation_hot h WHERE h.conv_key = conversations.conv_key), 0) < ?
-  AND (init_tools_json != '' OR cur_tools_json != '' OR system_text != '' OR init_system_text != '' OR init_append_prompt != '')
+  AND (
+      init_tools_json != '' OR cur_tools_json != '' OR system_text != '' OR init_system_text != '' OR init_append_prompt != ''
+      OR init_tools_cas != '' OR cur_tools_cas != '' OR system_text_cas != '' OR init_system_text_cas != '' OR init_append_prompt_cas != ''
+  )
 `, cutoffMs, cutoffMs)
 	if err != nil {
 		return 0, err
 	}
+	_, _ = st.db.Exec(`
+UPDATE conversation_hot
+SET latest_system_text = '',
+    latest_system_text_cas = ''
+WHERE updated_at_ms < ?
+  AND COALESCE((SELECT c.updated_at_ms FROM conversations c WHERE c.conv_key = conversation_hot.conv_key), 0) < ?
+  AND (latest_system_text != '' OR latest_system_text_cas != '')
+`, cutoffMs, cutoffMs)
+
+	// W2-03: GC unreferenced blob_cas rows older than safety margin so concurrent writers aren't raced.
+	var gcDeleted int64
+	if gcRes, gcErr := st.db.Exec(`
+DELETE FROM blob_cas
+WHERE last_ref_ms < ?
+  AND sha256 NOT IN (
+      SELECT init_tools_cas FROM conversations WHERE init_tools_cas != ''
+      UNION SELECT cur_tools_cas FROM conversations WHERE cur_tools_cas != ''
+      UNION SELECT system_text_cas FROM conversations WHERE system_text_cas != ''
+      UNION SELECT init_system_text_cas FROM conversations WHERE init_system_text_cas != ''
+      UNION SELECT init_append_prompt_cas FROM conversations WHERE init_append_prompt_cas != ''
+      UNION SELECT latest_system_text_cas FROM conversation_hot WHERE latest_system_text_cas != ''
+  )
+`, gcRefCutoffMs); gcErr == nil && gcRes != nil {
+		gcDeleted, _ = gcRes.RowsAffected()
+	}
+	if gcDeleted > 0 && st.casKnown != nil {
+		clear(st.casKnown)
+	}
+
+	// W2-07: Prune stale entries from coldRollupTail outside the 8-day rolling window.
+	rollingFloorSec := now.Unix() - activeUsageStepsWindowSec
+	st.pruneColdRollupTailLocked(st.db, rollingFloorSec)
+
 	affected, _ := res.RowsAffected()
+	_, _ = st.db.Exec(fmt.Sprintf(`PRAGMA incremental_vacuum(%d);`, incrementalVacuumPages))
 	_, _ = st.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
 	_, _ = st.db.Exec(`PRAGMA optimize;`)
-	if affected > 0 {
-		st.version.Add(1)
-		LogEvent("STORE_COMPACT", fmt.Sprintf("Compacted heavy prompt/tool blobs on %d expired conversations (> %dd)", affected, keepDays), map[string]any{
+	st.MarkWALCheckpointed()
+	if affected > 0 || gcDeleted > 0 {
+		st.convVersion.Add(1)
+		LogEvent("STORE_COMPACT", fmt.Sprintf("Compacted heavy prompt/tool blobs on %d expired conversations (> %dd, gc_cas=%d)", affected, keepDays, gcDeleted), map[string]any{
 			"compactedRows": affected,
+			"gcCasRows":     gcDeleted,
 			"keepDays":      keepDays,
 		})
 	}
 	return int(affected), nil
+}
+
+func (st *StateStore) pruneColdRollupTailLocked(qDB *sql.DB, rollingFloorSec int64) {
+	st.coldMu.Lock()
+	if len(st.coldRollupTail) == 0 {
+		st.coldMu.Unlock()
+		return
+	}
+	cutoffSec := st.coldRollupCutoff
+	st.coldMu.Unlock()
+
+	activeCutoff := rollingFloorSec
+	if cutoffSec > 0 && cutoffSec < activeCutoff {
+		activeCutoff = cutoffSec
+	}
+	activeSids := make(map[string]bool)
+	if qDB != nil {
+		if rows, err := qDB.Query(`SELECT DISTINCT lower(session_id) FROM usage_steps WHERE ts_sec >= ?`, activeCutoff); err == nil {
+			for rows.Next() {
+				var sid string
+				if rows.Scan(&sid) == nil && sid != "" {
+					activeSids[sid] = true
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+	st.coldMu.Lock()
+	for sid, step := range st.coldRollupTail {
+		if !activeSids[sid] && step.TsSec < rollingFloorSec {
+			delete(st.coldRollupTail, sid)
+		}
+	}
+	st.coldMu.Unlock()
 }
 
 // QueryColdWindowRollup streams usage_steps strictly older than cutoffUsed directly into a compact
@@ -2831,6 +4797,25 @@ ORDER BY ts_sec ASC, step_idx ASC
 	}
 	coldAgg := acc.finalize()
 
+	// W2-07: Bound coldRollupTail to sessions active within the 8-day rolling window so historical
+	// sessions from months ago are never retained indefinitely in RAM.
+	activeSids := make(map[string]bool, 64)
+	if aRows, aErr := rDB.Query(`SELECT DISTINCT lower(session_id) FROM usage_steps WHERE ts_sec >= ?`, cutoffSec); aErr == nil {
+		for aRows.Next() {
+			var sid string
+			if aRows.Scan(&sid) == nil && sid != "" {
+				activeSids[sid] = true
+			}
+		}
+		_ = aRows.Close()
+	}
+	rollingFloorSec := time.Now().Unix() - activeUsageStepsWindowSec
+	for sid, step := range prevBySid {
+		if !activeSids[sid] && step.TsSec < rollingFloorSec {
+			delete(prevBySid, sid)
+		}
+	}
+
 	st.coldMu.Lock()
 	if st.coldEpoch.Load() == epoch0 {
 		st.coldRollupEpoch = epoch0
@@ -2895,31 +4880,57 @@ func clonePromInt64Map(src map[string]int64) map[string]int64 {
 	return out
 }
 
-func (st *StateStore) queryPrometheusTotals() (turnsByKey map[string]int, tokensByModelKind map[string]int64, compactions int, reuses int, ok bool) {
-	st.Flush()
-	st.promMu.Lock()
-	defer st.promMu.Unlock()
-	rDB, relRead := st.acquireReadDB()
-	if rDB == nil {
-		return nil, nil, 0, 0, false
-	}
-	defer relRead()
-	curVer := st.version.Load()
-	if st.promCacheVer == curVer && st.promTurns != nil {
-		return clonePromIntMap(st.promTurns), clonePromInt64Map(st.promTokens), st.promCompactions, st.promReuses, st.promHasRows
-	}
-	turnsMap := make(map[string]int)
-	tokensMap := make(map[string]int64)
-	hasRows := false
-	rows, err := rDB.Query(`
+const promTurnsAggregateSQL = `
 SELECT model_id, mode, stop_reason, usage_source, COUNT(*),
        COALESCE(SUM(in_tok), 0), COALESCE(SUM(cached_tok), 0),
        COALESCE(SUM(out_tok), 0), COALESCE(SUM(thinking_tok), 0)
 FROM turns
 GROUP BY model_id, mode, stop_reason, usage_source
-`)
+`
+
+const promConvCountersSQL = `
+SELECT c.conv_key,
+       MAX(c.compaction_rollovers, COALESCE(h.compaction_rollovers, 0)),
+       MAX(c.session_reuses, COALESCE(h.session_reuses, 0))
+FROM conversations c
+LEFT JOIN conversation_hot h ON h.conv_key = c.conv_key AND h.agy_session_id = c.agy_session_id
+`
+
+func addPromTurnMetrics(turnsMap map[string]int, tokensMap map[string]int64, modelID, mode, stopReason, src string, count int, inTok, crTok, outTok, thinkTok int64) {
+	if modelID == "" {
+		modelID = DefaultModelID
+	}
+	if src == "" {
+		src = "estimate"
+	}
+	em := promQuote(modelID)
+	tk := fmt.Sprintf(`model=%s,mode=%s,stop_reason=%s,usage_source=%s`, em, promQuote(mode), promQuote(stopReason), promQuote(src))
+	turnsMap[tk] += count
+	tokensMap[fmt.Sprintf(`model=%s,kind="input"`, em)] += inTok
+	tokensMap[fmt.Sprintf(`model=%s,kind="cached"`, em)] += crTok
+	tokensMap[fmt.Sprintf(`model=%s,kind="output"`, em)] += outTok
+	tokensMap[fmt.Sprintf(`model=%s,kind="thinking"`, em)] += thinkTok
+}
+
+func (st *StateStore) hydratePrometheusTotalsLocked() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.db != nil {
+		_ = st.hydratePrometheusTotalsFromDB(st.db)
+	}
+}
+
+func (st *StateStore) hydratePrometheusTotalsFromDB(qDB *sql.DB) bool {
+	if qDB == nil {
+		return false
+	}
+	turnsMap := make(map[string]int)
+	tokensMap := make(map[string]int64)
+	convCounters := make(map[string]promConvHighWater)
+	hasRows := false
+	rows, err := qDB.Query(promTurnsAggregateSQL)
 	if err != nil {
-		return nil, nil, 0, 0, false
+		return false
 	}
 	for rows.Next() {
 		var m, mode, stop, src string
@@ -2927,104 +4938,231 @@ GROUP BY model_id, mode, stop_reason, usage_source
 		var sumIn, sumCr, sumOut, sumTh int64
 		if rows.Scan(&m, &mode, &stop, &src, &cnt, &sumIn, &sumCr, &sumOut, &sumTh) == nil {
 			hasRows = true
-			if m == "" {
-				m = DefaultModelID
-			}
-			if src == "" {
-				src = "estimate"
-			}
-			em := promQuote(m)
-			tk := fmt.Sprintf(`model=%s,mode=%s,stop_reason=%s,usage_source=%s`, em, promQuote(mode), promQuote(stop), promQuote(src))
-			turnsMap[tk] += cnt
-			tokensMap[fmt.Sprintf(`model=%s,kind="input"`, em)] += sumIn
-			tokensMap[fmt.Sprintf(`model=%s,kind="cached"`, em)] += sumCr
-			tokensMap[fmt.Sprintf(`model=%s,kind="output"`, em)] += sumOut
-			tokensMap[fmt.Sprintf(`model=%s,kind="thinking"`, em)] += sumTh
+			addPromTurnMetrics(turnsMap, tokensMap, m, mode, stop, src, cnt, sumIn, sumCr, sumOut, sumTh)
 		}
 	}
 	_ = rows.Close()
 
 	var compTot, reuseTot int
-	_ = rDB.QueryRow(`
-SELECT COALESCE(SUM(MAX(c.compaction_rollovers, COALESCE(h.compaction_rollovers, 0))), 0),
-       COALESCE(SUM(MAX(c.session_reuses, COALESCE(h.session_reuses, 0))), 0)
-FROM conversations c
-LEFT JOIN conversation_hot h ON h.conv_key = c.conv_key AND h.agy_session_id = c.agy_session_id
-`).Scan(&compTot, &reuseTot)
+	if cRows, cErr := qDB.Query(promConvCountersSQL); cErr == nil {
+		for cRows.Next() {
+			var ck string
+			var rolls, reuses int
+			if cRows.Scan(&ck, &rolls, &reuses) == nil {
+				if rolls > 0 || reuses > 0 {
+					compTot += rolls
+					reuseTot += reuses
+					convCounters[ck] = promConvHighWater{compactions: rolls, reuses: reuses}
+				}
+			}
+		}
+		_ = cRows.Close()
+	}
+	if compTot > 0 || reuseTot > 0 {
+		hasRows = true
+	}
 
-	st.promCacheVer = curVer
+	st.promDBQueries.Add(1)
+	st.promMu.Lock()
 	st.promTurns = turnsMap
 	st.promTokens = tokensMap
+	st.promConvCounters = convCounters
 	st.promCompactions = compTot
 	st.promReuses = reuseTot
 	st.promHasRows = hasRows
-	return clonePromIntMap(turnsMap), clonePromInt64Map(tokensMap), compTot, reuseTot, hasRows
+	st.promHydrated = true
+	st.promMu.Unlock()
+	return true
+}
+
+func (st *StateStore) recordPromTurn(entry TurnHistoryEntry, inTok, crTok, outTok int, src string) {
+	st.promMu.Lock()
+	defer st.promMu.Unlock()
+	if !st.promHydrated {
+		return
+	}
+	if st.promTurns == nil {
+		st.promTurns = make(map[string]int)
+	}
+	if st.promTokens == nil {
+		st.promTokens = make(map[string]int64)
+	}
+	addPromTurnMetrics(
+		st.promTurns, st.promTokens,
+		entry.Model, entry.Mode, entry.StopReason, src,
+		1, int64(inTok), int64(crTok), int64(outTok), int64(entry.ThinkingTokens),
+	)
+	st.promHasRows = true
+}
+
+func (st *StateStore) recordPromConvCounters(convKey string, rollovers, reuses int) {
+	if convKey == "" || (rollovers <= 0 && reuses <= 0) {
+		return
+	}
+	st.promMu.Lock()
+	defer st.promMu.Unlock()
+	if !st.promHydrated {
+		return
+	}
+	hw := st.promConvCounters[convKey]
+	changed := false
+	if rollovers > hw.compactions {
+		st.promCompactions += rollovers - hw.compactions
+		hw.compactions = rollovers
+		changed = true
+	}
+	if reuses > hw.reuses {
+		st.promReuses += reuses - hw.reuses
+		hw.reuses = reuses
+		changed = true
+	}
+	if changed {
+		if st.promConvCounters == nil {
+			st.promConvCounters = make(map[string]promConvHighWater)
+		}
+		st.promConvCounters[convKey] = hw
+		st.promHasRows = true
+	}
+}
+
+func (st *StateStore) queryPrometheusTotals() (turnsByKey map[string]int, tokensByModelKind map[string]int64, compactions int, reuses int, ok bool) {
+	if st == nil || !st.ready.Load() || primaryAccountDisabled() {
+		return nil, nil, 0, 0, false
+	}
+	st.promMu.Lock()
+	if st.promHydrated {
+		turns := clonePromIntMap(st.promTurns)
+		tokens := clonePromInt64Map(st.promTokens)
+		comp := st.promCompactions
+		reuse := st.promReuses
+		st.promMu.Unlock()
+		return turns, tokens, comp, reuse, true
+	}
+	st.promMu.Unlock()
+
+	// Lazy one-time hydration when primary was disabled at boot and later enabled.
+	// Lock order strictly follows st.mu -> st.promMu to serialize against concurrent writers.
+	st.mu.Lock()
+	if st.db == nil {
+		st.mu.Unlock()
+		return nil, nil, 0, 0, false
+	}
+	st.promMu.Lock()
+	if st.promHydrated {
+		turns := clonePromIntMap(st.promTurns)
+		tokens := clonePromInt64Map(st.promTokens)
+		comp := st.promCompactions
+		reuse := st.promReuses
+		st.promMu.Unlock()
+		st.mu.Unlock()
+		return turns, tokens, comp, reuse, true
+	}
+	st.promMu.Unlock()
+	okHydrate := st.hydratePrometheusTotalsFromDB(st.db)
+	st.mu.Unlock()
+	if !okHydrate {
+		return nil, nil, 0, 0, false
+	}
+	st.promMu.Lock()
+	turns := clonePromIntMap(st.promTurns)
+	tokens := clonePromInt64Map(st.promTokens)
+	comp := st.promCompactions
+	reuse := st.promReuses
+	hydrated := st.promHydrated
+	st.promMu.Unlock()
+	return turns, tokens, comp, reuse, hydrated
+}
+
+func collectPrometheusSessionGauges(gs *GatewayServer) PrometheusSessionGauges {
+	if gs == nil {
+		return PrometheusSessionGauges{}
+	}
+	if prometheusSessionGaugesHook != nil {
+		return prometheusSessionGaugesHook(gs)
+	}
+	if p, ok := any(gs).(prometheusSessionGaugeProvider); ok {
+		return p.AtomicSessionGauges()
+	}
+	gs.mu.RLock()
+	snap := make([]*AcpProjectSession, 0, len(gs.sessions))
+	for _, s := range gs.sessions {
+		if s != nil {
+			snap = append(snap, s)
+		}
+	}
+	gs.mu.RUnlock()
+	var g PrometheusSessionGauges
+	for _, s := range snap {
+		s.mu.Lock()
+		if s.SessionID != "" {
+			g.LiveWorkers++
+		} else if s.HibernatedSessionID != "" {
+			g.HibernatedSessions++
+		}
+		g.ParkedCalls += len(s.ParkedCalls)
+		if s.capacityFallbackSid != "" && s.capacityFallbackSid == s.SessionID && s.capacityFallbackTier != "" {
+			g.CapacityFallbackActive++
+		}
+		s.mu.Unlock()
+	}
+	return g
 }
 
 func RenderPrometheusMetrics(gs *GatewayServer) string {
 	var b strings.Builder
-	liveWorkers := 0
-	hibernatedSessions := 0
 	promptsInFlight := promptsInFlightCount()
-	parkedCalls := 0
-	capacityFallbackActive := 0
 	var compactionsTotal int
 	var reusesTotal int
 	turnsByKey := make(map[string]int)
 	tokensByModelKind := make(map[string]int64)
 
-	persistedTurns, persistedTokens, persistedComp, persistedReuses, hasPersisted := GlobalStore.queryPrometheusTotals()
-	if hasPersisted {
-		turnsByKey = persistedTurns
-		tokensByModelKind = persistedTokens
-		compactionsTotal = persistedComp
-		reusesTotal = persistedReuses
+	skipLocalPromDB := primaryAccountDisabled()
+	hasPersisted := skipLocalPromDB
+	if !skipLocalPromDB {
+		persistedTurns, persistedTokens, persistedComp, persistedReuses, okPersisted := GlobalStore.queryPrometheusTotals()
+		if okPersisted {
+			hasPersisted = true
+			turnsByKey = persistedTurns
+			tokensByModelKind = persistedTokens
+			compactionsTotal = persistedComp
+			reusesTotal = persistedReuses
+		}
 	}
 
-	if gs != nil {
+	gauges := collectPrometheusSessionGauges(gs)
+	if !hasPersisted && gs != nil {
 		gs.mu.RLock()
+		snap := make([]*AcpProjectSession, 0, len(gs.sessions))
 		for _, s := range gs.sessions {
+			if s != nil {
+				snap = append(snap, s)
+			}
+		}
+		gs.mu.RUnlock()
+		for _, s := range snap {
 			s.mu.Lock()
-			if s.SessionID != "" {
-				liveWorkers++
-			} else if s.HibernatedSessionID != "" {
-				hibernatedSessions++
-			}
-			parkedCalls += len(s.ParkedCalls)
-			if s.capacityFallbackSid != "" && s.capacityFallbackSid == s.SessionID && s.capacityFallbackTier != "" {
-				capacityFallbackActive++
-			}
-			if !hasPersisted {
-				compactionsTotal += s.CompactionRollovers
-				reusesTotal += s.SessionReuses
-				for _, t := range s.TurnHistory {
-					src := "estimate"
-					inT, crT, outT := 0, 0, 0
-					if t.Usage != nil {
-						inT = t.Usage.InputTokens
-						crT = t.Usage.CachedReadTokens
-						outT = t.Usage.OutputTokens
-						if t.Usage.UsageSource != "" {
-							src = t.Usage.UsageSource
-						}
+			compactionsTotal += s.CompactionRollovers
+			reusesTotal += s.SessionReuses
+			for _, t := range s.TurnHistory {
+				src := "estimate"
+				inT, crT, outT := 0, 0, 0
+				if t.Usage != nil {
+					inT = t.Usage.InputTokens
+					crT = t.Usage.CachedReadTokens
+					outT = t.Usage.OutputTokens
+					if t.Usage.UsageSource != "" {
+						src = t.Usage.UsageSource
 					}
-					m := t.Model
-					if m == "" {
-						m = DefaultModelID
-					}
-					em := promQuote(m)
-					tk := fmt.Sprintf(`model=%s,mode=%s,stop_reason=%s,usage_source=%s`, em, promQuote(t.Mode), promQuote(t.StopReason), promQuote(src))
-					turnsByKey[tk]++
-					tokensByModelKind[fmt.Sprintf(`model=%s,kind="input"`, em)] += int64(inT)
-					tokensByModelKind[fmt.Sprintf(`model=%s,kind="cached"`, em)] += int64(crT)
-					tokensByModelKind[fmt.Sprintf(`model=%s,kind="output"`, em)] += int64(outT)
-					tokensByModelKind[fmt.Sprintf(`model=%s,kind="thinking"`, em)] += int64(t.ThinkingTokens)
 				}
+				addPromTurnMetrics(turnsByKey, tokensByModelKind, t.Model, t.Mode, t.StopReason, src, 1, int64(inT), int64(crT), int64(outT), int64(t.ThinkingTokens))
 			}
 			s.mu.Unlock()
 		}
-		gs.mu.RUnlock()
 	}
+	liveWorkers := gauges.LiveWorkers
+	hibernatedSessions := gauges.HibernatedSessions
+	parkedCalls := gauges.ParkedCalls
+	capacityFallbackActive := gauges.CapacityFallbackActive
 
 	var reqTotal int64
 	if gs != nil {
@@ -3197,7 +5335,7 @@ func RenderPrometheusMetrics(gs *GatewayServer) string {
 		for _, a := range accs {
 			b.WriteString(fmt.Sprintf("agy_account_failovers_total{account=%q} %d\n", a.ID, hvs[a.ID].FailoverOutCount))
 		}
-		renderFederatedChildMetrics(&b, gs, accs)
+		renderFederatedChildMetrics(&b, accs, gauges)
 	}
 	return b.String()
 }
@@ -3219,31 +5357,22 @@ var (
 	fedMetricsTTL      = 5 * time.Second
 )
 
-func scrapeChildWorkerHealthSnap(peer gwcfg.DashboardPeerConfig, fallbackKey string) federatedChildMetricSnap {
-	base := strings.TrimRight(strings.TrimSpace(peer.BaseURL), "/")
-	if base == "" {
-		return federatedChildMetricSnap{}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
+func fetchChildMetricEndpoint(ctx context.Context, url, key string) (snap federatedChildMetricSnap, statusCode int, ok bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return federatedChildMetricSnap{}
-	}
-	key := strings.TrimSpace(peer.APIKey)
-	if key == "" {
-		key = fallbackKey
+		return federatedChildMetricSnap{}, 0, false
 	}
 	if key != "" {
 		req.Header.Set("x-api-key", key)
 	}
 	resp, err := peerHTTPClient.Do(req)
 	if err != nil {
-		return federatedChildMetricSnap{}
+		return federatedChildMetricSnap{}, 0, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return federatedChildMetricSnap{}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return federatedChildMetricSnap{}, resp.StatusCode, false
 	}
 	var raw struct {
 		LiveWorkers             int `json:"liveWorkers"`
@@ -3254,7 +5383,7 @@ func scrapeChildWorkerHealthSnap(peer gwcfg.DashboardPeerConfig, fallbackKey str
 		ParkedCalls             int `json:"parkedCalls"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&raw); err != nil {
-		return federatedChildMetricSnap{}
+		return federatedChildMetricSnap{}, resp.StatusCode, false
 	}
 	hib := raw.HibernatedSessions
 	if hib == 0 && raw.HibernatedSessionsCount > 0 {
@@ -3267,133 +5396,191 @@ func scrapeChildWorkerHealthSnap(peer gwcfg.DashboardPeerConfig, fallbackKey str
 		hibernated:    hib,
 		promptsFlight: raw.PromptsInFlight,
 		parkedCalls:   raw.ParkedCalls,
-	}
+	}, resp.StatusCode, true
 }
 
-func renderFederatedChildMetrics(b *strings.Builder, gs *GatewayServer, accs []AccountProfile) {
+func scrapeChildWorkerHealthSnap(peer gwcfg.DashboardPeerConfig, fallbackKey string) federatedChildMetricSnap {
+	base := strings.TrimRight(strings.TrimSpace(peer.BaseURL), "/")
+	if base == "" {
+		return federatedChildMetricSnap{}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	key := strings.TrimSpace(peer.APIKey)
+	if key == "" {
+		key = fallbackKey
+	}
+	// Prefer lightweight /api/internal/metrics-lite; fall back to /health if the peer does not expose it yet.
+	snap, status, ok := fetchChildMetricEndpoint(ctx, base+"/api/internal/metrics-lite", key)
+	if ok {
+		return snap
+	}
+	if status == http.StatusNotFound || status == http.StatusMethodNotAllowed {
+		if fallbackSnap, _, okFallback := fetchChildMetricEndpoint(ctx, base+"/health", key); okFallback {
+			return fallbackSnap
+		}
+	}
+	return federatedChildMetricSnap{}
+}
+
+func refreshFederatedChildMetricsSnapshot(accs []AccountProfile) map[string]federatedChildMetricSnap {
+	peers, _ := GlobalAccountManager.ManagedPeersForDashboard()
+	peerByID := make(map[string]gwcfg.DashboardPeerConfig, len(peers))
+	for _, p := range peers {
+		peerByID[p.ID] = p
+	}
+	fallbackKey := defaultPeerAPIKey(gwcfg.Current())
+	next := make(map[string]federatedChildMetricSnap, len(accs))
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, a := range accs {
+		if a.Primary {
+			continue
+		}
+		p, ok := peerByID[a.ID]
+		if !ok {
+			mu.Lock()
+			next[a.ID] = federatedChildMetricSnap{up: 0, maxWorkers: a.MaxLiveWorkers}
+			mu.Unlock()
+			continue
+		}
+		wg.Add(1)
+		go func(id string, peer gwcfg.DashboardPeerConfig, maxW int) {
+			defer wg.Done()
+			s := scrapeChildWorkerHealthSnap(peer, fallbackKey)
+			if s.maxWorkers <= 0 {
+				s.maxWorkers = maxW
+			}
+			mu.Lock()
+			next[id] = s
+			mu.Unlock()
+		}(a.ID, p, a.MaxLiveWorkers)
+	}
+	wg.Wait()
+	return next
+}
+
+func renderFederatedChildMetrics(b *strings.Builder, accs []AccountProfile, primaryGauges PrometheusSessionGauges) {
 	if b == nil || len(accs) == 0 || GlobalAccountManager == nil {
 		return
 	}
-	now := time.Now()
-	fedMetricsMu.Lock()
-	cached := fedMetricsCache
-	fresh := cached != nil && now.Sub(fedMetricsAt) < fedMetricsTTL
-	var waitCh chan struct{}
-	doRefresh := false
-	if !fresh {
-		if fedMetricsInflight != nil {
-			waitCh = fedMetricsInflight
-		} else {
-			fedMetricsInflight = make(chan struct{})
-			doRefresh = true
+	hasChildren := false
+	for _, a := range accs {
+		if !a.Primary {
+			hasChildren = true
+			break
 		}
 	}
-	fedMetricsMu.Unlock()
 
-	if waitCh != nil {
-		<-waitCh
+	var cached map[string]federatedChildMetricSnap
+	if hasChildren {
+		now := time.Now()
 		fedMetricsMu.Lock()
 		cached = fedMetricsCache
+		fresh := cached != nil && now.Sub(fedMetricsAt) < fedMetricsTTL
+		var waitCh chan struct{}
+		doSyncRefresh := false
+		doAsyncRefresh := false
+		if !fresh {
+			if cached != nil {
+				// Stale-while-revalidate: serve cached child gauges immediately and refresh asynchronously.
+				if fedMetricsInflight == nil {
+					fedMetricsInflight = make(chan struct{})
+					doAsyncRefresh = true
+				}
+			} else if fedMetricsInflight != nil {
+				waitCh = fedMetricsInflight
+			} else {
+				fedMetricsInflight = make(chan struct{})
+				doSyncRefresh = true
+			}
+		}
 		fedMetricsMu.Unlock()
-	} else if doRefresh {
-		defer func() {
+
+		if doAsyncRefresh {
+			accsCopy := append([]AccountProfile(nil), accs...)
+			go func() {
+				defer func() {
+					fedMetricsMu.Lock()
+					ch := fedMetricsInflight
+					fedMetricsInflight = nil
+					fedMetricsMu.Unlock()
+					if ch != nil {
+						close(ch)
+					}
+				}()
+				next := refreshFederatedChildMetricsSnapshot(accsCopy)
+				fedMetricsMu.Lock()
+				fedMetricsCache = next
+				fedMetricsAt = time.Now()
+				fedMetricsMu.Unlock()
+			}()
+		} else if waitCh != nil {
+			<-waitCh
 			fedMetricsMu.Lock()
-			ch := fedMetricsInflight
-			fedMetricsInflight = nil
+			cached = fedMetricsCache
 			fedMetricsMu.Unlock()
-			if ch != nil {
-				close(ch)
-			}
-		}()
-		peers, _ := GlobalAccountManager.ManagedPeersForDashboard()
-		peerByID := make(map[string]gwcfg.DashboardPeerConfig, len(peers))
-		for _, p := range peers {
-			peerByID[p.ID] = p
-		}
-		fallbackKey := defaultPeerAPIKey(gwcfg.Current())
-		next := make(map[string]federatedChildMetricSnap, len(accs))
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-		for _, a := range accs {
-			if a.Primary {
-				if gs != nil {
-					st := gs.GetStats()
-					snap := federatedChildMetricSnap{
-						up:            1,
-						maxWorkers:    effectiveMaxLiveWorkers(),
-						promptsFlight: promptsInFlightCount(),
-					}
-					if v, ok := st["liveWorkers"].(int); ok {
-						snap.liveWorkers = v
-					}
-					if v, ok := st["hibernatedSessions"].(int); ok {
-						snap.hibernated = v
-					} else if v, ok := st["hibernatedSessionsCount"].(int); ok {
-						snap.hibernated = v
-					}
-					if v, ok := st["parkedCalls"].(int); ok {
-						snap.parkedCalls = v
-					}
-					mu.Lock()
-					next[a.ID] = snap
-					mu.Unlock()
-				} else {
-					mu.Lock()
-					next[a.ID] = federatedChildMetricSnap{up: 1, maxWorkers: effectiveMaxLiveWorkers()}
-					mu.Unlock()
+		} else if doSyncRefresh {
+			defer func() {
+				fedMetricsMu.Lock()
+				ch := fedMetricsInflight
+				fedMetricsInflight = nil
+				fedMetricsMu.Unlock()
+				if ch != nil {
+					close(ch)
 				}
-				continue
-			}
-			p, ok := peerByID[a.ID]
-			if !ok {
-				mu.Lock()
-				next[a.ID] = federatedChildMetricSnap{up: 0, maxWorkers: a.MaxLiveWorkers}
-				mu.Unlock()
-				continue
-			}
-			wg.Add(1)
-			go func(id string, peer gwcfg.DashboardPeerConfig, maxW int) {
-				defer wg.Done()
-				s := scrapeChildWorkerHealthSnap(peer, fallbackKey)
-				if s.maxWorkers <= 0 {
-					s.maxWorkers = maxW
-				}
-				mu.Lock()
-				next[id] = s
-				mu.Unlock()
-			}(a.ID, p, a.MaxLiveWorkers)
+			}()
+			next := refreshFederatedChildMetricsSnapshot(accs)
+			fedMetricsMu.Lock()
+			fedMetricsCache = next
+			fedMetricsAt = time.Now()
+			cached = next
+			fedMetricsMu.Unlock()
 		}
-		wg.Wait()
-		fedMetricsMu.Lock()
-		fedMetricsCache = next
-		fedMetricsAt = time.Now()
-		cached = next
-		fedMetricsMu.Unlock()
+	}
+
+	snapFor := func(a AccountProfile) federatedChildMetricSnap {
+		if a.Primary {
+			return federatedChildMetricSnap{
+				up:            1,
+				liveWorkers:   primaryGauges.LiveWorkers,
+				maxWorkers:    effectiveMaxLiveWorkers(),
+				hibernated:    primaryGauges.HibernatedSessions,
+				promptsFlight: promptsInFlightCount(),
+				parkedCalls:   primaryGauges.ParkedCalls,
+			}
+		}
+		if cached != nil {
+			if s, ok := cached[a.ID]; ok {
+				return s
+			}
+		}
+		return federatedChildMetricSnap{up: 0, maxWorkers: a.MaxLiveWorkers}
 	}
 
 	b.WriteString("# HELP agy_account_worker_up Whether the account worker is reachable (1=up, 0=down).\n# TYPE agy_account_worker_up gauge\n")
 	for _, a := range accs {
-		fmt.Fprintf(b, "agy_account_worker_up{account=%q} %d\n", a.ID, cached[a.ID].up)
+		fmt.Fprintf(b, "agy_account_worker_up{account=%q} %d\n", a.ID, snapFor(a).up)
 	}
 	b.WriteString("# HELP agy_account_live_workers Current live ACP workers per account.\n# TYPE agy_account_live_workers gauge\n")
 	for _, a := range accs {
-		fmt.Fprintf(b, "agy_account_live_workers{account=%q} %d\n", a.ID, cached[a.ID].liveWorkers)
+		fmt.Fprintf(b, "agy_account_live_workers{account=%q} %d\n", a.ID, snapFor(a).liveWorkers)
 	}
 	b.WriteString("# HELP agy_account_max_live_workers Configured max live ACP workers per account.\n# TYPE agy_account_max_live_workers gauge\n")
 	for _, a := range accs {
-		fmt.Fprintf(b, "agy_account_max_live_workers{account=%q} %d\n", a.ID, cached[a.ID].maxWorkers)
+		fmt.Fprintf(b, "agy_account_max_live_workers{account=%q} %d\n", a.ID, snapFor(a).maxWorkers)
 	}
 	b.WriteString("# HELP agy_account_hibernated_sessions Hibernated sessions per account.\n# TYPE agy_account_hibernated_sessions gauge\n")
 	for _, a := range accs {
-		fmt.Fprintf(b, "agy_account_hibernated_sessions{account=%q} %d\n", a.ID, cached[a.ID].hibernated)
+		fmt.Fprintf(b, "agy_account_hibernated_sessions{account=%q} %d\n", a.ID, snapFor(a).hibernated)
 	}
 	b.WriteString("# HELP agy_account_prompts_inflight Prompts holding promptSem per account.\n# TYPE agy_account_prompts_inflight gauge\n")
 	for _, a := range accs {
-		fmt.Fprintf(b, "agy_account_prompts_inflight{account=%q} %d\n", a.ID, cached[a.ID].promptsFlight)
+		fmt.Fprintf(b, "agy_account_prompts_inflight{account=%q} %d\n", a.ID, snapFor(a).promptsFlight)
 	}
 	b.WriteString("# HELP agy_account_parked_calls Parked MCP tool calls per account.\n# TYPE agy_account_parked_calls gauge\n")
 	for _, a := range accs {
-		fmt.Fprintf(b, "agy_account_parked_calls{account=%q} %d\n", a.ID, cached[a.ID].parkedCalls)
+		fmt.Fprintf(b, "agy_account_parked_calls{account=%q} %d\n", a.ID, snapFor(a).parkedCalls)
 	}
 }
 
@@ -3404,21 +5591,55 @@ func (st *StateStore) backfillClientAndTimingLocked() {
 		return
 	}
 	type convSeed struct {
-		convKey, sysText, initTools, curTools, proto string
+		convKey, sysText, sysCAS, initTools, initCAS, curTools, curCAS, proto string
 	}
 	var pending []convSeed
 	if rows, err := st.db.Query(`
-SELECT conv_key, system_text, init_tools_json, cur_tools_json, protocol
+SELECT conv_key, system_text, system_text_cas, init_tools_json, init_tools_cas, cur_tools_json, cur_tools_cas, protocol
 FROM conversations
 WHERE client_id = '' OR client_label = '' OR (client_id = 'dsh' AND init_tools_json LIKE '%exec_command%' AND init_tools_json LIKE '%write_stdin%')
 `); err == nil {
 		for rows.Next() {
 			var c convSeed
-			if rows.Scan(&c.convKey, &c.sysText, &c.initTools, &c.curTools, &c.proto) == nil {
+			if rows.Scan(&c.convKey, &c.sysText, &c.sysCAS, &c.initTools, &c.initCAS, &c.curTools, &c.curCAS, &c.proto) == nil {
 				pending = append(pending, c)
 			}
 		}
 		_ = rows.Close()
+	}
+	if len(pending) > 0 {
+		var casHashes []string
+		for _, c := range pending {
+			if c.sysCAS != "" {
+				casHashes = append(casHashes, c.sysCAS)
+			}
+			if c.initCAS != "" {
+				casHashes = append(casHashes, c.initCAS)
+			}
+			if c.curCAS != "" {
+				casHashes = append(casHashes, c.curCAS)
+			}
+		}
+		if len(casHashes) > 0 {
+			resolved := st.fetchBlobCASBatch(st.db, casHashes)
+			for i := range pending {
+				if pending[i].sysCAS != "" {
+					if v, ok := resolved[pending[i].sysCAS]; ok {
+						pending[i].sysText = v
+					}
+				}
+				if pending[i].initCAS != "" {
+					if v, ok := resolved[pending[i].initCAS]; ok {
+						pending[i].initTools = v
+					}
+				}
+				if pending[i].curCAS != "" {
+					if v, ok := resolved[pending[i].curCAS]; ok {
+						pending[i].curTools = v
+					}
+				}
+			}
+		}
 	}
 	for _, c := range pending {
 		ci := InferHistoricalClientIdentity(c.convKey, c.sysText, c.initTools, c.curTools)
@@ -3528,7 +5749,7 @@ func sqlInPlaceholders(n int) string {
 }
 
 // QueryTurnCacheMissIndexForSessions scopes cache-miss lookup to the given session IDs via
-// idx_turns_sid and caches the result keyed by Store.Version().
+// idx_turns_sid and caches the result keyed by Store.TurnsVersion().
 func (st *StateStore) QueryTurnCacheMissIndexForSessions(sids []string) (byStep map[TurnMissKey]string, byFirstSession map[string]string) {
 	byStep = map[TurnMissKey]string{}
 	byFirstSession = map[string]string{}
@@ -3536,7 +5757,7 @@ func (st *StateStore) QueryTurnCacheMissIndexForSessions(sids []string) (byStep 
 	if len(unique) == 0 {
 		return byStep, byFirstSession
 	}
-	curVer := st.version.Load()
+	curVer := st.TurnsVersion()
 	st.tailCacheMu.Lock()
 	if st.tailMissVer == curVer && st.tailMissKey == cacheKey && st.tailMissByStep != nil {
 		for k, v := range st.tailMissByStep {
@@ -3606,7 +5827,7 @@ LIMIT 500
 		cpFirst[k] = v
 	}
 	st.tailCacheMu.Lock()
-	if st.version.Load() == curVer {
+	if st.TurnsVersion() == curVer {
 		st.tailMissVer = curVer
 		st.tailMissKey = cacheKey
 		st.tailMissByStep = cpStep
@@ -3617,7 +5838,7 @@ LIMIT 500
 }
 
 // LookupSessionClientMapForSessions resolves client attribution strictly for the supplied session IDs
-// using idx_turns_sid / idx_conv_sid with a Store.Version()-keyed cache.
+// using idx_turns_sid / idx_conv_sid with a (ConvVersion + TurnsVersion)-keyed cache.
 func (st *StateStore) LookupSessionClientMapForSessions(sids []string) map[string]SessionClientMeta {
 	out := make(map[string]SessionClientMeta)
 	unique, cacheKey := normalizeSessionIDFilter(sids)
@@ -3625,7 +5846,7 @@ func (st *StateStore) LookupSessionClientMapForSessions(sids []string) map[strin
 		return out
 	}
 	st.Flush()
-	curVer := st.version.Load()
+	curVer := st.ConvVersion() + st.TurnsVersion()
 	st.tailCacheMu.Lock()
 	if st.tailClientVer == curVer && st.tailClientKey == cacheKey && st.tailClientMap != nil {
 		for k, v := range st.tailClientMap {
@@ -3691,7 +5912,7 @@ WHERE c.agy_session_id IN (`+ph+`) AND (c.client_id != '' OR c.client_label != '
 		cp[k] = v
 	}
 	st.tailCacheMu.Lock()
-	if st.version.Load() == curVer {
+	if st.ConvVersion()+st.TurnsVersion() == curVer {
 		st.tailClientVer = curVer
 		st.tailClientKey = cacheKey
 		st.tailClientMap = cp

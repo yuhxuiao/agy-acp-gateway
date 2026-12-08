@@ -599,6 +599,7 @@ func TestCapacityFallbackPrometheusMetrics(t *testing.T) {
 	gs.sessions[sHibFallback.ConvKey] = sHibFallback
 	gs.sessions[sLiveNormal.ConvKey] = sLiveNormal
 	gs.mu.Unlock()
+	gs.reconcileSessionGauges()
 
 	prom := RenderPrometheusMetrics(gs)
 

@@ -27,46 +27,74 @@ const (
 )
 
 type pdfCMap struct {
-	byHex map[string]string // uppercase hex key (2 or 4 hex chars) -> UTF-8 string
-	lens  []int             // distinct byte lengths present (sorted descending: e.g. 2, 1)
+	byCode [5]map[uint32]string // indexed by code byte length (1..4) -> UTF-8 string
+	total  int                  // total entries across all byte lengths (<= maxPDFCMapTotalEntries)
+	lens   []int                // distinct byte lengths present (sorted descending: e.g. 2, 1)
+}
+
+func bytesToCodeUint32(b []byte) uint32 {
+	var v uint32
+	for _, x := range b {
+		v = (v << 8) | uint32(x)
+	}
+	return v
+}
+
+func (cm *pdfCMap) entryCount() int {
+	if cm == nil {
+		return 0
+	}
+	return cm.total
+}
+
+func (cm *pdfCMap) addCode(width int, code uint32, dst string) bool {
+	if width < 1 || width > 4 || dst == "" {
+		return false
+	}
+	m := cm.byCode[width]
+	if m != nil {
+		if _, exists := m[code]; exists {
+			m[code] = dst
+			return true
+		}
+	}
+	if cm.total >= maxPDFCMapTotalEntries {
+		return false
+	}
+	if m == nil {
+		m = make(map[uint32]string)
+		cm.byCode[width] = m
+	}
+	m[code] = dst
+	cm.total++
+	return true
 }
 
 func (cm *pdfCMap) add(src []byte, dst string) bool {
 	if len(src) == 0 || len(src) > 4 || dst == "" {
 		return false
 	}
-	if cm.byHex == nil {
-		cm.byHex = make(map[string]string)
-	}
-	if len(cm.byHex) >= maxPDFCMapTotalEntries {
-		return false
-	}
-	k := strings.ToUpper(hex.EncodeToString(src))
-	cm.byHex[k] = dst
-	return true
+	return cm.addCode(len(src), bytesToCodeUint32(src), dst)
 }
 
 func (cm *pdfCMap) finalize() {
-	if cm == nil || len(cm.byHex) == 0 {
+	if cm == nil || cm.total == 0 {
 		return
-	}
-	hasLen := map[int]bool{}
-	for k := range cm.byHex {
-		hasLen[len(k)/2] = true
 	}
 	cm.lens = cm.lens[:0]
 	for l := 4; l >= 1; l-- {
-		if hasLen[l] {
+		if len(cm.byCode[l]) > 0 {
 			cm.lens = append(cm.lens, l)
 		}
 	}
 }
 
 func (cm *pdfCMap) decode(raw []byte) (string, bool) {
-	if cm == nil || len(cm.byHex) == 0 || len(raw) == 0 {
+	if cm == nil || cm.total == 0 || len(raw) == 0 {
 		return "", false
 	}
 	var sb strings.Builder
+	sb.Grow(len(raw))
 	matched := 0
 	for i := 0; i < len(raw); {
 		found := false
@@ -74,8 +102,8 @@ func (cm *pdfCMap) decode(raw []byte) (string, bool) {
 			if i+l > len(raw) {
 				continue
 			}
-			k := strings.ToUpper(hex.EncodeToString(raw[i : i+l]))
-			if mapped, ok := cm.byHex[k]; ok {
+			code := bytesToCodeUint32(raw[i : i+l])
+			if mapped, ok := cm.byCode[l][code]; ok {
 				sb.WriteString(mapped)
 				i += l
 				matched++
@@ -157,7 +185,7 @@ func parseCMapStream(data []byte) *pdfCMap {
 	if !bytes.Contains(data, []byte("beginbfchar")) && !bytes.Contains(data, []byte("beginbfrange")) {
 		return nil
 	}
-	cm := &pdfCMap{byHex: make(map[string]string)}
+	cm := &pdfCMap{}
 	text := string(data)
 
 	// Parse beginbfchar ... endbfchar blocks.
@@ -221,6 +249,7 @@ func parseCMapStream(data []byte) *pdfCMap {
 			if span > maxPDFCMapRangeEntries {
 				span = maxPDFCMapRangeEntries
 			}
+			srcWidth := len(srcStart)
 			third := toks[i+2]
 			if third == "[" {
 				j := i + 3
@@ -228,7 +257,7 @@ func parseCMapStream(data []byte) *pdfCMap {
 				for j < len(toks) && toks[j] != "]" {
 					if offset < span {
 						if dst, okD := parsePDFHexToken(toks[j]); okD {
-							if !cm.add(bigUintToBytes(startVal+offset, len(srcStart)), decodePDFUTF16BE(dst)) {
+							if !cm.addCode(srcWidth, uint32(startVal+offset), decodePDFUTF16BE(dst)) {
 								break
 							}
 						}
@@ -244,23 +273,27 @@ func parseCMapStream(data []byte) *pdfCMap {
 			}
 			if dstBase, okD := parsePDFHexToken(third); okD && len(dstBase) >= 2 && len(dstBase) <= 4 {
 				baseVal := bytesToBigUint(dstBase)
+				var dstBuf [4]byte
+				dstLen := len(dstBase)
 				for offset := uint64(0); offset < span; offset++ {
-					if !cm.add(
-						bigUintToBytes(startVal+offset, len(srcStart)),
-						decodePDFUTF16BE(bigUintToBytes(baseVal+offset, len(dstBase))),
-					) {
+					v := baseVal + offset
+					for k := dstLen - 1; k >= 0; k-- {
+						dstBuf[k] = byte(v & 0xff)
+						v >>= 8
+					}
+					if !cm.addCode(srcWidth, uint32(startVal+offset), decodePDFUTF16BE(dstBuf[:dstLen])) {
 						break
 					}
 				}
 			}
 			i += 3
-			if len(cm.byHex) >= maxPDFCMapTotalEntries {
+			if cm.total >= maxPDFCMapTotalEntries {
 				break
 			}
 		}
 	}
 
-	if len(cm.byHex) == 0 {
+	if cm.total == 0 {
 		return nil
 	}
 	cm.finalize()
@@ -310,24 +343,37 @@ func mergePDFCMaps(cmaps []*pdfCMap) *pdfCMap {
 	if len(cmaps) == 0 {
 		return nil
 	}
-	merged := &pdfCMap{byHex: make(map[string]string)}
+	merged := &pdfCMap{}
 	for _, cm := range cmaps {
-		if cm == nil {
+		if cm == nil || cm.total == 0 {
 			continue
 		}
-		for k, v := range cm.byHex {
-			if len(merged.byHex) >= maxPDFCMapTotalEntries {
+		for l := 1; l <= 4; l++ {
+			srcMap := cm.byCode[l]
+			if len(srcMap) == 0 {
+				continue
+			}
+			for code, v := range srcMap {
+				if merged.total >= maxPDFCMapTotalEntries {
+					break
+				}
+				if merged.byCode[l] == nil {
+					merged.byCode[l] = make(map[uint32]string, len(srcMap))
+				}
+				if _, exists := merged.byCode[l][code]; !exists {
+					merged.byCode[l][code] = v
+					merged.total++
+				}
+			}
+			if merged.total >= maxPDFCMapTotalEntries {
 				break
 			}
-			if _, exists := merged.byHex[k]; !exists {
-				merged.byHex[k] = v
-			}
 		}
-		if len(merged.byHex) >= maxPDFCMapTotalEntries {
+		if merged.total >= maxPDFCMapTotalEntries {
 			break
 		}
 	}
-	if len(merged.byHex) == 0 {
+	if merged.total == 0 {
 		return nil
 	}
 	merged.finalize()
@@ -874,137 +920,327 @@ func parsePDFHexStringBytes(data []byte, start int) ([]byte, int) {
 	return out, i
 }
 
-func tokenizePDFContent(data []byte) []pdfToken {
-	var toks []pdfToken
-	i := 0
-	n := len(data)
-	totalToks := 0
-	var readToken func(depth int) (pdfToken, bool)
-	readToken = func(depth int) (pdfToken, bool) {
-		if totalToks >= maxPDFContentTokens {
-			return pdfToken{}, false
-		}
-		for i < n {
-			c := data[i]
-			if isPDFWhitespace(c) {
-				i++
-				continue
-			}
-			if c == '%' {
-				for i < n && data[i] != '\n' && data[i] != '\r' {
-					i++
-				}
-				continue
-			}
-			break
-		}
-		if i >= n {
-			return pdfToken{}, false
-		}
-		totalToks++
+// pdfContentLexer is a streaming pull lexer for PDF content streams. Outside BT..ET blocks it
+// jumps directly to the next standalone BT operator via SIMD bytes.Index, avoiding tokenizing
+// large non-text vector graphics streams.
+type pdfContentLexer struct {
+	data      []byte
+	pos       int
+	totalToks int
+}
+
+func newPDFContentLexer(data []byte) *pdfContentLexer {
+	return &pdfContentLexer{data: data}
+}
+
+func isInsidePDFCommentLine(data []byte, limit, pos int) bool {
+	parenDepth := 0
+	for i := pos - 1; i >= limit; i-- {
 		c := data[i]
-		switch {
-		case c == '(':
-			b, next := parsePDFLiteralString(data, i)
-			i = next
-			return pdfToken{kind: pdfTokString, bytes: b}, true
-		case c == ')' || c == '{' || c == '}':
-			i++
-			return pdfToken{kind: pdfTokWord, text: string(c)}, true
-		case c == '<':
-			if i+1 < n && data[i+1] == '<' {
-				i += 2
-				return pdfToken{kind: pdfTokWord, text: "<<"}, true
+		if c == '\n' || c == '\r' {
+			return false
+		}
+		if c == ')' {
+			parenDepth++
+		} else if c == '(' && parenDepth > 0 {
+			parenDepth--
+		} else if c == '%' && parenDepth == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func skipPDFLiteralString(data []byte, start int) int {
+	// start points at '('
+	depth := 1
+	i := start + 1
+	n := len(data)
+	for i < n && depth > 0 {
+		switch data[i] {
+		case '\\':
+			i += 2
+			if i > n {
+				i = n
 			}
-			b, next := parsePDFHexStringBytes(data, i)
-			i = next
-			return pdfToken{kind: pdfTokHexString, bytes: b}, true
-		case c == '>':
-			if i+1 < n && data[i+1] == '>' {
-				i += 2
-				return pdfToken{kind: pdfTokWord, text: ">>"}, true
+			continue
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		i++
+	}
+	return i
+}
+
+func isInCommentNoParens(data []byte, limit, pos int) bool {
+	for i := pos - 1; i >= limit; i-- {
+		c := data[i]
+		if c == '\n' || c == '\r' {
+			return false
+		}
+		if c == '%' {
+			return true
+		}
+	}
+	return false
+}
+
+func (l *pdfContentLexer) skipToNextBT() ([]byte, bool) {
+	startPos := l.pos
+	scanPos := startPos
+	n := len(l.data)
+	for l.pos < n && l.totalToks < maxPDFContentTokens {
+		rel := bytes.Index(l.data[l.pos:], []byte("BT"))
+		if rel < 0 {
+			l.pos = n
+			return nil, false
+		}
+		idx := l.pos + rel
+
+		// Fast-check via SIMD whether any '(' literal string opener precedes idx since scanPos.
+		// When present, advance scanPos across comments and balanced (...) literal strings so
+		// "BT" inside Tagged PDF strings (e.g. /Alt (Diagram: BT antenna layout)) is skipped.
+		skipped := false
+		for scanPos < idx {
+			nextParen := bytes.IndexByte(l.data[scanPos:idx], '(')
+			if nextParen < 0 {
+				break
 			}
-			i++
-			return pdfToken{kind: pdfTokWord, text: ">"}, true
-		case c == '[':
-			i++
-			if depth >= maxPDFArrayDepth {
-				return pdfToken{kind: pdfTokWord, text: "["}, true
-			}
-			var arr []pdfToken
-			for i < n && totalToks < maxPDFContentTokens {
-				for i < n && isPDFWhitespace(data[i]) {
-					i++
+			parenPos := scanPos + nextParen
+			if isInCommentNoParens(l.data, scanPos, parenPos) {
+				eol := parenPos + 1
+				for eol < n && l.data[eol] != '\n' && l.data[eol] != '\r' {
+					eol++
 				}
-				if i >= n {
+				scanPos = eol
+				if scanPos > idx {
+					l.pos = scanPos
+					skipped = true
 					break
 				}
-				if data[i] == ']' {
-					i++
-					break
-				}
-				if data[i] == '%' {
-					for i < n && data[i] != '\n' && data[i] != '\r' {
-						i++
-					}
-					continue
-				}
-				sub, ok := readToken(depth + 1)
+				continue
+			}
+			strEnd := skipPDFLiteralString(l.data, parenPos)
+			scanPos = strEnd
+			if scanPos > idx {
+				l.pos = scanPos
+				skipped = true
+				break
+			}
+		}
+		if skipped {
+			continue
+		}
+
+		if isInCommentNoParens(l.data, scanPos, idx) {
+			eol := idx + 2
+			for eol < n && l.data[eol] != '\n' && l.data[eol] != '\r' {
+				eol++
+			}
+			l.pos = eol
+			scanPos = eol
+			continue
+		}
+
+		beforeOK := idx == 0 || isPDFWhitespace(l.data[idx-1]) ||
+			l.data[idx-1] == ')' || l.data[idx-1] == ']' || l.data[idx-1] == '>' || l.data[idx-1] == '}'
+		afterOK := idx+2 == n || isPDFWhitespace(l.data[idx+2]) || isPDFDelimiter(l.data[idx+2])
+		if beforeOK && afterOK {
+			gap := l.data[startPos:idx]
+			l.pos = idx + 2
+			l.totalToks++
+			return gap, true
+		}
+		l.pos = idx + 2
+		scanPos = idx + 2
+	}
+	return nil, false
+}
+
+func findLastFontNameBeforeBT(gap []byte) string {
+	end := len(gap)
+	for end > 0 {
+		idx := bytes.LastIndex(gap[:end], []byte("Tf"))
+		if idx < 0 {
+			return ""
+		}
+		beforeOK := idx == 0 || isPDFWhitespace(gap[idx-1]) || isPDFDelimiter(gap[idx-1])
+		afterOK := idx+2 == len(gap) || isPDFWhitespace(gap[idx+2]) || isPDFDelimiter(gap[idx+2])
+		if beforeOK && afterOK && !isInsidePDFCommentLine(gap, 0, idx) {
+			winStart := idx - 128
+			if winStart < 0 {
+				winStart = 0
+			}
+			sub := newPDFContentLexer(gap[winStart:idx])
+			var prev2, prev1 pdfToken
+			for {
+				tok, ok := sub.nextToken(0)
 				if !ok {
 					break
 				}
-				arr = append(arr, sub)
+				prev2 = prev1
+				prev1 = tok
 			}
-			return pdfToken{kind: pdfTokArray, arr: arr}, true
-		case c == ']':
-			i++
-			return pdfToken{kind: pdfTokWord, text: "]"}, true
-		case c == '/':
-			i++
-			start := i
-			for i < n && !isPDFWhitespace(data[i]) && !isPDFDelimiter(data[i]) {
-				i++
+			if prev2.kind == pdfTokName && prev1.kind == pdfTokNumber {
+				return prev2.text
 			}
-			return pdfToken{kind: pdfTokName, text: string(data[start:i])}, true
-		case c == '\'' || c == '"':
-			i++
-			return pdfToken{kind: pdfTokWord, text: string(c)}, true
-		default:
-			start := i
-			for i < n && !isPDFWhitespace(data[i]) && !isPDFDelimiter(data[i]) {
-				i++
-			}
-			if i == start {
-				i++
-				return pdfToken{kind: pdfTokWord, text: string(c)}, true
-			}
-			w := string(data[start:i])
-			if f, err := strconv.ParseFloat(w, 64); err == nil {
-				return pdfToken{kind: pdfTokNumber, text: w, num: f}, true
-			}
-			return pdfToken{kind: pdfTokWord, text: w}, true
 		}
+		end = idx
 	}
+	return ""
+}
 
-	for totalToks < maxPDFContentTokens {
-		tok, ok := readToken(0)
-		if !ok {
-			break
-		}
-		toks = append(toks, tok)
+func (l *pdfContentLexer) nextToken(depth int) (pdfToken, bool) {
+	if l.totalToks >= maxPDFContentTokens {
+		return pdfToken{}, false
 	}
-	return toks
+	data := l.data
+	n := len(data)
+	i := l.pos
+	for i < n {
+		c := data[i]
+		if isPDFWhitespace(c) {
+			i++
+			continue
+		}
+		if c == '%' {
+			for i < n && data[i] != '\n' && data[i] != '\r' {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	if i >= n {
+		l.pos = i
+		return pdfToken{}, false
+	}
+	l.totalToks++
+	c := data[i]
+	switch {
+	case c == '(':
+		b, next := parsePDFLiteralString(data, i)
+		l.pos = next
+		return pdfToken{kind: pdfTokString, bytes: b}, true
+	case c == ')' || c == '{' || c == '}':
+		l.pos = i + 1
+		return pdfToken{kind: pdfTokWord}, true
+	case c == '<':
+		if i+1 < n && data[i+1] == '<' {
+			l.pos = i + 2
+			return pdfToken{kind: pdfTokWord}, true
+		}
+		b, next := parsePDFHexStringBytes(data, i)
+		l.pos = next
+		return pdfToken{kind: pdfTokHexString, bytes: b}, true
+	case c == '>':
+		if i+1 < n && data[i+1] == '>' {
+			l.pos = i + 2
+			return pdfToken{kind: pdfTokWord}, true
+		}
+		l.pos = i + 1
+		return pdfToken{kind: pdfTokWord}, true
+	case c == '[':
+		l.pos = i + 1
+		if depth >= maxPDFArrayDepth {
+			return pdfToken{kind: pdfTokWord}, true
+		}
+		var arr []pdfToken
+		for l.pos < n && l.totalToks < maxPDFContentTokens {
+			for l.pos < n && isPDFWhitespace(data[l.pos]) {
+				l.pos++
+			}
+			if l.pos >= n {
+				break
+			}
+			if data[l.pos] == ']' {
+				l.pos++
+				break
+			}
+			if data[l.pos] == '%' {
+				for l.pos < n && data[l.pos] != '\n' && data[l.pos] != '\r' {
+					l.pos++
+				}
+				continue
+			}
+			sub, ok := l.nextToken(depth + 1)
+			if !ok {
+				break
+			}
+			arr = append(arr, sub)
+		}
+		return pdfToken{kind: pdfTokArray, arr: arr}, true
+	case c == ']':
+		l.pos = i + 1
+		return pdfToken{kind: pdfTokWord}, true
+	case c == '/':
+		i++
+		start := i
+		for i < n && !isPDFWhitespace(data[i]) && !isPDFDelimiter(data[i]) {
+			i++
+		}
+		l.pos = i
+		return pdfToken{kind: pdfTokName, text: string(data[start:i])}, true
+	case c == '\'':
+		l.pos = i + 1
+		return pdfToken{kind: pdfTokWord, text: "'"}, true
+	case c == '"':
+		l.pos = i + 1
+		return pdfToken{kind: pdfTokWord, text: "\""}, true
+	default:
+		start := i
+		for i < n && !isPDFWhitespace(data[i]) && !isPDFDelimiter(data[i]) {
+			i++
+		}
+		if i == start {
+			l.pos = i + 1
+			return pdfToken{kind: pdfTokWord}, true
+		}
+		l.pos = i
+		word := data[start:i]
+		b0 := word[0]
+		if (b0 >= '0' && b0 <= '9') || b0 == '-' || b0 == '+' || b0 == '.' {
+			if f, err := strconv.ParseFloat(string(word), 64); err == nil {
+				return pdfToken{kind: pdfTokNumber, num: f}, true
+			}
+		}
+		switch string(word) {
+		case "BT":
+			return pdfToken{kind: pdfTokWord, text: "BT"}, true
+		case "ET":
+			return pdfToken{kind: pdfTokWord, text: "ET"}, true
+		case "Tf":
+			return pdfToken{kind: pdfTokWord, text: "Tf"}, true
+		case "Tj":
+			return pdfToken{kind: pdfTokWord, text: "Tj"}, true
+		case "TJ":
+			return pdfToken{kind: pdfTokWord, text: "TJ"}, true
+		case "T*":
+			return pdfToken{kind: pdfTokWord, text: "T*"}, true
+		case "Td":
+			return pdfToken{kind: pdfTokWord, text: "Td"}, true
+		case "TD":
+			return pdfToken{kind: pdfTokWord, text: "TD"}, true
+		case "Tm":
+			return pdfToken{kind: pdfTokWord, text: "Tm"}, true
+		default:
+			return pdfToken{kind: pdfTokWord}, true
+		}
+	}
 }
 
 func extractTextFromContentStream(content []byte, fontCMapByName map[string]*pdfCMap, fallbackCMap *pdfCMap, sb *strings.Builder, runeCount *int) {
 	if !bytes.Contains(content, []byte("BT")) {
 		return
 	}
-	toks := tokenizePDFContent(content)
+	lexer := newPDFContentLexer(content)
 	inText := false
 	var activeCMap *pdfCMap
-	var stack []pdfToken
+	stack := make([]pdfToken, 0, 16)
 	lastLineEndedWithSpace := true
+	lastEndedWithNewline := true
 
 	appendStr := func(s string) {
 		if s == "" || *runeCount >= maxPDFExtractedRunes {
@@ -1014,26 +1250,22 @@ func extractTextFromContentStream(content []byte, fontCMapByName map[string]*pdf
 			if *runeCount >= maxPDFExtractedRunes {
 				return
 			}
-			if r == 0 {
-				continue
-			}
-			if r == '\r' {
+			if r == 0 || r == '\r' {
 				continue
 			}
 			sb.WriteRune(r)
 			*runeCount++
+			lastEndedWithNewline = (r == '\n')
 			lastLineEndedWithSpace = unicode.IsSpace(r)
 		}
 	}
 
 	emitNewline := func() {
-		if sb.Len() > 0 && *runeCount < maxPDFExtractedRunes {
-			s := sb.String()
-			if len(s) > 0 && s[len(s)-1] != '\n' {
-				sb.WriteByte('\n')
-				*runeCount++
-				lastLineEndedWithSpace = true
-			}
+		if sb.Len() > 0 && !lastEndedWithNewline && *runeCount < maxPDFExtractedRunes {
+			sb.WriteByte('\n')
+			*runeCount++
+			lastEndedWithNewline = true
+			lastLineEndedWithSpace = true
 		}
 	}
 
@@ -1041,6 +1273,7 @@ func extractTextFromContentStream(content []byte, fontCMapByName map[string]*pdf
 		if !lastLineEndedWithSpace && sb.Len() > 0 && *runeCount < maxPDFExtractedRunes {
 			sb.WriteByte(' ')
 			*runeCount++
+			lastEndedWithNewline = false
 			lastLineEndedWithSpace = true
 		}
 	}
@@ -1057,8 +1290,28 @@ func extractTextFromContentStream(content []byte, fontCMapByName map[string]*pdf
 	var lastTmY float64
 	hasTmY := false
 
-	for _, tok := range toks {
-		if *runeCount >= maxPDFExtractedRunes {
+	for *runeCount < maxPDFExtractedRunes {
+		if !inText {
+			gap, ok := lexer.skipToNextBT()
+			if !ok {
+				return
+			}
+			if len(fontCMapByName) > 0 && len(gap) > 0 {
+				if fn := findLastFontNameBeforeBT(gap); fn != "" {
+					if cm, okC := fontCMapByName[fn]; okC {
+						activeCMap = cm
+					} else {
+						activeCMap = nil
+					}
+				}
+			}
+			inText = true
+			hasTmY = false
+			stack = stack[:0]
+			continue
+		}
+		tok, ok := lexer.nextToken(0)
+		if !ok {
 			return
 		}
 		if tok.kind != pdfTokWord {
@@ -1074,9 +1327,7 @@ func extractTextFromContentStream(content []byte, fontCMapByName map[string]*pdf
 			hasTmY = false
 			stack = stack[:0]
 		case "ET":
-			if inText {
-				emitNewline()
-			}
+			emitNewline()
 			inText = false
 			stack = stack[:0]
 		case "Tf":
@@ -1090,12 +1341,12 @@ func extractTextFromContentStream(content []byte, fontCMapByName map[string]*pdf
 			}
 			stack = stack[:0]
 		case "Tj":
-			if inText && len(stack) >= 1 {
+			if len(stack) >= 1 {
 				showStringTok(stack[len(stack)-1])
 			}
 			stack = stack[:0]
 		case "TJ":
-			if inText && len(stack) >= 1 && stack[len(stack)-1].kind == pdfTokArray {
+			if len(stack) >= 1 && stack[len(stack)-1].kind == pdfTokArray {
 				for _, elem := range stack[len(stack)-1].arr {
 					switch elem.kind {
 					case pdfTokString, pdfTokHexString:
@@ -1109,24 +1360,22 @@ func extractTextFromContentStream(content []byte, fontCMapByName map[string]*pdf
 			}
 			stack = stack[:0]
 		case "'":
-			if inText && len(stack) >= 1 {
+			if len(stack) >= 1 {
 				emitNewline()
 				showStringTok(stack[len(stack)-1])
 			}
 			stack = stack[:0]
 		case "\"":
-			if inText && len(stack) >= 1 {
+			if len(stack) >= 1 {
 				emitNewline()
 				showStringTok(stack[len(stack)-1])
 			}
 			stack = stack[:0]
 		case "T*":
-			if inText {
-				emitNewline()
-			}
+			emitNewline()
 			stack = stack[:0]
 		case "Td", "TD":
-			if inText && len(stack) >= 2 {
+			if len(stack) >= 2 {
 				dy := stack[len(stack)-1].num
 				dx := stack[len(stack)-2].num
 				if dy != 0 {
@@ -1137,7 +1386,7 @@ func extractTextFromContentStream(content []byte, fontCMapByName map[string]*pdf
 			}
 			stack = stack[:0]
 		case "Tm":
-			if inText && len(stack) >= 6 {
+			if len(stack) >= 6 {
 				y := stack[len(stack)-1].num
 				if hasTmY && (y-lastTmY > 2 || lastTmY-y > 2) {
 					emitNewline()

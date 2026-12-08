@@ -1238,17 +1238,19 @@ func (m *imageGenManager) generateOne(ctx context.Context, prompt, imageName, as
 	if curOpts == nil || curOpts["model"] != imageGenOuterModel {
 		ackRaw, errM := setAndVerifySessionConfigOptionWithRaw(eng, sid, "model", imageGenOuterModel, configOptionTimeout)
 		if errM != nil {
-			if parseAdvertisedModelCount(rawNew) == 0 && isTransientColdStartModelPinErr("model", imageGenOuterModel, errM) {
+			if !advertisedModelsContain(rawNew, imageGenOuterModel) && isTransientColdStartModelPinErr("model", imageGenOuterModel, errM) {
+				advCount := parseAdvertisedModelCount(rawNew)
 				m.markPoisoned(engGen)
-				LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ws-imagegen ACP engine advertised 0 models and rejected active model %s with -32602; recycling poisoned auxiliary engine", imageGenOuterModel), map[string]any{
-					"sessionId":    sid,
-					"model":        imageGenOuterModel,
-					"thoughtLevel": imageGenOuterTier,
-					"engineGen":    engGen,
-					"auxiliary":    ImageGenAgentName,
-					"error":        errM.Error(),
+				LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ws-imagegen ACP engine advertised %d models (missing %s) and rejected active model %s with -32602; recycling poisoned auxiliary engine", advCount, imageGenOuterModel, imageGenOuterModel), map[string]any{
+					"sessionId":            sid,
+					"model":                imageGenOuterModel,
+					"thoughtLevel":         imageGenOuterTier,
+					"engineGen":            engGen,
+					"advertisedModelCount": advCount,
+					"auxiliary":            ImageGenAgentName,
+					"error":                errM.Error(),
 				})
-				msg := fmt.Sprintf("ws-imagegen ACP engine booted with empty model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); recycling engine, retry shortly", imageGenOuterModel)
+				msg := fmt.Sprintf("ws-imagegen ACP engine booted with empty/partial model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); recycling engine, retry shortly", imageGenOuterModel)
 				return generatedImageResult{}, classifyImageGenError(&emptyModelCacheBootError{
 					ModelID: imageGenOuterModel,
 					Tier:    imageGenOuterTier,
@@ -1455,8 +1457,7 @@ func readGatewayJSONBody(w http.ResponseWriter, r *http.Request) ([]byte, int, s
 	if preRead, ok := preReadBodyFromContext(r); ok {
 		return preRead, 0, ""
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-	raw, err := io.ReadAll(r.Body)
+	raw, err := readBoundedRequestBody(w, r, MaxBodyBytes)
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
 		if errors.As(err, &maxBytesErr) {
@@ -1709,6 +1710,8 @@ func decodeEditImageString(rawStr, fieldPath string) (validatedEditImage, error)
 
 func parseImageEditsMultipart(w http.ResponseWriter, r *http.Request, reqID int64) (validatedImageGenParams, string, []string, int, string) {
 	if _, hasPre := preReadBodyFromContext(r); !hasPre {
+		clearDeadline := beginPostBodyReadDeadline(w)
+		defer clearDeadline()
 		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
 	}
 	defer clearPreReadBody(r)

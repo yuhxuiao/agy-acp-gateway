@@ -320,7 +320,10 @@ func TestRound3Proto03McpToolsListReversibleCodecEncodingAndRoundtrip(t *testing
 	}
 
 	// Simulate gateway restart hydration via SeedFromToolsCatalog and verify argument key/value restoration.
-	sess.Codec = NewReversibleSessionCodec(sess.TenantKey)
+	if sess.CodecKey == "" {
+		t.Fatal("expected non-empty workspace-deterministic CodecKey on session")
+	}
+	sess.Codec = NewReversibleSessionCodec(sess.CodecKey)
 	sess.Codec.SeedFromToolsCatalog(sess.InitialToolsCatalog)
 	dshPhraseAlias := sess.Codec.EncodeOutboundText("DeepSeek Harness")
 	sess.mu.Lock()

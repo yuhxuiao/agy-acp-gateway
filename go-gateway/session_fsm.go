@@ -39,6 +39,7 @@ func (s *AcpProjectSession) syncPhaseLocked() SessionPhase {
 		s.phase = next
 		s.phaseTransitions++
 	}
+	s.notifyGaugeChangeLocked()
 	return next
 }
 

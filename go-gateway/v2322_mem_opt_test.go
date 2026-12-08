@@ -561,7 +561,7 @@ func TestV2322_HeapSlimming_ImageCacheDashboardStoreSessionAndPreReadBody(t *tes
 		t.Fatalf("expected AGY_IMAGE_CACHE_MAX_MB=0 to disable caching, got %d entries", len(fetcherZero.cache))
 	}
 
-	// 3. Test store.go readDB PRAGMA cache_size = -1000 (primary) and -500 (child worker).
+	// 3. Test store.go readDB PRAGMA cache_size = -8000 (primary, W1-01) and -4000 (child worker).
 	st := &StateStore{}
 	st.Init(filepath.Join(tmp, "read_pragma.db"))
 	defer st.Close()
@@ -572,8 +572,8 @@ func TestV2322_HeapSlimming_ImageCacheDashboardStoreSessionAndPreReadBody(t *tes
 	if err := st.readDB.QueryRow("PRAGMA cache_size").Scan(&cacheSize); err != nil {
 		t.Fatalf("PRAGMA cache_size query failed: %v", err)
 	}
-	if cacheSize != -1000 {
-		t.Fatalf("expected primary readDB PRAGMA cache_size=-1000, got %d", cacheSize)
+	if cacheSize != -8000 {
+		t.Fatalf("expected primary readDB PRAGMA cache_size=-8000, got %d", cacheSize)
 	}
 
 	// 4. Test dashboard idle cache eviction (5m TTL) and transparent rebuild.

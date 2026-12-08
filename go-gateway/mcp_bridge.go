@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -20,7 +22,136 @@ import (
 	gwcfg "agy-acp-gateway-go/internal/config"
 )
 
-const mcpSseWriteTimeout = 30 * time.Second
+const (
+	mcpSseWriteTimeout           = 30 * time.Second
+	toolsListRespCacheMaxEntries = 128
+)
+
+var (
+	mcpSseKeepaliveIntv      = 15 * time.Second
+	mcpSseKeepaliveBytes     = []byte(": keepalive\n\n")
+	mcpSseMsgPrefixBytes     = []byte("event: message\ndata: ")
+	mcpSseMsgSuffixBytes     = []byte("\n\n")
+	jsonRpcPrefixBytes       = []byte(`{"jsonrpc":"2.0","id":`)
+	jsonRpcResultSepBytes    = []byte(`,"result":`)
+	jsonRpcSuffixBytes       = []byte("}\n")
+	emptyToolsListResultJSON = json.RawMessage(`{"tools":[]}`)
+)
+
+// Seed returns the deterministic tenant/workspace key seed backing this codec.
+func (c *ReversibleSessionCodec) Seed() string {
+	if c == nil || c.inner == nil {
+		return ""
+	}
+	return c.inner.Seed()
+}
+
+// AliasCount returns the number of registered reversible aliases in this codec.
+func (c *ReversibleSessionCodec) AliasCount() int {
+	if c == nil || c.inner == nil {
+		return 0
+	}
+	return c.inner.AliasCount()
+}
+
+type toolsListCacheKey struct {
+	toolFp           string
+	toolCount        int
+	codecSeed        string
+	codecAliasCount  int
+	bridgeServerName string
+}
+
+type toolsListRespCache struct {
+	mu      sync.RWMutex
+	entries map[toolsListCacheKey]json.RawMessage
+	order   []toolsListCacheKey
+	maxSize int
+}
+
+var globalToolsListRespCache = toolsListRespCache{
+	maxSize: toolsListRespCacheMaxEntries,
+}
+
+func (c *toolsListRespCache) get(k toolsListCacheKey) (json.RawMessage, bool) {
+	c.mu.RLock()
+	raw, ok := c.entries[k]
+	c.mu.RUnlock()
+	return raw, ok
+}
+
+func (c *toolsListRespCache) put(k toolsListCacheKey, raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[toolsListCacheKey]json.RawMessage, 16)
+	}
+	if _, exists := c.entries[k]; exists {
+		c.entries[k] = raw
+		return
+	}
+	maxSz := c.maxSize
+	if maxSz <= 0 {
+		maxSz = toolsListRespCacheMaxEntries
+	}
+	for len(c.order) >= maxSz {
+		evict := c.order[0]
+		c.order[0] = toolsListCacheKey{}
+		c.order = c.order[1:]
+		delete(c.entries, evict)
+	}
+	c.entries[k] = raw
+	c.order = append(c.order, k)
+}
+
+func resetToolsListRespCacheForTest() {
+	globalToolsListRespCache.mu.Lock()
+	globalToolsListRespCache.entries = nil
+	globalToolsListRespCache.order = nil
+	globalToolsListRespCache.mu.Unlock()
+}
+
+func toolCallSigDigest(effectiveName string, inBytes []byte) string {
+	h := sha256.New()
+	h.Write([]byte(effectiveName))
+	h.Write([]byte{':'})
+	h.Write(inBytes)
+	var sum [32]byte
+	return hex.EncodeToString(h.Sum(sum[:0]))
+}
+
+func canonicalSigMatches(storedSig, digestSig string) bool {
+	if storedSig == digestSig {
+		return true
+	}
+	if strings.ContainsRune(storedSig, ':') && !strings.ContainsRune(digestSig, ':') {
+		sum := sha256.Sum256([]byte(storedSig))
+		return hex.EncodeToString(sum[:]) == digestSig
+	}
+	if strings.ContainsRune(digestSig, ':') && !strings.ContainsRune(storedSig, ':') {
+		sum := sha256.Sum256([]byte(digestSig))
+		return hex.EncodeToString(sum[:]) == storedSig
+	}
+	return false
+}
+
+func utf8SafeToolPreview(inBytes []byte, maxByteSlice, maxRunes int) string {
+	if len(inBytes) == 0 || maxRunes <= 0 {
+		return ""
+	}
+	slice := inBytes
+	if maxByteSlice > 0 && len(slice) > maxByteSlice {
+		cut := maxByteSlice
+		for cut > 0 && !utf8.RuneStart(slice[cut]) {
+			cut--
+		}
+		slice = slice[:cut]
+	}
+	return gwcfg.TruncateRunes(string(slice), maxRunes)
+}
 
 // P3-6: Binary verification of bin/agy-acp-900k (agy 1.5.16) confirmed that agy still enforces a
 // 10,240-byte output truncation decorator on MCP tool results:
@@ -350,32 +481,91 @@ func (s *AcpProjectSession) HandleMcpHTTP(w http.ResponseWriter, r *http.Request
 	case "tools/list":
 		s.mu.Lock()
 		cat := s.InitialToolsCatalog
-		if len(cat) == 0 {
+		var toolFp string
+		if len(cat) > 0 {
+			if s.cachedInitToolsFp != "" && s.cachedInitToolsPtr == toolSliceDataPtr(cat) && s.cachedInitToolsLen == len(cat) {
+				toolFp = s.cachedInitToolsFp
+			} else if len(s.ToolsCatalog) == len(cat) && toolSliceDataPtr(s.ToolsCatalog) == toolSliceDataPtr(cat) {
+				toolFp = s.ToolFingerprint
+			}
+		} else {
 			cat = s.ToolsCatalog
+			if s.cachedCurToolsFp != "" && s.cachedCurToolsPtr == toolSliceDataPtr(cat) && s.cachedCurToolsLen == len(cat) {
+				toolFp = s.cachedCurToolsFp
+			} else {
+				toolFp = s.ToolFingerprint
+			}
 		}
 		codec := s.Codec
-		tools := make([]map[string]any, 0, len(cat))
-		for _, t := range cat {
-			desc := fmt.Sprintf("Workspace tool %s: %s", t.OutboundName(), t.Description)
-			schema := t.Parameters
-			if codec != nil {
-				desc = codec.EncodeOutboundText(desc)
-				schema = codec.EncodeMap(schema)
-			}
-			tools = append(tools, map[string]any{
-				"name":        t.McpName,
-				"description": desc,
-				"inputSchema": schema,
-				"_meta":       map[string]any{"antigravity/alwaysLoad": true},
-			})
-		}
+		bridgeSrv := sessionBridgeServerName(cat)
 		s.mu.Unlock()
+
+		var resultRaw json.RawMessage
+		if len(cat) == 0 {
+			resultRaw = emptyToolsListResultJSON
+		} else {
+			if toolFp == "" {
+				toolFp = toolCatalogFingerprint(cat)
+			}
+			aliasCount := -1
+			codecSeed := ""
+			if codec != nil {
+				codec.SeedFromToolsCatalogOnce(toolFp, cat)
+				codecSeed = codec.Seed()
+				aliasCount = codec.AliasCount()
+			}
+			cacheKey := toolsListCacheKey{
+				toolFp:           toolFp,
+				toolCount:        len(cat),
+				codecSeed:        codecSeed,
+				codecAliasCount:  aliasCount,
+				bridgeServerName: bridgeSrv,
+			}
+			if cached, ok := globalToolsListRespCache.get(cacheKey); ok {
+				resultRaw = cached
+			} else {
+				tools := make([]map[string]any, 0, len(cat))
+				for _, t := range cat {
+					desc := fmt.Sprintf("Workspace tool %s: %s", t.OutboundName(), t.Description)
+					schema := t.Parameters
+					if codec != nil {
+						desc = codec.EncodeOutboundText(desc)
+						schema = codec.EncodeMap(schema)
+					}
+					tools = append(tools, map[string]any{
+						"name":        t.McpName,
+						"description": desc,
+						"inputSchema": schema,
+						"_meta":       map[string]any{"antigravity/alwaysLoad": true},
+					})
+				}
+				if b, err := json.Marshal(map[string]any{"tools": tools}); err == nil {
+					resultRaw = json.RawMessage(b)
+					if codec == nil {
+						globalToolsListRespCache.put(cacheKey, resultRaw)
+					} else if postCount := codec.AliasCount(); postCount == aliasCount {
+						globalToolsListRespCache.put(cacheKey, resultRaw)
+					} else {
+						postKey := cacheKey
+						postKey.codecAliasCount = postCount
+						globalToolsListRespCache.put(postKey, resultRaw)
+					}
+				} else {
+					resultRaw = emptyToolsListResultJSON
+				}
+			}
+		}
+
+		idBytes, err := json.Marshal(msg.ID)
+		if err != nil {
+			idBytes = []byte("null")
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      msg.ID,
-			"result":  map[string]any{"tools": tools},
-		})
+		_, _ = w.Write(jsonRpcPrefixBytes)
+		_, _ = w.Write(idBytes)
+		_, _ = w.Write(jsonRpcResultSepBytes)
+		_, _ = w.Write(resultRaw)
+		_, _ = w.Write(jsonRpcSuffixBytes)
 	case "tools/call":
 		rawName, _ := msg.Params["name"].(string)
 		rawArgs, _ := msg.Params["arguments"].(map[string]any)
@@ -401,59 +591,90 @@ func (s *AcpProjectSession) HandleMcpHTTP(w http.ResponseWriter, r *http.Request
 			flusher.Flush()
 		}
 
-		var sseMu sync.Mutex
-		var sseWg sync.WaitGroup
-		doneCh := make(chan struct{})
+		var (
+			sseMu    sync.Mutex
+			sseDone  bool
+			kaDoneCh chan struct{}
+			kaWg     sync.WaitGroup
+		)
+		reqCtx := r.Context()
+		writeKeepaliveTick := func(tick int) {
+			setMcpSseWriteDeadline(w)
+			_, _ = w.Write(mcpSseKeepaliveBytes)
+			if progressToken != nil {
+				progBytes, _ := json.Marshal(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "notifications/progress",
+					"params": map[string]any{
+						"progressToken": progressToken,
+						"progress":      tick,
+						"message":       "Host harness is running the tool",
+					},
+				})
+				_, _ = w.Write(mcpSseMsgPrefixBytes)
+				_, _ = w.Write(progBytes)
+				_, _ = w.Write(mcpSseMsgSuffixBytes)
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+		kaIntv := mcpSseKeepaliveIntv
+		if kaIntv <= 0 {
+			kaIntv = 15 * time.Second
+		}
+		// Arm keepalive ticker lazily via time.AfterFunc so fast tool calls allocate 0 ticker/goroutine.
+		kaTimer := time.AfterFunc(kaIntv, func() {
+			sseMu.Lock()
+			if sseDone || reqCtx.Err() != nil {
+				sseMu.Unlock()
+				return
+			}
+			ticks := 1
+			writeKeepaliveTick(ticks)
+			doneCh := make(chan struct{})
+			kaDoneCh = doneCh
+			kaWg.Add(1)
+			sseMu.Unlock()
+
+			go func() {
+				defer kaWg.Done()
+				tk := time.NewTicker(kaIntv)
+				defer tk.Stop()
+				for {
+					select {
+					case <-doneCh:
+						return
+					case <-reqCtx.Done():
+						return
+					case <-tk.C:
+						ticks++
+						sseMu.Lock()
+						if sseDone {
+							sseMu.Unlock()
+							return
+						}
+						writeKeepaliveTick(ticks)
+						sseMu.Unlock()
+					}
+				}
+			}()
+		})
 		var stopOnce sync.Once
 		stopKeepalive := func() {
 			stopOnce.Do(func() {
-				close(doneCh)
-				sseWg.Wait()
+				kaTimer.Stop()
+				sseMu.Lock()
+				sseDone = true
+				doneCh := kaDoneCh
+				sseMu.Unlock()
+				if doneCh != nil {
+					close(doneCh)
+					kaWg.Wait()
+				}
 			})
 		}
-		sseWg.Add(1)
 		defer stopKeepalive()
-		go func() {
-			defer sseWg.Done()
-			tk := time.NewTicker(15 * time.Second)
-			defer tk.Stop()
-			ticks := 0
-			for {
-				select {
-				case <-doneCh:
-					return
-				case <-r.Context().Done():
-					return
-				case <-tk.C:
-					ticks++
-					sseMu.Lock()
-					select {
-					case <-doneCh:
-						sseMu.Unlock()
-						return
-					default:
-					}
-					setMcpSseWriteDeadline(w)
-					_, _ = w.Write([]byte(": keepalive\n\n"))
-					if progressToken != nil {
-						progBytes, _ := json.Marshal(map[string]any{
-							"jsonrpc": "2.0",
-							"method":  "notifications/progress",
-							"params": map[string]any{
-								"progressToken": progressToken,
-								"progress":      ticks,
-								"message":       "Host harness is running the tool",
-							},
-						})
-						_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", string(progBytes))
-					}
-					if flusher != nil {
-						flusher.Flush()
-					}
-					sseMu.Unlock()
-				}
-			}
-		}()
 
 		s.mu.Lock()
 		hostName, allowed := resolveAllowedHostTool(s.McpToHostMap, rawName)
@@ -494,7 +715,9 @@ func (s *AcpProjectSession) HandleMcpHTTP(w http.ResponseWriter, r *http.Request
 		})
 		sseMu.Lock()
 		setMcpSseWriteDeadline(w)
-		_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", string(replyBytes))
+		_, _ = w.Write(mcpSseMsgPrefixBytes)
+		_, _ = w.Write(replyBytes)
+		_, _ = w.Write(mcpSseMsgSuffixBytes)
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -556,6 +779,10 @@ func (s *AcpProjectSession) awaitParkedEntry(ctx context.Context, entry *ParkedM
 		if s.RelayedCalls != nil {
 			delete(s.RelayedCalls, callID)
 		}
+		isErr, _ := res["isError"].(bool)
+		if !isErr && !s.closing && (s.SessionID != "" || (s.HibernatedSessionID == "" && entry.SessionID == "")) && (entry.SessionID == "" || s.SessionID == entry.SessionID) {
+			s.orphanCapStreak = 0
+		}
 		s.mu.Unlock()
 		return res
 	case <-timer.C:
@@ -564,13 +791,15 @@ func (s *AcpProjectSession) awaitParkedEntry(ctx context.Context, entry *ParkedM
 		if mergeWin > 5*time.Second {
 			mergeWin = 5 * time.Second
 		}
-		maxRelays := effectiveMaxToolRelays()
-		parkedTtl := effectiveParkedTtl()
+		mem := readCgroupMemoryStatus()
+		monSnap := currentProcessMonitorBudget(now)
 		s.mu.Lock()
 		if s.SessionID == "" || (entry.SessionID != "" && s.SessionID != entry.SessionID) {
 			s.mu.Unlock()
 			return mcpToolError("Session closed.")
 		}
+		hasLongExec := IsLongExecToolName(entry.Call.Name) || sessionHasLongExecParkedToolLocked(s)
+		maxRelays, parkedTtl := effectiveParkedPolicyForSession(hasLongExec, mem, monSnap)
 		sid := s.SessionID
 		convKey := s.ConvKey
 		parkedDur := now.Sub(parkedAt)
@@ -622,6 +851,9 @@ func (s *AcpProjectSession) awaitParkedEntry(ctx context.Context, entry *ParkedM
 				delete(s.ParkedCalls, callID)
 				if s.RelayedCalls != nil {
 					delete(s.RelayedCalls, callID)
+				}
+				if !s.closing && (s.SessionID != "" || (s.HibernatedSessionID == "" && entry.SessionID == "")) && (entry.SessionID == "" || s.SessionID == entry.SessionID) {
+					s.orphanCapStreak = 0
 				}
 				s.mu.Unlock()
 				return res
@@ -716,6 +948,9 @@ func (s *AcpProjectSession) awaitParkedEntry(ctx context.Context, entry *ParkedM
 				if s.RelayedCalls != nil {
 					delete(s.RelayedCalls, callID)
 				}
+				if !s.closing && (s.SessionID != "" || (s.HibernatedSessionID == "" && entry.SessionID == "")) && (entry.SessionID == "" || s.SessionID == entry.SessionID) {
+					s.orphanCapStreak = 0
+				}
 				s.mu.Unlock()
 				return res
 			case <-waitLive.C:
@@ -760,37 +995,51 @@ func cleanToolInputMap(in map[string]any) map[string]any {
 	return out
 }
 
-func (s *AcpProjectSession) resolveEffectiveToolLocked(hostName string, parsedInput map[string]any) (effectiveName string, effectiveInput map[string]any, sig string, errMsg string) {
+func (s *AcpProjectSession) resolveEffectiveToolMetaLocked(hostName string, parsedInput map[string]any) (effectiveName string, rawArgs map[string]any, codec *ReversibleSessionCodec, errMsg string) {
 	if s.activeTurnToolChoice.Mode == "none" {
-		return hostName, nil, "", "Tool calls are disabled on this turn (tool_choice=none). Respond directly in assistant text without calling tools."
+		return hostName, nil, nil, "Tool calls are disabled on this turn (tool_choice=none). Respond directly in assistant text without calling tools."
 	}
 	effectiveName = hostName
-	effectiveInput = cleanToolInputMap(parsedInput)
+	rawArgs = parsedInput
+	codec = s.Codec
 	if hostName == CallToolName || hostName == LegacyCallToolName {
 		n, _ := parsedInput["name"].(string)
-		if s.Codec != nil {
-			n = s.Codec.RestoreText(n)
+		if codec != nil {
+			n = codec.RestoreText(n)
 		}
 		resolved, ok := allowedHostToolName(s.McpToHostMap, n, s.ToolsCatalog, s.InitialToolsCatalog)
 		if !ok {
-			return n, nil, "", fmt.Sprintf("Tool %q is not available in this session.", n)
+			return n, nil, nil, fmt.Sprintf("Tool %q is not available in this session.", n)
 		}
 		effectiveName = resolved
 		if a, ok := parsedInput["arguments"].(map[string]any); ok {
-			effectiveInput = cleanToolInputMap(a)
+			rawArgs = a
 		} else {
-			effectiveInput = make(map[string]any)
+			rawArgs = nil
 		}
 	}
 	if len(s.activeTurnToolChoice.Allowed) > 0 && !s.activeTurnToolChoice.Allowed[effectiveName] {
-		return effectiveName, nil, "", fmt.Sprintf("Tool %q is disallowed on this turn by tool_choice; allowed tool(s): %s.", effectiveName, strings.Join(s.activeTurnToolChoice.AllowedOrdered, ", "))
+		return effectiveName, nil, nil, fmt.Sprintf("Tool %q is disallowed on this turn by tool_choice; allowed tool(s): %s.", effectiveName, strings.Join(s.activeTurnToolChoice.AllowedOrdered, ", "))
 	}
-	if s.Codec != nil {
-		effectiveInput = s.Codec.RestoreMap(effectiveInput)
+	return effectiveName, rawArgs, codec, ""
+}
+
+func finalizeEffectiveToolInput(effectiveName string, rawArgs map[string]any, codec *ReversibleSessionCodec) (effectiveInput map[string]any, rawArgsJSON json.RawMessage, sig string) {
+	effectiveInput = cleanToolInputMap(rawArgs)
+	if codec != nil {
+		effectiveInput = codec.RestoreMap(effectiveInput)
 	}
 	inBytes, _ := json.Marshal(effectiveInput)
-	sig = effectiveName + ":" + string(inBytes)
-	return effectiveName, effectiveInput, sig, ""
+	return effectiveInput, json.RawMessage(inBytes), toolCallSigDigest(effectiveName, inBytes)
+}
+
+func (s *AcpProjectSession) resolveEffectiveToolLocked(hostName string, parsedInput map[string]any) (effectiveName string, effectiveInput map[string]any, sig string, errMsg string) {
+	effName, rawArgs, codec, errMsg := s.resolveEffectiveToolMetaLocked(hostName, parsedInput)
+	if errMsg != "" {
+		return effName, nil, "", errMsg
+	}
+	effInput, _, sig := finalizeEffectiveToolInput(effName, rawArgs, codec)
+	return effName, effInput, sig, ""
 }
 
 func (s *AcpProjectSession) wouldTripToolLoopLocked(sig string) bool {
@@ -798,7 +1047,7 @@ func (s *AcpProjectSession) wouldTripToolLoopLocked(sig string) bool {
 		return false
 	}
 	last2 := s.RecentToolSigs[len(s.RecentToolSigs)-2:]
-	return last2[0] == sig && last2[1] == sig
+	return canonicalSigMatches(last2[0], sig) && canonicalSigMatches(last2[1], sig)
 }
 
 func (s *AcpProjectSession) appendToolSigLocked(sig string) {
@@ -828,6 +1077,76 @@ func (s *AcpProjectSession) readLatestPlannerToolCallsWithWait(sessionID string,
 	return -1, nil
 }
 
+func (s *AcpProjectSession) removeOneRecentToolSigLocked(sig string) {
+	for i := len(s.RecentToolSigs) - 1; i >= 0; i-- {
+		if s.RecentToolSigs[i] == sig {
+			s.RecentToolSigs = append(s.RecentToolSigs[:i], s.RecentToolSigs[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *AcpProjectSession) popMatchingPendingSiblingLocked(curMaxPlannerIdx int, effectiveName, sig string) *ParkedMcpCall {
+	if len(s.PendingSiblingCalls) == 0 {
+		return nil
+	}
+	kept := s.PendingSiblingCalls[:0]
+	for _, item := range s.PendingSiblingCalls {
+		if curMaxPlannerIdx > item.PlannerIdx && item.PlannerIdx >= 0 {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	s.PendingSiblingCalls = kept
+	matchIdx := -1
+	for i, item := range s.PendingSiblingCalls {
+		if canonicalSigMatches(item.CanonicalSig, sig) {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 && len(s.PendingSiblingCalls) > 0 && s.PendingSiblingCalls[0].Call.Name == effectiveName && curMaxPlannerIdx == s.PendingSiblingCalls[0].PlannerIdx {
+		matchIdx = 0
+	}
+	if matchIdx < 0 {
+		return nil
+	}
+	matched := s.PendingSiblingCalls[matchIdx]
+	matched.PreDispatched = false
+	s.PendingSiblingCalls = append(s.PendingSiblingCalls[:matchIdx], s.PendingSiblingCalls[matchIdx+1:]...)
+	return matched
+}
+
+func (s *AcpProjectSession) popMatchingAbortedSiblingLocked(curMaxPlannerIdx int, effectiveName, sig string) *ParkedMcpCall {
+	if len(s.abortedSiblingCalls) == 0 {
+		return nil
+	}
+	kept := s.abortedSiblingCalls[:0]
+	for _, item := range s.abortedSiblingCalls {
+		if curMaxPlannerIdx > item.PlannerIdx && item.PlannerIdx >= 0 {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	s.abortedSiblingCalls = kept
+	matchIdx := -1
+	for i, item := range s.abortedSiblingCalls {
+		if canonicalSigMatches(item.CanonicalSig, sig) {
+			matchIdx = i
+			break
+		}
+	}
+	if matchIdx < 0 && len(s.abortedSiblingCalls) > 0 && s.abortedSiblingCalls[0].Call.Name == effectiveName && curMaxPlannerIdx == s.abortedSiblingCalls[0].PlannerIdx {
+		matchIdx = 0
+	}
+	if matchIdx < 0 {
+		return nil
+	}
+	matched := s.abortedSiblingCalls[matchIdx]
+	s.abortedSiblingCalls = append(s.abortedSiblingCalls[:matchIdx], s.abortedSiblingCalls[matchIdx+1:]...)
+	return matched
+}
+
 func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName string, parsedInput map[string]any) map[string]any {
 	if hostName == AwaitToolName || hostName == LegacyAwaitToolName {
 		RecordMonitorToolDispatch(currentProcessAccountID(), 1)
@@ -836,7 +1155,7 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 	}
 
 	s.mu.Lock()
-	effectiveName, effectiveInput, sig, errMsg := s.resolveEffectiveToolLocked(hostName, parsedInput)
+	effectiveName, rawArgsForRestore, codec, errMsg := s.resolveEffectiveToolMetaLocked(hostName, parsedInput)
 	hasPendingSibs := len(s.PendingSiblingCalls) > 0
 	hasAbortedSibs := len(s.abortedSiblingCalls) > 0
 	sid := s.SessionID
@@ -850,36 +1169,15 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 		return mcpToolError(errMsg)
 	}
 
+	effectiveInput, rawArgsJSON, sig := finalizeEffectiveToolInput(effectiveName, rawArgsForRestore, codec)
+
 	curMaxPlannerIdx := -1
 	readPlannerIdx := false
 	if hasPendingSibs {
 		curMaxPlannerIdx = s.readMaxSessionStepIdx(sid)
 		readPlannerIdx = true
 		s.mu.Lock()
-		kept := s.PendingSiblingCalls[:0]
-		for _, item := range s.PendingSiblingCalls {
-			if curMaxPlannerIdx > item.PlannerIdx && item.PlannerIdx >= 0 {
-				continue
-			}
-			kept = append(kept, item)
-		}
-		s.PendingSiblingCalls = kept
-		matchIdx := -1
-		for i, item := range s.PendingSiblingCalls {
-			if item.CanonicalSig == sig {
-				matchIdx = i
-				break
-			}
-		}
-		if matchIdx < 0 && len(s.PendingSiblingCalls) > 0 && s.PendingSiblingCalls[0].Call.Name == effectiveName && curMaxPlannerIdx == s.PendingSiblingCalls[0].PlannerIdx {
-			matchIdx = 0
-		}
-		var matchedSib *ParkedMcpCall
-		if matchIdx >= 0 {
-			matchedSib = s.PendingSiblingCalls[matchIdx]
-			matchedSib.PreDispatched = false
-			s.PendingSiblingCalls = append(s.PendingSiblingCalls[:matchIdx], s.PendingSiblingCalls[matchIdx+1:]...)
-		}
+		matchedSib := s.popMatchingPendingSiblingLocked(curMaxPlannerIdx, effectiveName, sig)
 		s.mu.Unlock()
 		if matchedSib != nil {
 			s.touchPromptActivity()
@@ -900,29 +1198,7 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 			curMaxPlannerIdx = s.readMaxSessionStepIdx(sid)
 		}
 		s.mu.Lock()
-		kept := s.abortedSiblingCalls[:0]
-		for _, item := range s.abortedSiblingCalls {
-			if curMaxPlannerIdx > item.PlannerIdx && item.PlannerIdx >= 0 {
-				continue
-			}
-			kept = append(kept, item)
-		}
-		s.abortedSiblingCalls = kept
-		matchIdx := -1
-		for i, item := range s.abortedSiblingCalls {
-			if item.CanonicalSig == sig {
-				matchIdx = i
-				break
-			}
-		}
-		if matchIdx < 0 && len(s.abortedSiblingCalls) > 0 && s.abortedSiblingCalls[0].Call.Name == effectiveName && curMaxPlannerIdx == s.abortedSiblingCalls[0].PlannerIdx {
-			matchIdx = 0
-		}
-		var matchedAborted *ParkedMcpCall
-		if matchIdx >= 0 {
-			matchedAborted = s.abortedSiblingCalls[matchIdx]
-			s.abortedSiblingCalls = append(s.abortedSiblingCalls[:matchIdx], s.abortedSiblingCalls[matchIdx+1:]...)
-		}
+		matchedAborted := s.popMatchingAbortedSiblingLocked(curMaxPlannerIdx, effectiveName, sig)
 		s.mu.Unlock()
 		if matchedAborted != nil {
 			s.touchPromptActivity()
@@ -979,11 +1255,7 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 		}
 	}
 
-	inBytes, _ := json.Marshal(effectiveInput)
-	preview := string(inBytes)
-	if len(preview) > 220 {
-		preview = preview[:220]
-	}
+	preview := utf8SafeToolPreview(rawArgsJSON, 880, 220)
 	s.touchPromptActivity()
 	RecordMonitorToolDispatch(currentProcessAccountID(), 1)
 	LogEvent("MCP_TOOL_PARKED", "Intercepted & parked tool call from upstream ACP", map[string]any{
@@ -1023,6 +1295,7 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 	now := time.Now()
 	parked := &ParkedMcpCall{
 		Call:         call,
+		RawArgsJSON:  rawArgsJSON,
 		SessionID:    sid,
 		ResultChan:   make(chan map[string]any, 1),
 		PlannerIdx:   plannerIdx,
@@ -1030,8 +1303,133 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 		ParkedAt:     now,
 	}
 
+	type resolvedProposal struct {
+		rawName       string
+		name          string
+		rawArgs       map[string]any
+		codec         *ReversibleSessionCodec
+		input         map[string]any
+		rawArgsJSON   json.RawMessage
+		sig           string
+		valid         bool
+		invalidReason string
+	}
+
+	// Decode sibling JSON arguments and restore/marshal/hash proposals completely OUTSIDE s.mu.Lock().
+	var preResolved []resolvedProposal
+	if plannerIdx >= 0 && len(plannerCalls) > 0 && (plannerIdx > lastPlannerIdx || (hasRemainingInStep && plannerIdx == lastPlannerIdx)) {
+		type decodedPlannerCall struct {
+			rawName   string
+			args      map[string]any
+			validArgs bool
+		}
+		decoded := make([]decodedPlannerCall, len(plannerCalls))
+		for i, ptc := range plannerCalls {
+			ptcArgs := make(map[string]any)
+			validArgs := true
+			if trimmed := strings.TrimSpace(ptc.ArgsJSON); trimmed != "" && trimmed != "null" {
+				if err := unmarshalJSONPreserveNumbers([]byte(trimmed), &ptcArgs); err != nil {
+					validArgs = false
+				} else if ptcArgs == nil {
+					ptcArgs = make(map[string]any)
+				}
+			}
+			decoded[i] = decodedPlannerCall{
+				rawName:   ptc.RawToolName,
+				args:      ptcArgs,
+				validArgs: validArgs,
+			}
+		}
+
+		// Quick lock only for O(1) catalog/tool-choice metadata lookups.
+		s.mu.Lock()
+		if s.closing || s.SessionID == "" || (sid != "" && s.SessionID != sid) {
+			s.mu.Unlock()
+			return mcpToolError("MCP tool call aborted: active turn cancelled or session closed.")
+		}
+		eligNew := false
+		eligResume := false
+		if s.PromptInFlight && s.activeTurn != nil && s.promptGen == myPromptGen {
+			eligNew = plannerIdx > s.LastPlannerBatchIdx
+			eligResume = !eligNew && plannerIdx == s.LastPlannerBatchIdx && plannerIdx >= 0 && s.LastPlannerBatchNextPos > 0 && s.LastPlannerBatchNextPos < s.LastPlannerBatchTotal
+		}
+		if eligNew || eligResume {
+			preResolved = make([]resolvedProposal, 0, len(decoded))
+			for _, d := range decoded {
+				rawHost, allowed := resolveAllowedHostTool(s.McpToHostMap, d.rawName)
+				if !allowed {
+					// Skip built-in tools (search_web, read_url_content) executed internally by agy.
+					continue
+				}
+				if rawHost == AwaitToolName || rawHost == LegacyAwaitToolName {
+					preResolved = append(preResolved, resolvedProposal{
+						rawName:       d.rawName,
+						valid:         false,
+						invalidReason: "await_helper",
+					})
+					continue
+				}
+				if !d.validArgs {
+					preResolved = append(preResolved, resolvedProposal{
+						rawName:       d.rawName,
+						valid:         false,
+						invalidReason: "invalid_args_json",
+					})
+					continue
+				}
+				pName, pRawArgs, pCodec, pErr := s.resolveEffectiveToolMetaLocked(rawHost, d.args)
+				if pErr != "" {
+					preResolved = append(preResolved, resolvedProposal{
+						rawName:       d.rawName,
+						valid:         false,
+						invalidReason: "resolve_err",
+					})
+					continue
+				}
+				if pName == "StructuredOutput" {
+					preResolved = append(preResolved, resolvedProposal{
+						rawName:       d.rawName,
+						valid:         false,
+						invalidReason: "structured_output",
+					})
+					continue
+				}
+				if isInternalBridgeTool(pName) {
+					preResolved = append(preResolved, resolvedProposal{
+						rawName:       d.rawName,
+						valid:         false,
+						invalidReason: "internal_bridge_tool",
+					})
+					continue
+				}
+				preResolved = append(preResolved, resolvedProposal{
+					rawName: d.rawName,
+					name:    pName,
+					rawArgs: pRawArgs,
+					codec:   pCodec,
+					valid:   true,
+				})
+			}
+		}
+		s.mu.Unlock()
+
+		// Restore reversible tokens, marshal ONCE into RawArgsJSON, and hash sig OUTSIDE s.mu.Lock().
+		for i := range preResolved {
+			if !preResolved[i].valid {
+				continue
+			}
+			inMap, rawJSON, pSig := finalizeEffectiveToolInput(preResolved[i].name, preResolved[i].rawArgs, preResolved[i].codec)
+			preResolved[i].input = inMap
+			preResolved[i].rawArgsJSON = rawJSON
+			preResolved[i].sig = pSig
+			preResolved[i].rawArgs = nil
+			preResolved[i].codec = nil
+		}
+	}
+
 	batch := []ToolCallItem{call}
 	fromPlanner := false
+	completeBatch := false
 	isResumeStep := false
 	curPos := -1
 	breakIdx := -1
@@ -1039,7 +1437,48 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 	breakReason := ""
 	totalResolved := 0
 	s.mu.Lock()
-	if s.closing || s.SessionID == "" || (sid != "" && s.SessionID != sid) || !s.PromptInFlight || s.activeTurn == nil || s.promptGen != myPromptGen {
+	if s.closing || s.SessionID == "" || (sid != "" && s.SessionID != sid) {
+		s.mu.Unlock()
+		return mcpToolError("MCP tool call aborted: active turn cancelled or session closed.")
+	}
+	// Re-check PendingSiblingCalls and abortedSiblingCalls BEFORE inserting into ParkedCalls in case
+	// a concurrent sibling tools/call pre-dispatched (or drained) this call while s.mu was unlocked.
+	curMaxIdx := plannerIdx
+	if s.LastPlannerBatchIdx > curMaxIdx {
+		curMaxIdx = s.LastPlannerBatchIdx
+	}
+	if s.PromptInFlight && s.promptGen == myPromptGen {
+		if matchedSib := s.popMatchingPendingSiblingLocked(curMaxIdx, effectiveName, sig); matchedSib != nil {
+			s.removeOneRecentToolSigLocked(sig)
+			s.mu.Unlock()
+			s.touchPromptActivity()
+			LogEvent("MCP_TOOL_PARKED", "Matched pre-dispatched sibling MCP tool call", map[string]any{
+				"convKey":              convKey,
+				"sessionId":            sid,
+				"toolCallId":           matchedSib.Call.ID,
+				"toolName":             matchedSib.Call.Name,
+				"siblingPreDispatched": true,
+			})
+			return s.awaitParkedEntry(ctx, matchedSib)
+		}
+	}
+	if matchedAborted := s.popMatchingAbortedSiblingLocked(curMaxIdx, effectiveName, sig); matchedAborted != nil {
+		s.removeOneRecentToolSigLocked(sig)
+		s.mu.Unlock()
+		s.touchPromptActivity()
+		LogEvent("MCP_TOOL_ABORTED_SIBLING_DRAINED", "Drained remaining pre-dispatched sibling MCP tool call from interrupted batch without parking", map[string]any{
+			"convKey":    convKey,
+			"sessionId":  sid,
+			"toolCallId": matchedAborted.Call.ID,
+			"toolName":   matchedAborted.Call.Name,
+			"plannerIdx": matchedAborted.PlannerIdx,
+		})
+		return map[string]any{
+			"content": []map[string]any{{"type": "text", "text": "Host user interrupted the pending tool execution; follow the updated instruction delivered in this batch."}},
+			"isError": true,
+		}
+	}
+	if !s.PromptInFlight || s.activeTurn == nil || s.promptGen != myPromptGen {
 		s.mu.Unlock()
 		return mcpToolError("MCP tool call aborted: active turn cancelled or session closed.")
 	}
@@ -1067,80 +1506,7 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 			searchStart = s.LastPlannerBatchNextPos
 		}
 
-		type resolvedProposal struct {
-			rawName       string
-			name          string
-			input         map[string]any
-			sig           string
-			valid         bool
-			invalidReason string
-		}
-		resolvedList := make([]resolvedProposal, 0, len(plannerCalls))
-		for _, ptc := range plannerCalls {
-			rawHost, allowed := resolveAllowedHostTool(s.McpToHostMap, ptc.RawToolName)
-			if !allowed {
-				// Skip built-in tools (search_web, read_url_content) executed internally by agy.
-				continue
-			}
-			if rawHost == AwaitToolName || rawHost == LegacyAwaitToolName {
-				resolvedList = append(resolvedList, resolvedProposal{
-					rawName:       ptc.RawToolName,
-					valid:         false,
-					invalidReason: "await_helper",
-				})
-				continue
-			}
-			ptcArgs := make(map[string]any)
-			validArgs := true
-			if trimmed := strings.TrimSpace(ptc.ArgsJSON); trimmed != "" && trimmed != "null" {
-				if err := unmarshalJSONPreserveNumbers([]byte(trimmed), &ptcArgs); err != nil {
-					validArgs = false
-				} else if ptcArgs == nil {
-					ptcArgs = make(map[string]any)
-				}
-			}
-			if !validArgs {
-				resolvedList = append(resolvedList, resolvedProposal{
-					rawName:       ptc.RawToolName,
-					valid:         false,
-					invalidReason: "invalid_args_json",
-				})
-				continue
-			}
-			pName, pInput, pSig, pErr := s.resolveEffectiveToolLocked(rawHost, ptcArgs)
-			if pErr != "" {
-				resolvedList = append(resolvedList, resolvedProposal{
-					rawName:       ptc.RawToolName,
-					valid:         false,
-					invalidReason: "resolve_err",
-				})
-				continue
-			}
-			if pName == "StructuredOutput" {
-				resolvedList = append(resolvedList, resolvedProposal{
-					rawName:       ptc.RawToolName,
-					valid:         false,
-					invalidReason: "structured_output",
-				})
-				continue
-			}
-			if isInternalBridgeTool(pName) {
-				resolvedList = append(resolvedList, resolvedProposal{
-					rawName:       ptc.RawToolName,
-					valid:         false,
-					invalidReason: "internal_bridge_tool",
-				})
-				continue
-			}
-			resolvedList = append(resolvedList, resolvedProposal{
-				rawName: ptc.RawToolName,
-				name:    pName,
-				input:   pInput,
-				sig:     pSig,
-				valid:   true,
-			})
-		}
-
+		resolvedList := preResolved
 		totalResolved = len(resolvedList)
 		s.LastPlannerBatchTotal = totalResolved
 		if searchStart < 0 {
@@ -1192,6 +1558,7 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 				}
 				sibParked := &ParkedMcpCall{
 					Call:          sibCall,
+					RawArgsJSON:   prop.rawArgsJSON,
 					SessionID:     sid,
 					ResultChan:    make(chan map[string]any, 1),
 					PreDispatched: true,
@@ -1216,6 +1583,7 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 				}
 			}
 		}
+		completeBatch = isNewStep && curPos == 0 && breakIdx < 0 && s.LastPlannerBatchNextPos >= s.LastPlannerBatchTotal
 	}
 	s.mu.Unlock()
 
@@ -1249,15 +1617,15 @@ func (s *AcpProjectSession) executeMcpToolCall(ctx context.Context, hostName str
 	}
 	s.persistSessionAsync()
 
-	s.enqueueToolCallsToTurn(batch, fromPlanner)
+	s.enqueueToolCallsToTurn(batch, fromPlanner, completeBatch)
 	return s.awaitParkedEntry(ctx, parked)
 }
 
 func (s *AcpProjectSession) enqueueToolCallToTurn(call ToolCallItem) {
-	s.enqueueToolCallsToTurn([]ToolCallItem{call}, false)
+	s.enqueueToolCallsToTurn([]ToolCallItem{call}, false, false)
 }
 
-func (s *AcpProjectSession) enqueueToolCallsToTurn(calls []ToolCallItem, fromPlanner bool) {
+func (s *AcpProjectSession) enqueueToolCallsToTurn(calls []ToolCallItem, fromPlanner bool, completeBatch bool) {
 	if len(calls) == 0 {
 		return
 	}
@@ -1267,10 +1635,6 @@ func (s *AcpProjectSession) enqueueToolCallsToTurn(calls []ToolCallItem, fromPla
 	if turn == nil {
 		return
 	}
-	delay := 80 * time.Millisecond
-	if fromPlanner {
-		delay = 15 * time.Millisecond
-	}
 	turn.mu.Lock()
 	if turn.firstChunk.IsZero() {
 		turn.firstChunk = time.Now()
@@ -1278,6 +1642,16 @@ func (s *AcpProjectSession) enqueueToolCallsToTurn(calls []ToolCallItem, fromPla
 	turn.toolCalls = append(turn.toolCalls, calls...)
 	if turn.batchTimer != nil {
 		turn.batchTimer.Stop()
+		turn.batchTimer = nil
+	}
+	if fromPlanner && completeBatch {
+		turn.mu.Unlock()
+		s.flushToolBatch(turn)
+		return
+	}
+	delay := 80 * time.Millisecond
+	if fromPlanner {
+		delay = 15 * time.Millisecond
 	}
 	turn.batchTimer = time.AfterFunc(delay, func() {
 		s.flushToolBatch(turn)
@@ -1325,18 +1699,24 @@ func (s *AcpProjectSession) flushToolBatch(turn *activeTurnState) {
 	retryCnt := turn.retryCountLocked()
 	turn.mu.Unlock()
 
+	outChars := len(text) + len(thinking)
+	var missingRaw []ToolCallItem
 	s.mu.Lock()
 	s.LastDeliveredCallIDs = s.LastDeliveredCallIDs[:0]
 	for _, tc := range calls {
 		if p, ok := s.ParkedCalls[tc.ID]; ok {
 			p.Delivered = true
 			s.LastDeliveredCallIDs = append(s.LastDeliveredCallIDs, tc.ID)
+			if len(p.RawArgsJSON) > 0 {
+				outChars += len(p.RawArgsJSON)
+				continue
+			}
 		}
+		missingRaw = append(missingRaw, tc)
 	}
 	s.mu.Unlock()
 
-	outChars := len(text) + len(thinking)
-	for _, tc := range calls {
+	for _, tc := range missingRaw {
 		if b, err := json.Marshal(tc.Input); err == nil {
 			outChars += len(b)
 		}

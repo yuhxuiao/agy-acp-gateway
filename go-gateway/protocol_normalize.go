@@ -4,17 +4,23 @@ import (
 	"agy-acp-gateway-go/internal/acp"
 	gwcfg "agy-acp-gateway-go/internal/config"
 	"agy-acp-gateway-go/internal/protocol"
+	"bytes"
 	"context"
-	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
+	"math"
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 )
@@ -274,40 +280,83 @@ func sanitizeFunctionEnumSlice(raw any) ([]any, bool) {
 }
 
 func sanitizeSchemaNode(node any) any {
+	return sanitizeSchemaNodeAtDepth(node, 0)
+}
+
+func sanitizeSchemaNodeAtDepth(node any, depth int) any {
 	switch v := node.(type) {
 	case []any:
 		out := make([]any, len(v))
 		for i, elem := range v {
-			out[i] = sanitizeSchemaNode(elem)
+			out[i] = sanitizeSchemaNodeAtDepth(elem, depth+1)
+		}
+		return out
+	case []map[string]any:
+		out := make([]any, len(v))
+		for i, elem := range v {
+			out[i] = sanitizeSchemaNodeAtDepth(elem, depth+1)
 		}
 		return out
 	case map[string]any:
 		out := make(map[string]any)
 		hadEmptyEnum := false
+		// Pre-apply combinator branches in a fixed deterministic order before copying
+		// explicit sibling keys on v so outer sibling keys (e.g. description, type)
+		// deterministically take precedence regardless of Go map iteration order.
+		for _, combKey := range [3]string{"allOf", "oneOf", "anyOf"} {
+			rawComb, exists := v[combKey]
+			if !exists {
+				continue
+			}
+			var arr []any
+			switch a := rawComb.(type) {
+			case []any:
+				arr = a
+			case []map[string]any:
+				arr = make([]any, len(a))
+				for i, item := range a {
+					arr[i] = item
+				}
+			}
+			if len(arr) > 0 {
+				var picked any
+				for _, sub := range arr {
+					if sm, okM := sub.(map[string]any); okM && sm["type"] != "null" {
+						picked = sub
+						break
+					}
+				}
+				if picked == nil {
+					picked = arr[0]
+				}
+				if pm, okP := sanitizeSchemaNodeAtDepth(picked, depth).(map[string]any); okP {
+					for pk, pv := range pm {
+						out[pk] = pv
+					}
+				}
+			}
+		}
+		_, hasExplicitType := v["type"]
 		for k, val := range v {
 			switch k {
 			case "pattern", "prefixItems", "$schema", "additionalProperties", "propertyNames", "unevaluatedProperties", "const", "default", "examples", "title":
 				continue
-			case "$ref":
-				out["type"] = "object"
-				continue
 			case "anyOf", "oneOf", "allOf":
-				if arr, ok := val.([]any); ok && len(arr) > 0 {
-					var picked any
-					for _, sub := range arr {
-						if sm, okM := sub.(map[string]any); okM && sm["type"] != "null" {
-							picked = sub
-							break
-						}
+				continue
+			case "$ref":
+				if !hasExplicitType {
+					out["type"] = "object"
+				}
+				continue
+			case "properties", "$defs", "definitions":
+				if subMap, okM := val.(map[string]any); okM {
+					cleanSub := make(map[string]any, len(subMap))
+					for propKey, propSchema := range subMap {
+						cleanSub[propKey] = sanitizeSchemaNodeAtDepth(propSchema, depth+1)
 					}
-					if picked == nil {
-						picked = arr[0]
-					}
-					if pm, okP := sanitizeSchemaNode(picked).(map[string]any); okP {
-						for pk, pv := range pm {
-							out[pk] = pv
-						}
-					}
+					out[k] = cleanSub
+				} else {
+					out[k] = sanitizeSchemaNodeAtDepth(val, depth+1)
 				}
 				continue
 			case "type":
@@ -359,7 +408,41 @@ func sanitizeSchemaNode(node any) any {
 					continue
 				}
 			}
-			out[k] = sanitizeSchemaNode(val)
+			out[k] = sanitizeSchemaNodeAtDepth(val, depth+1)
+		}
+		if depth > 0 {
+			if rawReq, hasReq := out["required"]; hasReq {
+				props, hasProps := out["properties"].(map[string]any)
+				if !hasProps || len(props) == 0 {
+					delete(out, "required")
+				} else {
+					var filtered []string
+					switch reqSlice := rawReq.(type) {
+					case []string:
+						for _, rk := range reqSlice {
+							if _, exists := props[rk]; exists {
+								filtered = append(filtered, rk)
+							}
+						}
+					case []any:
+						seenReq := make(map[string]bool, len(reqSlice))
+						for _, item := range reqSlice {
+							if rk, okS := item.(string); okS && !seenReq[rk] {
+								if _, exists := props[rk]; exists {
+									seenReq[rk] = true
+									filtered = append(filtered, rk)
+								}
+							}
+						}
+						sort.Strings(filtered)
+					}
+					if len(filtered) > 0 {
+						out["required"] = filtered
+					} else {
+						delete(out, "required")
+					}
+				}
+			}
 		}
 		if hadEmptyEnum && out["type"] == nil && out["properties"] == nil && out["items"] == nil {
 			out["type"] = "string"
@@ -380,50 +463,302 @@ func sanitizeSchemaNode(node any) any {
 	}
 }
 
-const maxSanitizedToolsCacheEntries = 64
+const (
+	maxSanitizedToolsCacheEntries = 128
+	maxToolCatalogInternEntries   = 128
+)
+
+var (
+	rawToolsCacheSeed1             = maphash.MakeSeed()
+	rawToolsCacheSeed2             = maphash.MakeSeed()
+	sanitizeToolsRawUnmarshalCount atomic.Int64
+)
 
 type sanitizedToolsCacheKey struct {
-	hash     [32]byte
+	h1       uint64
+	h2       uint64
+	count    int
+	rawBytes bool
 	wafStamp wafStateKey
+}
+
+type sanitizedToolsCacheEntry struct {
+	catalog     []ToolDef
+	toolFp      string
+	toolDigests []string
 }
 
 var sanitizedToolsCache = struct {
 	mu      sync.RWMutex
-	entries map[sanitizedToolsCacheKey][]ToolDef
+	entries map[sanitizedToolsCacheKey]sanitizedToolsCacheEntry
 	order   []sanitizedToolsCacheKey
 }{
-	entries: make(map[sanitizedToolsCacheKey][]ToolDef, maxSanitizedToolsCacheEntries),
+	entries: make(map[sanitizedToolsCacheKey]sanitizedToolsCacheEntry, maxSanitizedToolsCacheEntries),
 }
 
-func hashRawToolsSlice(arr []any) ([32]byte, bool) {
-	h := sha256.New()
-	enc := json.NewEncoder(h)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(arr); err != nil {
-		return [32]byte{}, false
+type toolCatalogInternKey struct {
+	toolFp string
+	bridge string
+}
+
+var toolCatalogInternCache = struct {
+	mu      sync.RWMutex
+	entries map[toolCatalogInternKey][]ToolDef
+	order   []toolCatalogInternKey
+}{
+	entries: make(map[toolCatalogInternKey][]ToolDef, maxToolCatalogInternEntries),
+}
+
+func storeSanitizedToolsCacheEntry(key sanitizedToolsCacheKey, entry sanitizedToolsCacheEntry) {
+	sanitizedToolsCache.mu.Lock()
+	if _, exists := sanitizedToolsCache.entries[key]; !exists {
+		if len(sanitizedToolsCache.order) >= maxSanitizedToolsCacheEntries {
+			evict := sanitizedToolsCache.order[0]
+			sanitizedToolsCache.order = sanitizedToolsCache.order[1:]
+			delete(sanitizedToolsCache.entries, evict)
+		}
+		sanitizedToolsCache.order = append(sanitizedToolsCache.order, key)
 	}
-	var sum [32]byte
-	h.Sum(sum[:0])
-	return sum, true
+	sanitizedToolsCache.entries[key] = entry
+	sanitizedToolsCache.mu.Unlock()
 }
 
+// internToolCatalogWithFp returns a shared immutable []ToolDef backing slice (with cap == len)
+// keyed by deterministic SHA-256 toolFp and bridge namespace so multiple sessions in the same
+// workspace share one backing array instead of duplicating ToolDef slices.
+func internToolCatalogWithFp(toolFp string, catalog []ToolDef) []ToolDef {
+	if len(catalog) == 0 {
+		return nil
+	}
+	if toolFp == "" {
+		toolFp = toolCatalogFingerprint(catalog)
+	}
+	key := toolCatalogInternKey{
+		toolFp: toolFp,
+		bridge: sessionBridgeServerName(catalog),
+	}
+	toolCatalogInternCache.mu.RLock()
+	if existing, ok := toolCatalogInternCache.entries[key]; ok && len(existing) == len(catalog) {
+		toolCatalogInternCache.mu.RUnlock()
+		return existing
+	}
+	toolCatalogInternCache.mu.RUnlock()
+
+	stored := make([]ToolDef, len(catalog))
+	copy(stored, catalog)
+	if computedFp, _ := protocol.PopulateToolDefDigests(stored); computedFp != "" {
+		key.toolFp = computedFp
+	}
+
+	toolCatalogInternCache.mu.Lock()
+	if existing, ok := toolCatalogInternCache.entries[key]; ok && len(existing) == len(stored) {
+		toolCatalogInternCache.mu.Unlock()
+		return existing
+	}
+	if _, exists := toolCatalogInternCache.entries[key]; !exists {
+		if len(toolCatalogInternCache.order) >= maxToolCatalogInternEntries {
+			evict := toolCatalogInternCache.order[0]
+			toolCatalogInternCache.order = toolCatalogInternCache.order[1:]
+			delete(toolCatalogInternCache.entries, evict)
+		}
+		toolCatalogInternCache.order = append(toolCatalogInternCache.order, key)
+	}
+	toolCatalogInternCache.entries[key] = stored
+	toolCatalogInternCache.mu.Unlock()
+	return stored
+}
+
+// internToolCatalog computes deterministic SHA-256 toolFp and returns the shared immutable
+// backing []ToolDef slice (with cap == len) plus toolFp.
+func internToolCatalog(catalog []ToolDef) ([]ToolDef, string) {
+	if len(catalog) == 0 {
+		return nil, gwcfg.ShortSHA256("")
+	}
+	toolFp := toolCatalogFingerprint(catalog)
+	return internToolCatalogWithFp(toolFp, catalog), toolFp
+}
+
+type rawToolsHashWriter struct {
+	h1     maphash.Hash
+	h2     maphash.Hash
+	hdr    [9]byte
+	numBuf [64]byte
+}
+
+func (rw *rawToolsHashWriter) writeByte(b byte) {
+	_ = rw.h1.WriteByte(b)
+	_ = rw.h2.WriteByte(b)
+}
+
+func (rw *rawToolsHashWriter) writeString(tag byte, s string) {
+	rw.hdr[0] = tag
+	binary.LittleEndian.PutUint64(rw.hdr[1:], uint64(len(s)))
+	_, _ = rw.h1.Write(rw.hdr[:])
+	_, _ = rw.h2.Write(rw.hdr[:])
+	_, _ = rw.h1.WriteString(s)
+	_, _ = rw.h2.WriteString(s)
+}
+
+func (rw *rawToolsHashWriter) writeBytes(tag byte, b []byte) {
+	rw.hdr[0] = tag
+	binary.LittleEndian.PutUint64(rw.hdr[1:], uint64(len(b)))
+	_, _ = rw.h1.Write(rw.hdr[:])
+	_, _ = rw.h2.Write(rw.hdr[:])
+	_, _ = rw.h1.Write(b)
+	_, _ = rw.h2.Write(b)
+}
+
+func (rw *rawToolsHashWriter) writeValue(v any) bool {
+	switch x := v.(type) {
+	case nil:
+		rw.writeByte('N')
+	case bool:
+		if x {
+			rw.writeByte('T')
+		} else {
+			rw.writeByte('F')
+		}
+	case string:
+		rw.writeString('S', x)
+	case float64:
+		var b []byte
+		if x == 0 {
+			b = append(rw.numBuf[:0], '0')
+		} else if x == math.Trunc(x) && x >= -1e15 && x <= 1e15 {
+			b = strconv.AppendInt(rw.numBuf[:0], int64(x), 10)
+		} else {
+			b = strconv.AppendFloat(rw.numBuf[:0], x, 'g', -1, 64)
+		}
+		rw.writeBytes('#', b)
+	case float32:
+		return rw.writeValue(float64(x))
+	case int:
+		rw.writeBytes('#', strconv.AppendInt(rw.numBuf[:0], int64(x), 10))
+	case int64:
+		rw.writeBytes('#', strconv.AppendInt(rw.numBuf[:0], x, 10))
+	case int32:
+		rw.writeBytes('#', strconv.AppendInt(rw.numBuf[:0], int64(x), 10))
+	case uint:
+		rw.writeBytes('#', strconv.AppendUint(rw.numBuf[:0], uint64(x), 10))
+	case uint64:
+		rw.writeBytes('#', strconv.AppendUint(rw.numBuf[:0], x, 10))
+	case json.Number:
+		rw.writeString('#', string(x))
+	case json.RawMessage:
+		rw.writeBytes('R', x)
+	case []byte:
+		rw.writeBytes('B', x)
+	case map[string]any:
+		if x == nil {
+			rw.writeByte('N')
+			return true
+		}
+		rw.writeByte('{')
+		var keyArr [16]string
+		var keys []string
+		if len(x) <= len(keyArr) {
+			keys = keyArr[:0]
+		} else {
+			keys = make([]string, 0, len(x))
+		}
+		for k := range x {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			rw.writeString('K', k)
+			if !rw.writeValue(x[k]) {
+				return false
+			}
+		}
+		rw.writeByte('}')
+	case []any:
+		if x == nil {
+			rw.writeByte('N')
+			return true
+		}
+		rw.writeByte('[')
+		for _, it := range x {
+			if !rw.writeValue(it) {
+				return false
+			}
+		}
+		rw.writeByte(']')
+	case []map[string]any:
+		if x == nil {
+			rw.writeByte('N')
+			return true
+		}
+		rw.writeByte('[')
+		for _, it := range x {
+			if !rw.writeValue(it) {
+				return false
+			}
+		}
+		rw.writeByte(']')
+	case []string:
+		if x == nil {
+			rw.writeByte('N')
+			return true
+		}
+		rw.writeByte('[')
+		for _, s := range x {
+			rw.writeString('S', s)
+		}
+		rw.writeByte(']')
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return false
+		}
+		rw.writeBytes('J', b)
+	}
+	return true
+}
+
+// hashRawToolsSlice computes a 128-bit process-seeded in-memory cache key for rawTools
+// via a zero-reflect canonical map/slice walker. Strictly for ephemeral in-memory
+// sanitizedToolsCache lookup; persisted toolFp stays deterministic SHA-256.
+func hashRawToolsSlice(arr []any) (uint64, uint64, bool) {
+	var rw rawToolsHashWriter
+	rw.h1.SetSeed(rawToolsCacheSeed1)
+	rw.h2.SetSeed(rawToolsCacheSeed2)
+	if !rw.writeValue(arr) {
+		return 0, 0, false
+	}
+	return rw.h1.Sum64(), rw.h2.Sum64(), true
+}
+
+// sanitizeToolsCatalog returns the sanitized tool catalog for rawTools.
+// The returned slice is a read-only shared view from sanitizedToolsCache; callers must not
+// mutate elements in place.
 func sanitizeToolsCatalog(rawTools any) []ToolDef {
+	cat, _, _ := sanitizeAndHashTools(rawTools)
+	return cat
+}
+
+// sanitizeAndHashTools sanitizes rawTools and returns (catalog, toolFp, toolDigests) from a
+// single cache lookup, where toolFp is deterministic SHA-256 (safe for SQLite persistence).
+// Returned catalog and toolDigests slices are read-only shared views; callers must copy before mutating.
+func sanitizeAndHashTools(rawTools any) ([]ToolDef, string, []string) {
 	arr, ok := rawTools.([]any)
 	if !ok || len(arr) == 0 {
-		return nil
+		return nil, gwcfg.ShortSHA256(""), nil
 	}
 	var cacheKey sanitizedToolsCacheKey
 	cacheable := false
-	if sum, okH := hashRawToolsSlice(arr); okH {
+	if h1, h2, okH := hashRawToolsSlice(arr); okH {
 		cacheKey = sanitizedToolsCacheKey{
-			hash:     sum,
+			h1:       h1,
+			h2:       h2,
+			count:    len(arr),
 			wafStamp: currentWafStateKey(),
 		}
 		cacheable = true
 		sanitizedToolsCache.mu.RLock()
 		if cached, hit := sanitizedToolsCache.entries[cacheKey]; hit {
 			sanitizedToolsCache.mu.RUnlock()
-			return append([]ToolDef(nil), cached...)
+			return cached.catalog, cached.toolFp, cached.toolDigests
 		}
 		sanitizedToolsCache.mu.RUnlock()
 	}
@@ -574,21 +909,57 @@ func sanitizeToolsCatalog(rawTools any) []ToolDef {
 			})
 		}
 	}
-	if cacheable {
-		stored := append([]ToolDef(nil), catalog...)
-		sanitizedToolsCache.mu.Lock()
-		if _, exists := sanitizedToolsCache.entries[cacheKey]; !exists {
-			if len(sanitizedToolsCache.order) >= maxSanitizedToolsCacheEntries {
-				evict := sanitizedToolsCache.order[0]
-				sanitizedToolsCache.order = sanitizedToolsCache.order[1:]
-				delete(sanitizedToolsCache.entries, evict)
-			}
-			sanitizedToolsCache.order = append(sanitizedToolsCache.order, cacheKey)
-		}
-		sanitizedToolsCache.entries[cacheKey] = stored
-		sanitizedToolsCache.mu.Unlock()
+	toolFp, toolDigests := protocol.PopulateToolDefDigests(catalog)
+	catalog = internToolCatalogWithFp(toolFp, catalog)
+	if len(toolDigests) > 0 {
+		toolDigests = toolDigests[:len(toolDigests):len(toolDigests)]
 	}
-	return catalog
+	if cacheable {
+		storeSanitizedToolsCacheEntry(cacheKey, sanitizedToolsCacheEntry{
+			catalog:     catalog,
+			toolFp:      toolFp,
+			toolDigests: toolDigests,
+		})
+	}
+	return catalog, toolFp, toolDigests
+}
+
+// sanitizeAndHashToolsRaw hashes raw JSON tool schema bytes directly via dual-seed maphash
+// to look up sanitizedToolsCache in O(1) without calling json.Unmarshal on cache hit.
+// On cache miss, it unmarshals with preserved JSON numbers, delegates to sanitizeAndHashTools
+// (which interns the resulting immutable []ToolDef slice by deterministic SHA-256 toolFp),
+// and caches the result under the raw-byte key.
+func sanitizeAndHashToolsRaw(raw json.RawMessage) (catalog []ToolDef, toolFp string, toolDigests []string, err error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
+		return nil, gwcfg.ShortSHA256(""), nil, nil
+	}
+	cacheKey := sanitizedToolsCacheKey{
+		h1:       maphash.Bytes(rawToolsCacheSeed1, trimmed),
+		h2:       maphash.Bytes(rawToolsCacheSeed2, trimmed),
+		count:    len(trimmed),
+		rawBytes: true,
+		wafStamp: currentWafStateKey(),
+	}
+	sanitizedToolsCache.mu.RLock()
+	if cached, hit := sanitizedToolsCache.entries[cacheKey]; hit {
+		sanitizedToolsCache.mu.RUnlock()
+		return cached.catalog, cached.toolFp, cached.toolDigests, nil
+	}
+	sanitizedToolsCache.mu.RUnlock()
+
+	sanitizeToolsRawUnmarshalCount.Add(1)
+	var arr []any
+	if uErr := unmarshalJSONPreserveNumbers(trimmed, &arr); uErr != nil {
+		return nil, gwcfg.ShortSHA256(""), nil, uErr
+	}
+	catalog, toolFp, toolDigests = sanitizeAndHashTools(arr)
+	storeSanitizedToolsCacheEntry(cacheKey, sanitizedToolsCacheEntry{
+		catalog:     catalog,
+		toolFp:      toolFp,
+		toolDigests: toolDigests,
+	})
+	return catalog, toolFp, toolDigests, nil
 }
 
 func extractMediaDescriptor(b map[string]any) (map[string]any, bool) {
@@ -2530,20 +2901,35 @@ func extractStructuredOutputInstruction(body map[string]any) string {
 	return ""
 }
 
-func extractTurnPromptDirective(body map[string]any) TurnPromptDirective {
+func extractTurnPromptDirectiveWithCatalog(body map[string]any, toolsCatalog []ToolDef) TurnPromptDirective {
 	if body == nil {
 		return TurnPromptDirective{}
 	}
 	tc := parseClientToolChoice(body["tool_choice"])
 	if tc.RestrictiveAllowed {
-		if rawTools, hasTools := body["tools"]; hasTools {
-			tc = reconcileToolChoiceWithCatalog(tc, sanitizeToolsCatalog(rawTools))
+		if len(toolsCatalog) > 0 {
+			tc = reconcileToolChoiceWithCatalog(tc, toolsCatalog)
+		} else if _, hasTools := body["tools"]; hasTools {
+			tc = reconcileToolChoiceWithCatalog(tc, nil)
 		}
 	}
 	return TurnPromptDirective{
 		ToolChoice:       tc,
 		StructuredOutput: extractStructuredOutputInstruction(body),
 	}
+}
+
+func extractTurnPromptDirective(body map[string]any) TurnPromptDirective {
+	if body == nil {
+		return TurnPromptDirective{}
+	}
+	var toolsCatalog []ToolDef
+	if tc := parseClientToolChoice(body["tool_choice"]); tc.RestrictiveAllowed {
+		if rawTools, hasTools := body["tools"]; hasTools {
+			toolsCatalog = sanitizeToolsCatalog(rawTools)
+		}
+	}
+	return extractTurnPromptDirectiveWithCatalog(body, toolsCatalog)
 }
 
 func buildTurnDirectivePromptTail(dir TurnPromptDirective, toolsCatalog []ToolDef) string {

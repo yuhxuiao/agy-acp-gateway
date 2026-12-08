@@ -38,6 +38,7 @@ var _ acp.Engine = (*SharedAcpEngine)(nil)
 
 type ParkedMcpCall struct {
 	Call          ToolCallItem
+	RawArgsJSON   json.RawMessage
 	SessionID     string
 	ResultChan    chan map[string]any
 	Delivered     bool
@@ -46,6 +47,12 @@ type ParkedMcpCall struct {
 	CanonicalSig  string
 	ParkedAt      time.Time
 	RelayCount    int
+}
+
+// IsLongExecToolName reports whether toolName is a long-running execution tool
+// (e.g., Agent, Task, Bash, PowerShell, run_command, execute-command).
+func IsLongExecToolName(toolName string) bool {
+	return isLongExecToolName(toolName)
 }
 
 func isLongExecToolName(toolName string) bool {
@@ -308,9 +315,12 @@ type SharedAcpEngine struct {
 	stoppingAgentMode string
 	exitDone          chan struct{}
 	replyCh           chan map[string]any
+	replyMu           sync.Mutex
+	replyQueue        *controlReplyQueue
 	stdin             *bufio.Writer
 	stdinCloser       io.Closer
 	stdinMu           sync.Mutex
+	stdinWD           *stdinWatchdog
 	gen               atomic.Uint64
 	poisonedGen       atomic.Uint64
 	nextID            atomic.Int64
@@ -949,7 +959,9 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	e.replyCh = replyCh
 	e.stdin = bufio.NewWriterSize(stdinPipe, e.pipeBufSize())
 	e.stdinCloser = stdinPipe
+	e.stdinWD = nil
 	e.mu.Unlock()
+	_ = e.controlReplyQueueFor(replyCh)
 
 	go e.writeControlRepliesLoop(replyCh, done)
 	go func() { defer close(done); e.readStdoutLoop(stdoutPipe, cmd, myGen) }()
@@ -1015,10 +1027,16 @@ func (e *SharedAcpEngine) StopEngine() {
 	e.stopping = true
 	prevMode := e.startedAgentMode
 	e.stoppingAgentMode = prevMode
-	cmd, done, stdinCloser := e.cmd, e.exitDone, e.stdinCloser
-	e.cmd, e.startedBin, e.startedHome, e.startedAgentMode, e.stdin, e.stdinCloser, e.replyCh = nil, "", "", "", nil, nil, nil
+	cmd, done, stdinCloser, wd := e.cmd, e.exitDone, e.stdinCloser, e.stdinWD
+	e.cmd, e.startedBin, e.startedHome, e.startedAgentMode, e.stdin, e.stdinCloser, e.replyCh, e.stdinWD = nil, "", "", "", nil, nil, nil, nil
 	e.poisonedGen.Store(0)
 	e.mu.Unlock()
+	e.replyMu.Lock()
+	e.replyQueue = nil
+	e.replyMu.Unlock()
+	if wd != nil {
+		wd.closeOwned()
+	}
 	defer func() {
 		e.mu.Lock()
 		e.stopping = false
@@ -1182,15 +1200,253 @@ func isStrippedLeafAgySubprocessEnv(kv string) bool {
 	return false
 }
 
-func (e *SharedAcpEngine) writeControlRepliesLoop(replyCh <-chan map[string]any, stop <-chan struct{}) {
+const maxControlReplyOverflow = 1024
+
+// controlReplyQueue pairs a buffered replyCh with a bounded FIFO overflow queue so
+// enqueueControlReply never blocks readStdoutLoop, never spawns unbounded overflow goroutines,
+// and preserves strict FIFO ordering of permission / JSON-RPC control replies.
+type controlReplyQueue struct {
+	mu       sync.Mutex
+	ch       chan map[string]any
+	overflow []map[string]any
+	head     int
+	wake     chan struct{}
+	dropped  atomic.Uint64
+}
+
+func (e *SharedAcpEngine) controlReplyQueueFor(ch chan map[string]any) *controlReplyQueue {
+	if ch == nil {
+		return nil
+	}
+	e.replyMu.Lock()
+	defer e.replyMu.Unlock()
+	if e.replyQueue != nil && e.replyQueue.ch == ch {
+		return e.replyQueue
+	}
+	q := &controlReplyQueue{
+		ch:   ch,
+		wake: make(chan struct{}, 1),
+	}
+	e.replyQueue = q
+	return q
+}
+
+func (q *controlReplyQueue) enqueue(payload map[string]any) bool {
+	q.mu.Lock()
+	if len(q.overflow)-q.head == 0 {
+		select {
+		case q.ch <- payload:
+			q.mu.Unlock()
+			return true
+		default:
+		}
+	}
+	if len(q.overflow)-q.head >= maxControlReplyOverflow {
+		q.dropped.Add(1)
+		q.mu.Unlock()
+		return false
+	}
+	q.overflow = append(q.overflow, payload)
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+	return true
+}
+
+func (q *controlReplyQueue) popNext() (map[string]any, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	// Strict FIFO: replyCh always contains older entries than overflow.
+	select {
+	case p := <-q.ch:
+		return p, true
+	default:
+	}
+	if q.head >= len(q.overflow) {
+		q.overflow = q.overflow[:0]
+		q.head = 0
+		return nil, false
+	}
+	p := q.overflow[q.head]
+	q.overflow[q.head] = nil
+	q.head++
+	if q.head == len(q.overflow) {
+		q.overflow = q.overflow[:0]
+		q.head = 0
+	} else if q.head >= 64 && q.head*2 >= len(q.overflow) {
+		n := copy(q.overflow, q.overflow[q.head:])
+		clear(q.overflow[n:])
+		q.overflow = q.overflow[:n]
+		q.head = 0
+	}
+	return p, true
+}
+
+// stdinWatchdog monitors blocked stdin pipe writes using a single reusable time.Timer per engine
+// generation, eliminating per-write time.AfterFunc allocations while keeping clean shutdown and
+// race-free arm/disarm semantics.
+type stdinWatchdog struct {
+	eng       *SharedAcpEngine
+	stopCh    <-chan struct{}
+	ownedStop chan struct{}
+	stopOnce  sync.Once
+	kickCh    chan struct{}
+	seq       atomic.Uint64 // odd = write in flight, even = disarmed
+	deadline  atomic.Int64  // unix nano deadline for active write
+	fireAtNs  atomic.Int64  // unix nano currently armed on timer (0 = idle)
+	cmd       atomic.Pointer[exec.Cmd]
+	doneCh    chan struct{}
+}
+
+func newStdinWatchdog(eng *SharedAcpEngine, exitDone <-chan struct{}) *stdinWatchdog {
+	wd := &stdinWatchdog{
+		eng:    eng,
+		stopCh: exitDone,
+		kickCh: make(chan struct{}, 1),
+		doneCh: make(chan struct{}),
+	}
+	if wd.stopCh == nil {
+		wd.ownedStop = make(chan struct{})
+		wd.stopCh = wd.ownedStop
+	}
+	go wd.run()
+	return wd
+}
+
+func (wd *stdinWatchdog) closeOwned() {
+	if wd != nil && wd.ownedStop != nil {
+		wd.stopOnce.Do(func() { close(wd.ownedStop) })
+	}
+}
+
+func (wd *stdinWatchdog) arm(cmd *exec.Cmd, timeout time.Duration) {
+	if wd == nil || cmd == nil || timeout <= 0 {
+		return
+	}
+	dl := time.Now().Add(timeout).UnixNano()
+	wd.cmd.Store(cmd)
+	wd.deadline.Store(dl)
+	wd.seq.Add(1) // odd = active write
+	fireAt := wd.fireAtNs.Load()
+	if fireAt == 0 || dl < fireAt {
+		select {
+		case wd.kickCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (wd *stdinWatchdog) disarm() {
+	if wd == nil {
+		return
+	}
+	wd.seq.Add(1) // even = disarmed
+	wd.cmd.Store(nil)
+}
+
+func (wd *stdinWatchdog) run() {
+	defer close(wd.doneCh)
+	timer := time.NewTimer(time.Hour)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+	timerArmed := false
+	disarmTimer := func() {
+		if timerArmed {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timerArmed = false
+		}
+	}
 	for {
 		select {
+		case <-wd.stopCh:
+			return
+		default:
+		}
+		// Dekker ordering: clear fireAtNs before checking seq so a concurrent arm() never misses wakeup.
+		wd.fireAtNs.Store(0)
+		seq1 := wd.seq.Load()
+		if seq1&1 == 0 {
+			disarmTimer()
+			select {
+			case <-wd.stopCh:
+				return
+			case <-wd.kickCh:
+			}
+			continue
+		}
+		dl := wd.deadline.Load()
+		curCmd := wd.cmd.Load()
+		if wd.seq.Load() != seq1 || curCmd == nil {
+			continue
+		}
+		nowNs := time.Now().UnixNano()
+		if nowNs >= dl {
+			disarmTimer()
+			wd.eng.mu.Lock()
+			same := wd.eng.cmd == curCmd
+			wd.eng.mu.Unlock()
+			if same {
+				LogEvent("ACP_STDIN_WEDGED", "Shared ACP engine stdin blocked past watchdog; restarting engine", nil)
+				wd.eng.StopEngine()
+				return
+			}
+			continue
+		}
+		rem := time.Duration(dl - nowNs)
+		disarmTimer()
+		wd.fireAtNs.Store(dl)
+		if wd.seq.Load() != seq1 {
+			continue
+		}
+		timer.Reset(rem)
+		timerArmed = true
+		select {
+		case <-wd.stopCh:
+			return
+		case <-wd.kickCh:
+		case <-timer.C:
+			timerArmed = false
+		}
+	}
+}
+
+func (e *SharedAcpEngine) writeControlRepliesLoop(replyCh chan map[string]any, stop <-chan struct{}) {
+	q := e.controlReplyQueueFor(replyCh)
+	if q == nil {
+		return
+	}
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		if payload, ok := q.popNext(); ok {
+			if payload != nil {
+				_ = e.sendRawJSON(payload)
+			}
+			continue
+		}
+		select {
+		case <-stop:
+			return
 		case payload := <-replyCh:
 			if payload != nil {
 				_ = e.sendRawJSON(payload)
 			}
-		case <-stop:
-			return
+		case <-q.wake:
 		}
 	}
 }
@@ -1209,12 +1465,17 @@ func (e *SharedAcpEngine) enqueueControlReply(payload map[string]any) {
 	if ch == nil {
 		return
 	}
-	select {
-	case ch <- payload:
-	default:
-		go func() {
-			_ = e.sendRawJSON(payload)
-		}()
+	q := e.controlReplyQueueFor(ch)
+	if q == nil {
+		return
+	}
+	if !q.enqueue(payload) {
+		dropped := q.dropped.Load()
+		if dropped == 1 || dropped%64 == 0 {
+			LogEvent("ACP_CONTROL_REPLY_DROPPED", "Bounded ACP control reply queue full; dropping control reply instead of spawning overflow goroutine", map[string]any{
+				"droppedTotal": dropped,
+			})
+		}
 	}
 }
 
@@ -1242,24 +1503,28 @@ func (e *SharedAcpEngine) sendRawJSON(payload map[string]any) error {
 			return newCircuitError()
 		}
 	}
+	wdTimeout := stdinWriteWatchdogTimeout
 	e.mu.Lock()
 	w := e.stdin
 	curCmd := e.cmd
+	var wd *stdinWatchdog
+	if w != nil && wdTimeout > 0 && curCmd != nil {
+		exitDone := e.exitDone
+		if e.stdinWD == nil || (exitDone != nil && e.stdinWD.stopCh != exitDone) {
+			if e.stdinWD != nil {
+				e.stdinWD.closeOwned()
+			}
+			e.stdinWD = newStdinWatchdog(e, exitDone)
+		}
+		wd = e.stdinWD
+	}
 	e.mu.Unlock()
 	if w == nil {
 		return errors.New("shared ACP engine not running")
 	}
-	if stdinWriteWatchdogTimeout > 0 && curCmd != nil {
-		wd := time.AfterFunc(stdinWriteWatchdogTimeout, func() {
-			e.mu.Lock()
-			same := e.cmd == curCmd
-			e.mu.Unlock()
-			if same {
-				LogEvent("ACP_STDIN_WEDGED", "Shared ACP engine stdin blocked past watchdog; restarting engine", nil)
-				e.StopEngine()
-			}
-		})
-		defer wd.Stop()
+	if wd != nil {
+		wd.arm(curCmd, wdTimeout)
+		defer wd.disarm()
 	}
 	if _, err := w.Write(b); err != nil {
 		return err
@@ -1900,6 +2165,7 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 		return true
 	})
 
+	var exitedWD *stdinWatchdog
 	e.mu.Lock()
 	if e.cmd == cmd {
 		e.cmd = nil
@@ -1910,6 +2176,8 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 		e.stdinCloser = nil
 		e.replyCh = nil
 		e.exitDone = nil
+		exitedWD = e.stdinWD
+		e.stdinWD = nil
 	}
 	if ownStopping {
 		e.stopping = false
@@ -1917,6 +2185,9 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 		e.bootCond.Broadcast()
 	}
 	e.mu.Unlock()
+	if exitedWD != nil {
+		exitedWD.closeOwned()
+	}
 	if e.auxiliary {
 		if e.agentName == MediaRelayAgentName {
 			LogEvent("ACP_MEDIARELAY_ENGINE_EXIT", "Dedicated agy-acp-900k "+e.agentName+" engine exited", nil)
@@ -1928,17 +2199,21 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 	}
 }
 
-const maxTurnDeltaCoalesceBytes = 32 * 1024 * 1024
+const (
+	maxTurnDeltaCoalesceBytes = 32 * 1024 * 1024
+	maxSubscriberSpareCap     = 64
+)
 
 type turnSubscriber struct {
-	cb         func(DeltaChunk)
-	queue      []DeltaChunk
-	queueBytes int
-	draining   bool
-	wake       chan struct{}
-	stop       chan struct{}
-	stopOnce   sync.Once
-	done       chan struct{}
+	cb           func(DeltaChunk)
+	onBatchFlush func()
+	queue        []DeltaChunk
+	queueBytes   int
+	draining     bool
+	wake         chan struct{}
+	stop         chan struct{}
+	stopOnce     sync.Once
+	done         chan struct{}
 }
 
 func (sub *turnSubscriber) signalStop() {
@@ -2076,19 +2351,20 @@ func newActiveTurnState(onDelta func(DeltaChunk), releaseSem func()) *activeTurn
 	return newActiveTurnStateWithCodec(onDelta, releaseSem, nil)
 }
 
-func (t *activeTurnState) startSubscriberLocked(cb func(DeltaChunk), initial []DeltaChunk, initialBytes int) *turnSubscriber {
+func (t *activeTurnState) startSubscriberLocked(cb func(DeltaChunk), onBatchFlush func(), initial []DeltaChunk, initialBytes int) *turnSubscriber {
 	if cb == nil {
 		return nil
 	}
 	q := make([]DeltaChunk, len(initial))
 	copy(q, initial)
 	sub := &turnSubscriber{
-		cb:         cb,
-		queue:      q,
-		queueBytes: initialBytes,
-		wake:       make(chan struct{}, 1),
-		stop:       make(chan struct{}),
-		done:       make(chan struct{}),
+		cb:           cb,
+		onBatchFlush: onBatchFlush,
+		queue:        q,
+		queueBytes:   initialBytes,
+		wake:         make(chan struct{}, 1),
+		stop:         make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 	if len(q) > 0 {
 		sub.wake <- struct{}{}
@@ -2100,6 +2376,7 @@ func (t *activeTurnState) startSubscriberLocked(cb func(DeltaChunk), initial []D
 
 func (t *activeTurnState) runSubscriber(sub *turnSubscriber) {
 	defer close(sub.done)
+	var spare []DeltaChunk
 	for {
 		t.deltaSubMu.Lock()
 		if t.activeSub != sub {
@@ -2108,6 +2385,8 @@ func (t *activeTurnState) runSubscriber(sub *turnSubscriber) {
 		}
 		if len(sub.queue) == 0 {
 			if sub.draining {
+				sub.queue = nil
+				sub.queueBytes = 0
 				t.activeSub = nil
 				t.deltaSubMu.Unlock()
 				return
@@ -2120,23 +2399,38 @@ func (t *activeTurnState) runSubscriber(sub *turnSubscriber) {
 				return
 			}
 		}
-		chunk := sub.queue[0]
-		sub.queue[0] = DeltaChunk{}
-		sub.queue = sub.queue[1:]
-		if len(sub.queue) == 0 {
-			sub.queue = sub.queue[:0]
-			sub.queueBytes = 0
-		} else {
-			sub.queueBytes -= len(chunk.Text) + len(chunk.Thinking)
-			if sub.queueBytes < 0 {
-				sub.queueBytes = 0
-			}
-		}
+		batch := sub.queue
+		sub.queue = spare[:0]
+		sub.queueBytes = 0
 		t.deltaSubMu.Unlock()
 
-		// Deliver outside deltaSubMu and s.mu so a slow/stalled TCP Flush never blocks
-		// readStdoutLoop, DetachSubscriber, or singleflight AttachSubscriber.
-		sub.cb(chunk)
+		// Deliver the entire queued batch outside deltaSubMu and s.mu so a slow/stalled
+		// TCP Flush never blocks readStdoutLoop, DetachSubscriber, or singleflight AttachSubscriber.
+		stopped := false
+		for i := range batch {
+			select {
+			case <-sub.stop:
+				stopped = true
+			default:
+			}
+			if stopped {
+				break
+			}
+			sub.cb(batch[i])
+			batch[i] = DeltaChunk{}
+		}
+		if stopped {
+			clear(batch)
+			return
+		}
+		if sub.onBatchFlush != nil {
+			sub.onBatchFlush()
+		}
+		if cap(batch) <= maxSubscriberSpareCap {
+			spare = batch[:0]
+		} else {
+			spare = nil
+		}
 	}
 }
 
@@ -2382,6 +2676,12 @@ func (t *activeTurnState) DrainAndDetachSubscriber(ctx context.Context) {
 // AttachSubscriber queues any buffered restored chunks in order onto a fresh async
 // subscriber without holding deltaSubMu across network Flush() calls.
 func (t *activeTurnState) AttachSubscriber(cb func(DeltaChunk)) {
+	t.AttachSubscriberWithFlush(cb, nil)
+}
+
+// AttachSubscriberWithFlush attaches cb with an optional onBatchFlush invoked once after
+// each drained batch of queued chunks, enabling single trailing TCP flushes per batch.
+func (t *activeTurnState) AttachSubscriberWithFlush(cb func(DeltaChunk), onBatchFlush func()) {
 	if t == nil {
 		return
 	}
@@ -2389,7 +2689,7 @@ func (t *activeTurnState) AttachSubscriber(cb func(DeltaChunk)) {
 	prev := t.activeSub
 	t.activeSub = nil
 	if cb != nil {
-		t.startSubscriberLocked(cb, t.replayedDeltas, t.replayBytes)
+		t.startSubscriberLocked(cb, onBatchFlush, t.replayedDeltas, t.replayBytes)
 	}
 	t.deltaSubMu.Unlock()
 	if prev != nil {
@@ -2491,7 +2791,7 @@ func newActiveTurnStateWithCodec(onDelta func(DeltaChunk), releaseSem func(), co
 		t.deltaWake = make(chan struct{}, 1)
 		t.deltaDone = make(chan struct{})
 		t.deltaSubMu.Lock()
-		t.startSubscriberLocked(onDelta, nil, 0)
+		t.startSubscriberLocked(onDelta, nil, nil, 0)
 		t.deltaSubMu.Unlock()
 		cb := func(c DeltaChunk) {
 			t.emitSubscriberDelta(c)
@@ -2500,6 +2800,7 @@ func newActiveTurnStateWithCodec(onDelta func(DeltaChunk), releaseSem func(), co
 			defer close(done)
 			textRestorer := codec.NewStreamRestorer()
 			thinkRestorer := codec.NewStreamRestorer()
+			var spare []DeltaChunk
 			for {
 				t.mu.Lock()
 				for len(t.deltaBuf) == 0 && !t.deltaClosed {
@@ -2509,15 +2810,19 @@ func newActiveTurnStateWithCodec(onDelta func(DeltaChunk), releaseSem func(), co
 					t.mu.Lock()
 				}
 				if len(t.deltaBuf) == 0 && t.deltaClosed {
+					t.deltaBuf = nil
+					t.deltaBufBytes = 0
 					t.mu.Unlock()
 					break
 				}
 				batch := t.deltaBuf
-				t.deltaBuf = nil
+				t.deltaBuf = spare[:0]
 				t.deltaBufBytes = 0
 				t.mu.Unlock()
 
-				for _, chunk := range batch {
+				for i := range batch {
+					chunk := batch[i]
+					batch[i] = DeltaChunk{}
 					switch chunk.Type {
 					case "text":
 						if tailThink := thinkRestorer.Flush(); tailThink != "" {
@@ -2540,6 +2845,11 @@ func newActiveTurnStateWithCodec(onDelta func(DeltaChunk), releaseSem func(), co
 					}
 					t.emittedDeltas.Add(1)
 					cb(chunk)
+				}
+				if cap(batch) <= maxSubscriberSpareCap {
+					spare = batch[:0]
+				} else {
+					spare = nil
 				}
 			}
 			if tailThink := thinkRestorer.Flush(); tailThink != "" {

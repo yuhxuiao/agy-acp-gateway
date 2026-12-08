@@ -123,28 +123,458 @@ func notifySessionWarn(ctx context.Context, s *AcpProjectSession) {
 	}
 }
 
+var _ prometheusSessionGaugeProvider = (*GatewayServer)(nil)
+
+type sessionGaugeContrib struct {
+	live   int32
+	hib    int32
+	parked int32
+	capFb  int32
+}
+
+type sessionGaugeEntry struct {
+	contrib sessionGaugeContrib
+	seq     uint64
+}
+
+type activeReqFpEntry struct {
+	token uint64
+	fn    func() string
+}
+
+type sessionSnapEntry struct {
+	key  string
+	sess *AcpProjectSession
+}
+
+func computeSessionGaugeContribLocked(s *AcpProjectSession) sessionGaugeContrib {
+	var c sessionGaugeContrib
+	if s == nil {
+		return c
+	}
+	if s.SessionID != "" {
+		c.live = 1
+	} else if s.HibernatedSessionID != "" {
+		c.hib = 1
+	}
+	c.parked = int32(len(s.ParkedCalls))
+	if s.capacityFallbackSid != "" && s.capacityFallbackSid == s.SessionID && s.capacityFallbackTier != "" {
+		c.capFb = 1
+	}
+	return c
+}
+
 type GatewayServer struct {
-	Engine                acp.Engine
-	Store                 gwstore.SessionStore
-	stopReaper            chan struct{}
-	reaperDone            chan struct{}
-	closeOnce             sync.Once
-	workerAdmitMu         sync.Mutex
-	activeProbeWorkers    atomic.Int32
-	mu                    sync.RWMutex
-	sessions              map[string]*AcpProjectSession
-	tenants               map[string]*AcpProjectSession
-	cleaningSids          map[string]bool
-	cleanupRunning        atomic.Bool
-	cleanupMu             sync.Mutex
-	cleanupClosed         bool
-	cleanupWg             sync.WaitGroup
-	reqCounter            atomic.Int64
-	lastConvCleanupUnix   atomic.Int64
-	lastDbCompactUnix     atomic.Int64
-	lastWalCheckpointUnix atomic.Int64
-	engineIdleSinceNs     atomic.Int64
-	shuttingDown          atomic.Bool
+	Engine                      acp.Engine
+	Store                       gwstore.SessionStore
+	stopReaper                  chan struct{}
+	reaperDone                  chan struct{}
+	closeOnce                   sync.Once
+	workerAdmitMu               sync.Mutex
+	activeProbeWorkers          atomic.Int32
+	mu                          sync.RWMutex
+	sessions                    map[string]*AcpProjectSession
+	tenants                     map[string]*AcpProjectSession
+	cleaningSids                map[string]bool
+	cleanupRunning              atomic.Bool
+	cleanupMu                   sync.Mutex
+	cleanupClosed               bool
+	cleanupWg                   sync.WaitGroup
+	reqCounter                  atomic.Int64
+	lastConvCleanupUnix         atomic.Int64
+	lastAcpLogCleanupUnix       atomic.Int64
+	lastDbCompactUnix           atomic.Int64
+	lastWalCheckpointUnix       atomic.Int64
+	primaryDisabledDiskClean    atomic.Bool
+	engineIdleSinceNs           atomic.Int64
+	shuttingDown                atomic.Bool
+	liveWorkersCount            atomic.Int64
+	hibernatedCount             atomic.Int64
+	parkedCallsCount            atomic.Int64
+	capacityFallbackActiveCount atomic.Int64
+	gaugeMu                     sync.Mutex
+	gaugeBySess                 map[*AcpProjectSession]sessionGaugeEntry
+	activeReqFpMu               sync.Mutex
+	activeReqFpSeq              atomic.Uint64
+	activeReqFpByS              map[*AcpProjectSession]activeReqFpEntry
+	evictCloseMu                sync.Mutex
+	evictCloseCh                chan evictCloseTask
+	evictCloseStarted           bool
+	evictCloseClosed            bool
+	evictCloseWg                sync.WaitGroup
+	evictCloseTimeoutOverride   time.Duration
+}
+
+const (
+	evictCloseWorkerCount = 4
+	evictCloseQueueCap    = 64
+	evictCloseTaskTimeout = 10 * time.Second
+)
+
+type evictCloseTask struct {
+	sess     *AcpProjectSession
+	eng      acp.Engine
+	sid      string
+	runClose func()
+}
+
+func (gs *GatewayServer) startEvictCloseWorkers() {
+	if gs == nil {
+		return
+	}
+	gs.evictCloseMu.Lock()
+	if gs.evictCloseClosed || gs.evictCloseStarted {
+		gs.evictCloseMu.Unlock()
+		return
+	}
+	if gs.evictCloseCh == nil {
+		gs.evictCloseCh = make(chan evictCloseTask, evictCloseQueueCap)
+	}
+	ch := gs.evictCloseCh
+	gs.evictCloseStarted = true
+	gs.evictCloseWg.Add(evictCloseWorkerCount)
+	gs.evictCloseMu.Unlock()
+
+	for i := 0; i < evictCloseWorkerCount; i++ {
+		go func() {
+			defer gs.evictCloseWg.Done()
+			for task := range ch {
+				gs.runEvictCloseWithTimeout(task.sess, task.eng, task.sid, task.runClose)
+			}
+		}()
+	}
+}
+
+func (gs *GatewayServer) stopEvictCloseWorkers() {
+	if gs == nil {
+		return
+	}
+	gs.evictCloseMu.Lock()
+	if !gs.evictCloseClosed {
+		gs.evictCloseClosed = true
+		if gs.evictCloseCh != nil {
+			close(gs.evictCloseCh)
+		}
+	}
+	gs.evictCloseMu.Unlock()
+	gs.evictCloseWg.Wait()
+}
+
+func (gs *GatewayServer) evictCloseTimeout() time.Duration {
+	if gs != nil && gs.evictCloseTimeoutOverride > 0 {
+		return gs.evictCloseTimeoutOverride
+	}
+	return evictCloseTaskTimeout
+}
+
+func (gs *GatewayServer) runEvictCloseWithTimeout(sess *AcpProjectSession, eng acp.Engine, sid string, runClose func()) {
+	if runClose == nil {
+		return
+	}
+	timeout := gs.evictCloseTimeout()
+	if timeout <= 0 {
+		runClose()
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runClose()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		var finishAsync func()
+		liveNow := false
+		if sess != nil && sid != "" {
+			sess.mu.Lock()
+			if sess.SessionID == sid {
+				liveNow = true
+			}
+			if sess.asyncClosingSid == sid && sess.asyncClosingFinish != nil {
+				finishAsync = sess.asyncClosingFinish
+			}
+			sess.mu.Unlock()
+		}
+		if gs != nil && sid != "" {
+			gs.mu.RLock()
+			cands := make([]*AcpProjectSession, 0, len(gs.sessions))
+			for _, s := range gs.sessions {
+				if s != nil && s != sess {
+					cands = append(cands, s)
+				}
+			}
+			gs.mu.RUnlock()
+			for _, s := range cands {
+				s.mu.Lock()
+				if s.SessionID == sid {
+					liveNow = true
+				}
+				if finishAsync == nil && s.asyncClosingSid == sid && s.asyncClosingFinish != nil {
+					finishAsync = s.asyncClosingFinish
+				}
+				s.mu.Unlock()
+			}
+		}
+		if eng != nil && sid != "" && !liveNow {
+			eng.UnregisterSession(sid)
+		}
+		if finishAsync != nil {
+			finishAsync()
+		}
+		LogEvent("ACP_CLOSE_TIMEOUT", "Async victim close exceeded bounded timeout; unregistered session", map[string]any{
+			"sessionId":  sid,
+			"timeoutMs":  timeout.Milliseconds(),
+			"liveInPool": liveNow,
+		})
+	}
+}
+
+func (gs *GatewayServer) enqueueEvictCloseForSession(sess *AcpProjectSession) func(eng acp.Engine, sid string, runClose func()) {
+	return func(eng acp.Engine, sid string, runClose func()) {
+		gs.enqueueEvictCloseTask(sess, eng, sid, runClose)
+	}
+}
+
+func (gs *GatewayServer) enqueueEvictClose(eng acp.Engine, sid string, runClose func()) {
+	gs.enqueueEvictCloseTask(nil, eng, sid, runClose)
+}
+
+func (gs *GatewayServer) enqueueEvictCloseTask(sess *AcpProjectSession, eng acp.Engine, sid string, runClose func()) {
+	if runClose == nil {
+		return
+	}
+	if gs == nil || gs.IsShuttingDown() {
+		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose)
+		return
+	}
+	gs.evictCloseMu.Lock()
+	ch := gs.evictCloseCh
+	closed := gs.evictCloseClosed
+	started := gs.evictCloseStarted
+	if ch == nil || closed || !started {
+		gs.evictCloseMu.Unlock()
+		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose)
+		return
+	}
+	select {
+	case ch <- evictCloseTask{sess: sess, eng: eng, sid: sid, runClose: runClose}:
+		gs.evictCloseMu.Unlock()
+		return
+	default:
+		// Backpressure safety: queue is full, fall back to synchronous close so sessions never leak unboundedly.
+		gs.evictCloseMu.Unlock()
+		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose)
+		return
+	}
+}
+
+func (gs *GatewayServer) pruneStoreCommittedKey(convKey string) {
+	if gs == nil || convKey == "" {
+		return
+	}
+	if stateSt, ok := gs.stateStore(); ok {
+		stateSt.PruneCommittedSessionKey(convKey)
+		return
+	}
+	if pruner, ok := gs.store().(interface{ PruneCommittedSessionKey(string) }); ok && pruner != nil {
+		pruner.PruneCommittedSessionKey(convKey)
+	}
+}
+
+// AtomicSessionGauges returns O(1) lock-free Prometheus session gauges without acquiring gs.mu or s.mu.
+func (gs *GatewayServer) AtomicSessionGauges() PrometheusSessionGauges {
+	if gs == nil {
+		return PrometheusSessionGauges{}
+	}
+	live := gs.liveWorkersCount.Load()
+	hib := gs.hibernatedCount.Load()
+	parked := gs.parkedCallsCount.Load()
+	capFb := gs.capacityFallbackActiveCount.Load()
+	if live < 0 {
+		live = 0
+	}
+	if hib < 0 {
+		hib = 0
+	}
+	if parked < 0 {
+		parked = 0
+	}
+	if capFb < 0 {
+		capFb = 0
+	}
+	return PrometheusSessionGauges{
+		LiveWorkers:            int(live),
+		HibernatedSessions:     int(hib),
+		ParkedCalls:            int(parked),
+		CapacityFallbackActive: int(capFb),
+	}
+}
+
+func (gs *GatewayServer) applySessionGaugeContrib(s *AcpProjectSession, next sessionGaugeContrib, seq uint64) {
+	if gs == nil || s == nil {
+		return
+	}
+	gs.gaugeMu.Lock()
+	if s.evictedFromPool.Load() {
+		gs.gaugeMu.Unlock()
+		return
+	}
+	if gs.gaugeBySess == nil {
+		gs.gaugeBySess = make(map[*AcpProjectSession]sessionGaugeEntry)
+	}
+	prev, exists := gs.gaugeBySess[s]
+	if exists && seq < prev.seq {
+		gs.gaugeMu.Unlock()
+		return
+	}
+	if exists && prev.contrib == next {
+		if seq > prev.seq {
+			gs.gaugeBySess[s] = sessionGaugeEntry{contrib: next, seq: seq}
+		}
+		gs.gaugeMu.Unlock()
+		return
+	}
+	gs.gaugeBySess[s] = sessionGaugeEntry{contrib: next, seq: seq}
+	if d := int64(next.live - prev.contrib.live); d != 0 {
+		gs.liveWorkersCount.Add(d)
+	}
+	if d := int64(next.hib - prev.contrib.hib); d != 0 {
+		gs.hibernatedCount.Add(d)
+	}
+	if d := int64(next.parked - prev.contrib.parked); d != 0 {
+		gs.parkedCallsCount.Add(d)
+	}
+	if d := int64(next.capFb - prev.contrib.capFb); d != 0 {
+		gs.capacityFallbackActiveCount.Add(d)
+	}
+	gs.gaugeMu.Unlock()
+}
+
+func (gs *GatewayServer) syncSessionGauge(s *AcpProjectSession) {
+	if gs == nil || s == nil {
+		return
+	}
+	s.mu.Lock()
+	next, seq := s.captureGaugeContribLocked()
+	s.mu.Unlock()
+	gs.applySessionGaugeContrib(s, next, seq)
+}
+
+func (gs *GatewayServer) removeSessionGauge(s *AcpProjectSession) {
+	if gs == nil || s == nil {
+		return
+	}
+	gs.gaugeMu.Lock()
+	prev, ok := gs.gaugeBySess[s]
+	if ok {
+		delete(gs.gaugeBySess, s)
+		if prev.contrib.live != 0 {
+			gs.liveWorkersCount.Add(-int64(prev.contrib.live))
+		}
+		if prev.contrib.hib != 0 {
+			gs.hibernatedCount.Add(-int64(prev.contrib.hib))
+		}
+		if prev.contrib.parked != 0 {
+			gs.parkedCallsCount.Add(-int64(prev.contrib.parked))
+		}
+		if prev.contrib.capFb != 0 {
+			gs.capacityFallbackActiveCount.Add(-int64(prev.contrib.capFb))
+		}
+	}
+	gs.gaugeMu.Unlock()
+}
+
+// reconcileSessionGauges refreshes atomic gauges from the current session map without nesting gs.mu -> s.mu.
+func (gs *GatewayServer) reconcileSessionGauges() {
+	if gs == nil {
+		return
+	}
+	gs.mu.RLock()
+	snap := make([]*AcpProjectSession, 0, len(gs.sessions))
+	for _, s := range gs.sessions {
+		if s != nil {
+			snap = append(snap, s)
+		}
+	}
+	gs.mu.RUnlock()
+
+	for _, s := range snap {
+		s.mu.Lock()
+		c, seq := s.captureGaugeContribLocked()
+		s.mu.Unlock()
+		gs.applySessionGaugeContrib(s, c, seq)
+	}
+
+	// Lock order strictly follows gs.mu -> gs.gaugeMu (never acquiring s.mu).
+	gs.mu.RLock()
+	gs.gaugeMu.Lock()
+	for s, prev := range gs.gaugeBySess {
+		if s == nil || s.evictedFromPool.Load() || gs.sessions[s.ConvKey] != s {
+			delete(gs.gaugeBySess, s)
+			if prev.contrib.live != 0 {
+				gs.liveWorkersCount.Add(-int64(prev.contrib.live))
+			}
+			if prev.contrib.hib != 0 {
+				gs.hibernatedCount.Add(-int64(prev.contrib.hib))
+			}
+			if prev.contrib.parked != 0 {
+				gs.parkedCallsCount.Add(-int64(prev.contrib.parked))
+			}
+			if prev.contrib.capFb != 0 {
+				gs.capacityFallbackActiveCount.Add(-int64(prev.contrib.capFb))
+			}
+		}
+	}
+	gs.gaugeMu.Unlock()
+	gs.mu.RUnlock()
+}
+
+func (gs *GatewayServer) setActiveReqFpFn(s *AcpProjectSession, fn func() string) uint64 {
+	if gs == nil || s == nil || fn == nil {
+		return 0
+	}
+	tok := gs.activeReqFpSeq.Add(1)
+	gs.activeReqFpMu.Lock()
+	if gs.activeReqFpByS == nil {
+		gs.activeReqFpByS = make(map[*AcpProjectSession]activeReqFpEntry)
+	}
+	gs.activeReqFpByS[s] = activeReqFpEntry{token: tok, fn: fn}
+	gs.activeReqFpMu.Unlock()
+	return tok
+}
+
+func (gs *GatewayServer) getActiveReqFpEntry(s *AcpProjectSession) (uint64, func() string) {
+	if gs == nil || s == nil {
+		return 0, nil
+	}
+	gs.activeReqFpMu.Lock()
+	ent := gs.activeReqFpByS[s]
+	gs.activeReqFpMu.Unlock()
+	return ent.token, ent.fn
+}
+
+func (gs *GatewayServer) activeReqFpTokenMatches(s *AcpProjectSession, token uint64) bool {
+	if gs == nil || s == nil || token == 0 {
+		return false
+	}
+	gs.activeReqFpMu.Lock()
+	ent := gs.activeReqFpByS[s]
+	gs.activeReqFpMu.Unlock()
+	return ent.token == token
+}
+
+func (gs *GatewayServer) clearActiveReqFpFn(s *AcpProjectSession, token uint64) {
+	if gs == nil || s == nil || token == 0 {
+		return
+	}
+	gs.activeReqFpMu.Lock()
+	if ent, ok := gs.activeReqFpByS[s]; ok && ent.token == token {
+		delete(gs.activeReqFpByS, s)
+	}
+	gs.activeReqFpMu.Unlock()
 }
 
 // IsShuttingDown reports whether BeginShutdown has been triggered.
@@ -261,6 +691,7 @@ func (gs *GatewayServer) BeginShutdown() int {
 		if shouldPersist {
 			s.persistSessionAsync()
 		}
+		gs.syncSessionGauge(s)
 	}
 	return unblocked
 }
@@ -279,11 +710,13 @@ func (gs *GatewayServer) store() gwstore.SessionStore {
 	return GlobalStore
 }
 
-// LookupReadOnlySessionDB returns a live session's persistent read-only SQLite handle for sid,
-// if one exists, without holding gs.mu or s.mu across SQLite I/O.
-func (gs *GatewayServer) LookupReadOnlySessionDB(sid string) *sql.DB {
+// BorrowReadOnlySessionDB borrows an already-open persistent read-only SQLite handle for sid
+// while holding s.roDBMu.RLock() so closeReadOnlyDB()/CloseIdleReadOnlyDB() serialize cleanly.
+// When s.roDB is nil (idle session), it returns (nil, noop) WITHOUT re-opening a handle.
+func (gs *GatewayServer) BorrowReadOnlySessionDB(sid string) (*sql.DB, func()) {
+	noop := func() {}
 	if gs == nil || sid == "" {
-		return nil
+		return nil, noop
 	}
 	gs.mu.RLock()
 	cands := make([]*AcpProjectSession, 0, len(gs.sessions))
@@ -296,12 +729,24 @@ func (gs *GatewayServer) LookupReadOnlySessionDB(sid string) *sql.DB {
 	for _, s := range cands {
 		s.mu.Lock()
 		match := strings.EqualFold(s.SessionID, sid)
-		liveSid := s.SessionID
 		s.mu.Unlock()
-		if match {
-			return s.getReadOnlySessionDB(liveSid)
+		if !match {
+			continue
 		}
+		s.roDBMu.RLock()
+		if s.roDB != nil && strings.EqualFold(s.roDBSid, sid) {
+			return s.roDB, s.roDBMu.RUnlock
+		}
+		s.roDBMu.RUnlock()
 	}
+	return nil, noop
+}
+
+// LookupReadOnlySessionDB is deprecated (W2-A-02): returning an unguarded *sql.DB races with
+// closeReadOnlyDB()/CloseIdleReadOnlyDB(). Callers must use BorrowReadOnlySessionDB with
+// SyncUsageStepsFromDirWithRODBBorrow. Returns nil so legacy callers safely fall back to
+// temporary read-only handles without racing or re-opening idle session handles.
+func (gs *GatewayServer) LookupReadOnlySessionDB(sid string) *sql.DB {
 	return nil
 }
 
@@ -314,13 +759,17 @@ func (gs *GatewayServer) bindSessionDeps(s *AcpProjectSession) {
 	if gs == nil || s == nil {
 		return
 	}
+	s.mu.Lock()
 	s.onBeforeSpawn = gs.reserveWorkerSlot
+	s.onGaugeChange = gs.applySessionGaugeContrib
+	s.hasLastGaugeContrib = false
 	if s.Engine == nil && gs.Engine != nil {
 		s.Engine = gs.Engine
 	}
 	if s.Store == nil && gs.Store != nil {
 		s.Store = gs.Store
 	}
+	s.mu.Unlock()
 }
 
 var activeGatewayPool atomic.Pointer[GatewayServer]
@@ -355,7 +804,9 @@ func NewGatewayServerWithDeps(eng acp.Engine, st gwstore.SessionStore) *GatewayS
 		sessions:     make(map[string]*AcpProjectSession),
 		tenants:      make(map[string]*AcpProjectSession),
 		cleaningSids: make(map[string]bool),
+		evictCloseCh: make(chan evictCloseTask, evictCloseQueueCap),
 	}
+	gs.startEvictCloseWorkers()
 	activeGatewayPool.Store(gs)
 	if stateSt, ok := gs.stateStore(); ok {
 		if restored := stateSt.RestoreDetachedSessions(gs); restored > 0 {
@@ -364,6 +815,7 @@ func NewGatewayServerWithDeps(eng acp.Engine, st gwstore.SessionStore) *GatewayS
 			})
 		}
 	}
+	gs.reconcileSessionGauges()
 	go func() {
 		defer close(gs.reaperDone)
 		ticker := time.NewTicker(15 * time.Second)
@@ -403,6 +855,7 @@ func (gs *GatewayServer) Close() {
 		<-gs.reaperDone
 	}
 	gs.cleanupWg.Wait()
+	gs.stopEvictCloseWorkers()
 	gs.store().Flush()
 }
 
@@ -583,6 +1036,7 @@ func (gs *GatewayServer) CancelParkedConversation(sessionKey string, callIDs []s
 		if s.HibernateWorker(reason, true) {
 			cancelled++
 		}
+		gs.syncSessionGauge(s)
 	}
 	if cancelled > 0 {
 		LogEvent("MONITOR_TRIP_HOP_CANCELLED", "Cancelled orphaned parked session(s) on hopped-off account", map[string]any{
@@ -985,17 +1439,29 @@ func (gs *GatewayServer) HibernateLRU(req HibernateLRURequest) HibernateLRURespo
 			continue
 		}
 		var ok bool
+		// Use non-blocking async victim close for capacity/admission LRU eviction (e.g. /api/internal/global-admit),
+		// while keeping memory-governor pressure ticks (global_mem_*) synchronous so RSS re-checks observe freed RAM.
+		useAsyncClose := !strings.HasPrefix(reason, "global_mem_")
 		if isParked {
 			if cand.SessionID != "" {
-				ok = sess.HibernateIfSession(cand.SessionID, parkedReason)
+				if useAsyncClose {
+					ok = sess.HibernateIfSessionAsync(cand.SessionID, parkedReason, gs.enqueueEvictCloseForSession(sess))
+				} else {
+					ok = sess.HibernateIfSession(cand.SessionID, parkedReason)
+				}
 			}
 		} else {
-			ok = sess.HibernateWorker(reason, false)
+			if useAsyncClose {
+				ok = sess.HibernateWorkerAsync(reason, false, gs.enqueueEvictCloseForSession(sess))
+			} else {
+				ok = sess.HibernateWorker(reason, false)
+			}
 		}
 		if ok {
 			resp.Hibernated++
 			resp.HibernatedConvKeys = append(resp.HibernatedConvKeys, cand.ConvKey)
 		}
+		gs.syncSessionGauge(sess)
 	}
 	resp.RemainingLiveWorkers = gs.countLiveWorkers()
 	return resp
@@ -1192,6 +1658,7 @@ type parkedVictimCandidate struct {
 	sid      string
 	lastUsed time.Time
 	convKey  string
+	reason   string
 }
 
 func (gs *GatewayServer) enforceWorkerCap(exclude *AcpProjectSession) {
@@ -1289,7 +1756,8 @@ func (gs *GatewayServer) enforceWorkerCapWithLimit(exclude *AcpProjectSession, a
 		if victim.compactionPending {
 			reason = "lru_cap_compaction_pending"
 		}
-		victim.sess.HibernateWorker(reason, false)
+		victim.sess.HibernateWorkerAsync(reason, false, gs.enqueueEvictCloseForSession(victim.sess))
+		gs.syncSessionGauge(victim.sess)
 	}
 
 	// Pass 1b: compactionPending hot-parked sessions before evicting any innocent warm idle session,
@@ -1305,7 +1773,8 @@ func (gs *GatewayServer) enforceWorkerCapWithLimit(exclude *AcpProjectSession, a
 			victim := pass1bParked[0]
 			pass1bParked = pass1bParked[1:]
 			if victim.sid != "" {
-				victim.sess.HibernateIfSession(victim.sid, "compaction_pending_preempt")
+				victim.sess.HibernateIfSessionAsync(victim.sid, "compaction_pending_preempt", gs.enqueueEvictCloseForSession(victim.sess))
+				gs.syncSessionGauge(victim.sess)
 			}
 		}
 	}
@@ -1318,7 +1787,8 @@ func (gs *GatewayServer) enforceWorkerCapWithLimit(exclude *AcpProjectSession, a
 		for gs.countLiveWorkers() >= maxW && len(pass1c) > 0 {
 			victim := pass1c[0].sess
 			pass1c = pass1c[1:]
-			victim.HibernateWorker(fmt.Sprintf("lru_cap_%d", maxW), false)
+			victim.HibernateWorkerAsync(fmt.Sprintf("lru_cap_%d", maxW), false, gs.enqueueEvictCloseForSession(victim))
+			gs.syncSessionGauge(victim)
 		}
 	}
 
@@ -1328,8 +1798,8 @@ func (gs *GatewayServer) enforceWorkerCapWithLimit(exclude *AcpProjectSession, a
 	// Pass 2: remaining idle parked workers that already hit MaxToolRelays or half of ParkedTtl,
 	// preserving HibernatedSessionID + HibernatedParkedCallIDs for resume.
 	now := time.Now()
-	maxRelays := effectiveMaxToolRelays()
-	parkedTtl := effectiveParkedTtl()
+	mem := readCgroupMemoryStatus()
+	monSnap := currentProcessMonitorBudget(now)
 	gs.mu.RLock()
 	var parkedVictims []parkedVictimCandidate
 	for _, s := range gs.sessions {
@@ -1337,22 +1807,34 @@ func (gs *GatewayServer) enforceWorkerCapWithLimit(exclude *AcpProjectSession, a
 			continue
 		}
 		s.mu.Lock()
-		sessMaxRelays := maxRelays
+		hasLongExec := sessionHasLongExecParkedToolLocked(s)
+		sessMaxRelays, sessParkedTtl := effectiveParkedPolicyForSession(hasLongExec, mem, monSnap)
 		if sessMaxRelays > 0 && s.orphanCapStreak >= 1 {
 			sessMaxRelays = 0
 		}
-		eligible := s.canPass2ParkedEvictLocked() &&
-			((sessMaxRelays >= 0 && s.orphanRelayHops > 0 && s.orphanRelayHops >= sessMaxRelays) || (parkedTtl > 0 && now.Sub(s.LastUsedAt) >= parkedTtl/2))
+		idleDur := now.Sub(s.LastUsedAt)
+		hitRelayCap := sessMaxRelays >= 0 && s.orphanRelayHops > 0 && s.orphanRelayHops >= sessMaxRelays
+		timedOut := sessParkedTtl > 0 && idleDur >= sessParkedTtl
+		halfTtlExceeded := sessParkedTtl > 0 && idleDur >= sessParkedTtl/2
+		eligible := s.canPass2ParkedEvictLocked() && (hitRelayCap || halfTtlExceeded)
 		sid := s.SessionID
 		lastUsed := s.LastUsedAt
 		convKey := s.ConvKey
 		s.mu.Unlock()
 		if eligible {
+			// Only increment orphanCapStreak (via reap_orphan_parked* reason) when the session
+			// genuinely hit its relay cap or timed out past ParkedTtl; early LRU preemption at
+			// ParkedTtl/2 preserves resume state without penalizing a normal slow tool.
+			reason := "hibernate_lru_parked_preempt"
+			if hitRelayCap || timedOut {
+				reason = "reap_orphan_parked_lru"
+			}
 			parkedVictims = append(parkedVictims, parkedVictimCandidate{
 				sess:     s,
 				sid:      sid,
 				lastUsed: lastUsed,
 				convKey:  convKey,
+				reason:   reason,
 			})
 		}
 	}
@@ -1369,9 +1851,99 @@ func (gs *GatewayServer) enforceWorkerCapWithLimit(exclude *AcpProjectSession, a
 		victim := parkedVictims[0]
 		parkedVictims = parkedVictims[1:]
 		if victim.sid != "" {
-			victim.sess.HibernateIfSession(victim.sid, "reap_orphan_parked_lru")
+			victim.sess.HibernateIfSessionAsync(victim.sid, victim.reason, gs.enqueueEvictCloseForSession(victim.sess))
+			gs.syncSessionGauge(victim.sess)
 		}
 	}
+}
+
+const (
+	lowRamIdleWorkerTTL          = 900 * time.Second
+	lowRamIdleMemUsageMaxPct     = 55.0
+	longExecParkedMaxRelays      = 4
+	longExecParkedTTL            = 480 * time.Second
+	longExecParkedMemUsageMaxPct = 60.0
+	idleReadOnlyDBCloseMin       = 15 * time.Second
+	activeDiskCleanupSec         = 600
+	idleAcpLogCleanupSec         = 3600
+	usageCliLogKeepNewest        = 3
+)
+
+// sessionHasLongExecParkedToolLocked reports whether s currently has any parked or relayed tool
+// matching IsLongExecToolName (e.g., Agent, Task, Bash). Caller must hold s.mu.
+func sessionHasLongExecParkedToolLocked(s *AcpProjectSession) bool {
+	if s == nil {
+		return false
+	}
+	for _, p := range s.ParkedCalls {
+		if p != nil && IsLongExecToolName(p.Call.Name) {
+			return true
+		}
+	}
+	for _, p := range s.RelayedCalls {
+		if p != nil && IsLongExecToolName(p.Call.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// effectiveParkedPolicyForSession widens default MaxToolRelays to 4 and ParkedTtl to 480s
+// for sessions parked on long-running execution tools (Agent, Task, Bash, etc.) whenever
+// cgroup memory UsagePct < 60% and the monitor budget zone is Green (non-yellow/red),
+// while preserving explicit AGY_MAX_TOOL_RELAYS / AGY_PARKED_TTL_SEC overrides.
+func effectiveParkedPolicyForSession(hasLongExec bool, mem CgroupMemoryStatus, monSnap MonitorBudgetSnapshot) (int, time.Duration) {
+	maxRelays := effectiveMaxToolRelays()
+	parkedTtl := effectiveParkedTtl()
+	if !hasLongExec {
+		return maxRelays, parkedTtl
+	}
+	lowMem := mem.HasLiveUsage && mem.LimitBytes > 0 && mem.UsagePct < longExecParkedMemUsageMaxPct
+	greenBudget := monSnap.Zone == monitorZoneGreen && !monSnap.Tripped
+	if !lowMem || !greenBudget {
+		return maxRelays, parkedTtl
+	}
+	cfg := gwcfg.Current()
+	if !cfg.MaxToolRelaysEnvSet && MaxToolRelays == cfg.MaxToolRelays && maxRelays < longExecParkedMaxRelays {
+		maxRelays = longExecParkedMaxRelays
+	}
+	if !cfg.ParkedTtlEnvSet && ParkedTtl == cfg.ParkedTtl && parkedTtl < longExecParkedTTL {
+		parkedTtl = longExecParkedTTL
+	}
+	return maxRelays, parkedTtl
+}
+
+// effectiveNonUtilIdleWorkerTtl widens the non-util IdleWorkerTtl to max(IdleWorkerTtl, 900s)
+// when cgroup memory UsagePct < 55% and globalLive <= idleTarget, while preserving explicit
+// AGY_IDLE_WORKER_TTL_SEC overrides (or direct test mutations of IdleWorkerTtl).
+func (gs *GatewayServer) effectiveNonUtilIdleWorkerTtl(localLive int, mem CgroupMemoryStatus) time.Duration {
+	base := IdleWorkerTtl
+	if base <= 0 {
+		return base
+	}
+	if IdleWorkerTtl != idleWorkerTtlBoot || gwcfg.Current().IdleWorkerTtlEnvSet {
+		return base
+	}
+	if !mem.HasLiveUsage || mem.LimitBytes <= 0 || mem.UsagePct >= lowRamIdleMemUsageMaxPct {
+		return base
+	}
+	idleTarget := effectiveGlobalIdleTarget()
+	globalLive := localLive
+	if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
+		if snap := GlobalAccountManager.LatestGlobalMemorySnapshot(); !snap.UpdatedAt.IsZero() {
+			globalLive = snap.GlobalLiveWorkers
+			if snap.GlobalIdleTarget > 0 {
+				idleTarget = snap.GlobalIdleTarget
+			}
+		}
+	}
+	if idleTarget <= 0 {
+		idleTarget = effectiveMaxLiveWorkers()
+	}
+	if idleTarget > 0 && globalLive <= idleTarget && lowRamIdleWorkerTTL > base {
+		return lowRamIdleWorkerTTL
+	}
+	return base
 }
 
 func (gs *GatewayServer) reapIdleWorkers() {
@@ -1381,15 +1953,36 @@ func (gs *GatewayServer) reapIdleWorkers() {
 	now := time.Now()
 	eng := gs.engine()
 	anyBusy := eng.IsBooting()
+	mem := readCgroupMemoryStatus()
+	monSnap := currentProcessMonitorBudget(now)
 
-	gs.mu.Lock()
+	type idleCheckCandidate struct {
+		sess          *AcpProjectSession
+		sid           string
+		idleDur       time.Duration
+		isUtil        bool
+		forceRollover bool
+	}
+	type evictCandidate struct {
+		key  string
+		sess *AcpProjectSession
+	}
+
+	// W3-03: Phase 1 scans idle/evictable session candidates under shared gs.mu.RLock().
+	// Exclusive gs.mu.Lock() is acquired in Phase 2 ONLY when len(toDelete) > 0.
+	gs.mu.RLock()
 	var toHibernate []struct {
 		sess   *AcpProjectSession
 		sid    string
 		reason string
 		force  bool
 	}
+	var idleChecks []idleCheckCandidate
 	var expiredCompRefs []*compactionTargetRef
+	var toDelete []evictCandidate
+	var evictedSessions []*AcpProjectSession
+	var idleRoDBClose []*AcpProjectSession
+	localLive := 0
 	for k, s := range gs.sessions {
 		s.mu.Lock()
 		isActive := s.isActivelyWorkingLocked()
@@ -1426,6 +2019,7 @@ func (gs *GatewayServer) reapIdleWorkers() {
 				break
 			}
 		}
+		hasLongExec := sessionHasLongExecParkedToolLocked(s)
 		s.mu.Unlock()
 		if sid == "" {
 			evictTTL := 7200 * time.Second
@@ -1437,18 +2031,22 @@ func (gs *GatewayServer) reapIdleWorkers() {
 				}
 			}
 			if !busy && !turnClaimed && parkedCnt == 0 && idleDur >= evictTTL {
-				delete(gs.sessions, k)
-				delete(gs.tenants, s.TenantKey)
+				toDelete = append(toDelete, evictCandidate{key: k, sess: s})
+			} else if !busy && !turnClaimed && idleDur >= idleReadOnlyDBCloseMin {
+				idleRoDBClose = append(idleRoDBClose, s)
 			}
 			continue
 		}
+		localLive++
+		if !busy && !turnClaimed && idleDur >= idleReadOnlyDBCloseMin {
+			idleRoDBClose = append(idleRoDBClose, s)
+		}
 
 		if !s.IsAvailableForNewTurn() {
-			maxRelays := effectiveMaxToolRelays()
+			maxRelays, parkedTtl := effectiveParkedPolicyForSession(hasLongExec, mem, monSnap)
 			if maxRelays > 0 && orphanStreak >= 1 {
 				maxRelays = 0
 			}
-			parkedTtl := effectiveParkedTtl()
 			relayCapIdle := !busy && maxRelays >= 0 && orphanHops > 0 && orphanHops >= maxRelays && sinceRelay >= 90*time.Second
 			if (onlyStruct && idleDur >= 5*time.Second) || (!busy && idleDur >= parkedTtl) || relayCapIdle {
 				reason := fmt.Sprintf("reap_orphan_parked_%ds", int(idleDur.Seconds()))
@@ -1467,22 +2065,82 @@ func (gs *GatewayServer) reapIdleWorkers() {
 			continue
 		}
 
-		ttl := IdleWorkerTtl
-		if strings.HasPrefix(s.ConvKey, "util:") || (forceRollover && UtilWorkerTtl < ttl) {
+		idleChecks = append(idleChecks, idleCheckCandidate{
+			sess:          s,
+			sid:           sid,
+			idleDur:       idleDur,
+			isUtil:        strings.HasPrefix(s.ConvKey, "util:"),
+			forceRollover: forceRollover,
+		})
+	}
+	gs.mu.RUnlock()
+
+	// W3-03: Phase 2 acquires exclusive gs.mu.Lock() ONLY when evictable candidates exist,
+	// re-verifying every candidate under cur.mu.Lock() before marking evictedFromPool and deleting.
+	if len(toDelete) > 0 {
+		gs.mu.Lock()
+		for _, cand := range toDelete {
+			cur, ok := gs.sessions[cand.key]
+			if !ok || cur != cand.sess {
+				continue
+			}
+			cur.mu.Lock()
+			busy := cur.isActivelyWorkingLocked()
+			turnClaimed := cur.turnClaimed
+			sid := cur.SessionID
+			parkedCnt := len(cur.ParkedCalls)
+			hibParkedCnt := len(cur.HibernatedParkedCallIDs)
+			persistedInDB := cur.persistedInDB
+			idleDur := now.Sub(cur.LastUsedAt)
+			evictTTL := 7200 * time.Second
+			if persistedInDB && parkedCnt == 0 && hibParkedCnt == 0 {
+				if isChildAccountWorker() {
+					evictTTL = 10 * time.Minute
+				} else {
+					evictTTL = 15 * time.Minute
+				}
+			}
+			stillEligible := sid == "" && !busy && !turnClaimed && parkedCnt == 0 && idleDur >= evictTTL
+			if stillEligible {
+				cur.evictedFromPool.Store(true)
+			}
+			cur.mu.Unlock()
+			if stillEligible {
+				delete(gs.sessions, cand.key)
+				if gs.tenants[cur.TenantKey] == cur {
+					delete(gs.tenants, cur.TenantKey)
+				}
+				evictedSessions = append(evictedSessions, cur)
+			}
+		}
+		gs.mu.Unlock()
+	}
+	for _, s := range evictedSessions {
+		gs.removeSessionGauge(s)
+		s.CloseIdleReadOnlyDB()
+		gs.pruneStoreCommittedKey(s.ConvKey)
+	}
+	for _, s := range idleRoDBClose {
+		s.CloseIdleReadOnlyDB()
+	}
+	for _, ref := range expiredCompRefs {
+		ref.release()
+	}
+
+	nonUtilTTL := gs.effectiveNonUtilIdleWorkerTtl(localLive, mem)
+	for _, c := range idleChecks {
+		ttl := nonUtilTTL
+		if c.isUtil || (c.forceRollover && UtilWorkerTtl < ttl) {
 			ttl = UtilWorkerTtl
 		}
-		if idleDur >= ttl {
+		if c.idleDur >= ttl {
 			toHibernate = append(toHibernate, struct {
 				sess   *AcpProjectSession
 				sid    string
 				reason string
 				force  bool
-			}{s, sid, fmt.Sprintf("idle_%ds", int(idleDur.Seconds())), false})
+			}{c.sess, c.sid, fmt.Sprintf("idle_%ds", int(c.idleDur.Seconds())), false})
 		}
-	}
-	gs.mu.Unlock()
-	for _, ref := range expiredCompRefs {
-		ref.release()
 	}
 
 	for _, item := range toHibernate {
@@ -1492,6 +2150,7 @@ func (gs *GatewayServer) reapIdleWorkers() {
 			item.sess.HibernateWorker(item.reason, item.force)
 		}
 	}
+	gs.reconcileSessionGauges()
 
 	if !anyBusy && promptsInFlightCount() == 0 && eng.IsAlive() {
 		gs.workerAdmitMu.Lock()
@@ -1552,36 +2211,62 @@ func (gs *GatewayServer) reapIdleWorkers() {
 	syncWaitingIdleEngineSignal()
 	EvictStaleDashboardCache(now)
 
-	if ConvKeepDays > 0 || ConvMaxMB > 0 || AcpLogKeepDays > 0 || AcpLogMaxMB > 0 {
-		prev := gs.lastConvCleanupUnix.Load()
-		if now.Unix()-prev >= 600 && !gs.cleanupRunning.Load() && gs.lastConvCleanupUnix.CompareAndSwap(prev, now.Unix()) {
-			if !gs.triggerAsyncDiskCleanup(now) {
-				gs.lastConvCleanupUnix.Store(prev)
+	primDisabled := primaryAccountDisabled()
+	isIdlePool := !anyBusy && promptsInFlightCount() == 0 && gs.countTotalLiveWorkers() == 0
+	if !primDisabled || !isIdlePool {
+		gs.primaryDisabledDiskClean.Store(false)
+	}
+
+	// Suspend periodic disk-cleanup ticks once primaryAccountDisabled() is true and steady-state
+	// 0 live workers / 0 pending logs have been observed.
+	if !(primDisabled && isIdlePool && gs.primaryDisabledDiskClean.Load()) {
+		wantConv := ConvKeepDays > 0 || ConvMaxMB > 0
+		wantLogs := AcpLogKeepDays > 0 || AcpLogMaxMB > 0 || ConvKeepDays > 0
+		logCadenceSec := int64(activeDiskCleanupSec)
+		if isIdlePool && gs.lastAcpLogCleanupUnix.Load() > 0 {
+			logCadenceSec = idleAcpLogCleanupSec
+		}
+		dueConv := wantConv && now.Unix()-gs.lastConvCleanupUnix.Load() >= activeDiskCleanupSec
+		dueLogs := wantLogs && now.Unix()-gs.lastAcpLogCleanupUnix.Load() >= logCadenceSec
+		if (dueConv || dueLogs) && !gs.cleanupRunning.Load() {
+			prevConv := gs.lastConvCleanupUnix.Load()
+			prevLog := gs.lastAcpLogCleanupUnix.Load()
+			if dueConv {
+				gs.lastConvCleanupUnix.Store(now.Unix())
+			}
+			if dueLogs {
+				gs.lastAcpLogCleanupUnix.Store(now.Unix())
+			}
+			if !gs.triggerAsyncDiskCleanupEx(now, dueConv, dueLogs, primDisabled && isIdlePool) {
+				if dueConv {
+					gs.lastConvCleanupUnix.Store(prevConv)
+				}
+				if dueLogs {
+					gs.lastAcpLogCleanupUnix.Store(prevLog)
+				}
 			}
 		}
 	}
 
 	if !testing.Testing() {
 		if stateSt, ok := gs.stateStore(); ok && stateSt.IsReady() {
-			prevCompact := gs.lastDbCompactUnix.Load()
-			if prevCompact == 0 {
-				// Defer first daily compaction by 1h after boot to avoid startup I/O contention.
-				gs.lastDbCompactUnix.CompareAndSwap(0, now.Unix()-23*3600)
-			} else if now.Unix()-prevCompact >= 86400 && gs.lastDbCompactUnix.CompareAndSwap(prevCompact, now.Unix()) {
-				go func(st *StateStore, ts time.Time, keep int) {
-					_, _ = st.CompactExpiredData(ts, keep)
-				}(stateSt, now, ConvKeepDays)
+			if !(primDisabled && isIdlePool && !stateSt.ShouldCheckpointWAL()) {
+				prevCompact := gs.lastDbCompactUnix.Load()
+				if prevCompact == 0 {
+					// Defer first daily compaction by 1h after boot to avoid startup I/O contention.
+					gs.lastDbCompactUnix.CompareAndSwap(0, now.Unix()-23*3600)
+				} else if now.Unix()-prevCompact >= 86400 && gs.lastDbCompactUnix.CompareAndSwap(prevCompact, now.Unix()) {
+					go func(st *StateStore, ts time.Time, keep int) {
+						_, _ = st.CompactExpiredData(ts, keep)
+					}(stateSt, now, ConvKeepDays)
+				}
 			}
 			prevCkpt := gs.lastWalCheckpointUnix.Load()
 			if prevCkpt == 0 {
 				gs.lastWalCheckpointUnix.CompareAndSwap(0, now.Unix())
-			} else if now.Unix()-prevCkpt >= 900 && gs.lastWalCheckpointUnix.CompareAndSwap(prevCkpt, now.Unix()) {
+			} else if now.Unix()-prevCkpt >= 900 && stateSt.ShouldCheckpointWAL() && gs.lastWalCheckpointUnix.CompareAndSwap(prevCkpt, now.Unix()) {
 				go func(st *StateStore) {
-					st.mu.Lock()
-					defer st.mu.Unlock()
-					if st.db != nil {
-						_, _ = st.db.Exec(`PRAGMA wal_checkpoint(PASSIVE);`)
-					}
+					st.CheckpointWALPassive()
 				}(stateSt)
 			}
 		}
@@ -1611,6 +2296,10 @@ func (gs *GatewayServer) isCleanupCanceled() bool {
 }
 
 func (gs *GatewayServer) triggerAsyncDiskCleanup(now time.Time) bool {
+	return gs.triggerAsyncDiskCleanupEx(now, ConvKeepDays > 0 || ConvMaxMB > 0, true, false)
+}
+
+func (gs *GatewayServer) triggerAsyncDiskCleanupEx(now time.Time, runConv, runLogs, markPrimaryDisabledClean bool) bool {
 	if gs == nil || gs.IsShuttingDown() {
 		return false
 	}
@@ -1632,13 +2321,21 @@ func (gs *GatewayServer) triggerAsyncDiskCleanup(now time.Time) bool {
 		if gs.isCleanupCanceled() {
 			return
 		}
-		if ConvKeepDays > 0 || ConvMaxMB > 0 {
-			gs.CleanupExpiredConversations(ts)
+		cleanedConvs := 0
+		if runConv && (ConvKeepDays > 0 || ConvMaxMB > 0) {
+			cleanedConvs = gs.CleanupExpiredConversations(ts)
 		}
 		if gs.isCleanupCanceled() {
 			return
 		}
-		gs.CleanupExpiredAcpLogs(ts)
+		cleanedLogs := 0
+		if runLogs {
+			cleanedLogs = gs.CleanupExpiredAcpLogs(ts)
+		}
+		if markPrimaryDisabledClean && cleanedConvs == 0 && cleanedLogs == 0 &&
+			primaryAccountDisabled() && gs.countTotalLiveWorkers() == 0 && promptsInFlightCount() == 0 {
+			gs.primaryDisabledDiskClean.Store(true)
+		}
 	}(now)
 	return true
 }
@@ -1789,9 +2486,10 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 	}
 
 	type logScanTarget struct {
-		dirRoot  string
-		logDir   string
-		allowCli bool
+		dirRoot    string
+		logDir     string
+		allowCli   bool
+		isUsageDir bool
 	}
 	var targets []logScanTarget
 	appRoot := filepath.Join(PureApiHome, "antigravity-cli")
@@ -1806,9 +2504,10 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 		auxRoot := filepath.Join(PureApiHome, auxName)
 		if auxLogDir := isolatedAuxAppSubdir("", auxRoot, "log"); auxLogDir != "" {
 			targets = append(targets, logScanTarget{
-				dirRoot:  auxRoot,
-				logDir:   auxLogDir,
-				allowCli: true,
+				dirRoot:    auxRoot,
+				logDir:     auxLogDir,
+				allowCli:   true,
+				isUsageDir: auxName == UsageAppDataDirName,
 			})
 		}
 	}
@@ -1847,6 +2546,7 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 	var remaining []logFileEntry
 	var totalBytes int64
 	cleanedByAge := 0
+	cleanedByUsageCap := 0
 	cleanedBySize := 0
 
 	for _, tgt := range targets {
@@ -1872,6 +2572,7 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 			}
 		}
 
+		var usageCliEntries []logFileEntry
 		for _, e := range entries {
 			name := e.Name()
 			isAcp := strictAcpTimestampLogRe.MatchString(name)
@@ -1892,18 +2593,53 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 					continue
 				}
 			}
-			remaining = append(remaining, logFileEntry{
+			entry := logFileEntry{
 				path:      fp,
 				size:      info.Size(),
 				modTime:   mt,
 				protected: protected,
-			})
+			}
+			if tgt.isUsageDir && isCli {
+				usageCliEntries = append(usageCliEntries, entry)
+				continue
+			}
+			remaining = append(remaining, entry)
 			totalBytes += info.Size()
+		}
+
+		// Cap antigravity-cli-usage/log/cli-*.log retention to the newest 3 files (exempt from 24h protectCutoff;
+		// active cli.log symlink target remains protected).
+		if len(usageCliEntries) > usageCliLogKeepNewest {
+			sort.Slice(usageCliEntries, func(i, j int) bool {
+				if !usageCliEntries[i].modTime.Equal(usageCliEntries[j].modTime) {
+					return usageCliEntries[i].modTime.After(usageCliEntries[j].modTime)
+				}
+				return usageCliEntries[i].path > usageCliEntries[j].path
+			})
+			for idx, lf := range usageCliEntries {
+				if idx < usageCliLogKeepNewest || lf.protected {
+					remaining = append(remaining, lf)
+					totalBytes += lf.size
+					continue
+				}
+				if remErr := os.Remove(lf.path); remErr == nil {
+					cleanedByUsageCap++
+				} else {
+					remaining = append(remaining, lf)
+					totalBytes += lf.size
+				}
+			}
+		} else {
+			for _, lf := range usageCliEntries {
+				remaining = append(remaining, lf)
+				totalBytes += lf.size
+			}
 		}
 	}
 
 	if maxMB > 0 {
 		maxBytes := int64(maxMB) * 1024 * 1024
+		lowWatermarkBytes := (maxBytes * 85) / 100
 		if totalBytes > maxBytes {
 			sort.Slice(remaining, func(i, j int) bool {
 				if !remaining[i].modTime.Equal(remaining[j].modTime) {
@@ -1912,7 +2648,7 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 				return remaining[i].path < remaining[j].path
 			})
 			for _, lf := range remaining {
-				if totalBytes <= maxBytes {
+				if totalBytes <= lowWatermarkBytes {
 					break
 				}
 				// Hard 24h floor and active cli.log symlink target protection.
@@ -1927,14 +2663,15 @@ func (gs *GatewayServer) CleanupExpiredAcpLogs(now time.Time) int {
 		}
 	}
 
-	cleaned := cleanedByAge + cleanedBySize
+	cleaned := cleanedByAge + cleanedByUsageCap + cleanedBySize
 	if cleaned > 0 {
-		LogEvent("ACP_LOG_CLEANUP", fmt.Sprintf("Cleaned %d ACP log file(s) (age=%d, size=%d, keepDays=%d, maxMB=%d)", cleaned, cleanedByAge, cleanedBySize, keepDays, maxMB), map[string]any{
-			"cleaned":       cleaned,
-			"cleanedByAge":  cleanedByAge,
-			"cleanedBySize": cleanedBySize,
-			"keepDays":      keepDays,
-			"maxMB":         maxMB,
+		LogEvent("ACP_LOG_CLEANUP", fmt.Sprintf("Cleaned %d ACP log file(s) (age=%d, usageCap=%d, size=%d, keepDays=%d, maxMB=%d)", cleaned, cleanedByAge, cleanedByUsageCap, cleanedBySize, keepDays, maxMB), map[string]any{
+			"cleaned":           cleaned,
+			"cleanedByAge":      cleanedByAge,
+			"cleanedByUsageCap": cleanedByUsageCap,
+			"cleanedBySize":     cleanedBySize,
+			"keepDays":          keepDays,
+			"maxMB":             maxMB,
 		})
 	}
 	return cleaned
@@ -2146,21 +2883,17 @@ func (gs *GatewayServer) CleanupExpiredConversations(now time.Time) int {
 		}
 		syncedUsage = true
 		if stateSt, ok := gs.stateStore(); ok {
-			stateSt.SyncUsageStepsFromDirWithRODB(convDir, gwSids, gs.LookupReadOnlySessionDB)
+			stateSt.SyncUsageStepsFromDirWithRODBBorrow(convDir, gwSids, gs.BorrowReadOnlySessionDB)
 		} else {
 			st.SyncUsageStepsFromDir(convDir, gwSids)
 		}
 	}
 
 	isUnreadableCorruptDB := func(path string) bool {
-		img, errImg := openSQLiteImage(path)
-		if img != nil {
-			_ = img.Close()
-		}
-		if _, okSQL := ReadModelStepsSQL(path, "HOST", gwSids, -1, now.Unix()); okSQL {
-			return false
-		}
-		if errImg != nil {
+		// W3-04: probe cold expired conversation DBs strictly via pure-Go OpenSQLiteImage
+		// without calling OpenReadOnlySQLite, avoiding temporary <sid>.db-shm creation and
+		// cleanup TOCTOU races.
+		if !gwstore.ProbeSQLiteImageReadable(path) {
 			return true
 		}
 		_, okPure := ReadModelStepsFromSQLiteAfter(path, "HOST", gwSids, -1)
@@ -2287,6 +3020,29 @@ func (gs *GatewayServer) CleanupExpiredConversations(now time.Time) int {
 	}
 
 	cleanedBrains := 0
+	var cleanedGwSids []string
+	var cleanedOrphanSids []string
+	flushCleanedSids := func() {
+		if len(cleanedGwSids) > 0 {
+			if stateSt, ok := gs.stateStore(); ok {
+				_ = stateSt.ClearCleanedConversationSids(cleanedGwSids)
+			} else {
+				for _, sid := range cleanedGwSids {
+					st.ClearCleanedConversationSid(sid)
+				}
+			}
+			cleanedGwSids = nil
+		}
+		if len(cleanedOrphanSids) > 0 {
+			if stateSt, ok := gs.stateStore(); ok {
+				for _, sid := range cleanedOrphanSids {
+					stateSt.clearIngestCursorOnly(sid)
+				}
+			}
+			cleanedOrphanSids = nil
+		}
+	}
+	defer flushCleanedSids()
 
 	evictBundle := func(sid string, bm bundleMeta, cutoff time.Time) bool {
 		low := strings.ToLower(sid)
@@ -2460,9 +3216,9 @@ func (gs *GatewayServer) CleanupExpiredConversations(now time.Time) int {
 		}
 		if succeeded {
 			if gwSids[low] {
-				st.ClearCleanedConversationSid(sid)
-			} else if stateSt, ok := gs.stateStore(); ok {
-				stateSt.clearIngestCursorOnly(sid)
+				cleanedGwSids = append(cleanedGwSids, sid)
+			} else {
+				cleanedOrphanSids = append(cleanedOrphanSids, sid)
 			}
 		}
 		return succeeded
@@ -2680,12 +3436,14 @@ func (gs *GatewayServer) attachRestoredSessionLocked(restored *AcpProjectSession
 			}
 		}
 	}
+	gs.bindSessionDeps(restored)
 	restored.mu.Lock()
 	restored.LastUsedAt = time.Now()
+	contrib, seq := restored.captureGaugeContribLocked()
 	restored.mu.Unlock()
-	gs.bindSessionDeps(restored)
 	gs.sessions[restored.ConvKey] = restored
 	gs.tenants[restored.TenantKey] = restored
+	gs.applySessionGaugeContrib(restored, contrib, seq)
 	if restored.HibernatedSessionID != "" {
 		RegisterGatewaySessionID(restored.HibernatedSessionID)
 	}
@@ -2963,14 +3721,24 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 	}
 	basePrefix := stripSlotSuffix(baseKey)
 
+	claimMatchedParked := func(s *AcpProjectSession) *AcpProjectSession {
+		if s != nil {
+			s.mu.Lock()
+			s.orphanCapStreak = 0
+			s.claimTurnLocked()
+			s.mu.Unlock()
+		}
+		return s
+	}
+
 	waitAndRecheckClosing := func(closingCand *AcpProjectSession, requireCrypto bool) *AcpProjectSession {
 		if closingCand == nil {
 			return nil
 		}
-		closingCand.waitIfClosing(10 * time.Second)
+		closingCand.waitIfClosing(closingCand.effectiveCloseWaitTimeout())
 		closingCand.mu.Lock()
 		matched := false
-		if closingCand.canResumeHibernatedParkedLocked() {
+		if closingCand.canResumeHibernatedParkedLocked() && !closingCand.isClosingOrAsyncLocked() {
 			for _, tr := range trs {
 				if requireCrypto && !isCryptographicAcpToolCallID(tr.ToolCallID) {
 					continue
@@ -2982,6 +3750,7 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 			}
 		}
 		if matched {
+			closingCand.orphanCapStreak = 0
 			closingCand.claimTurnLocked()
 		}
 		closingCand.mu.Unlock()
@@ -2999,7 +3768,7 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 		}
 		s.mu.Lock()
 		matched := false
-		if !s.closing {
+		if !s.isClosingOrAsyncLocked() {
 			for _, tr := range trs {
 				if _, ok := s.ParkedCalls[tr.ToolCallID]; ok {
 					matched = true
@@ -3017,13 +3786,13 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 		}
 	}
 	if candidate != nil {
-		claimed := markSessionClaimedIfRequested(candidate, true)
+		claimed := claimMatchedParked(candidate)
 		gs.mu.Unlock()
 		return claimed
 	}
 
 	// Second pass: match parked tool IDs preserved when a slot session hibernated with keepResumeState
-	// (or is currently in the CloseSession closing window with HibernatedParkedCallIDs already recorded).
+	// (or is currently in the CloseSession / async closing window with HibernatedParkedCallIDs already recorded).
 	var closingCand *AcpProjectSession
 	closingAmbiguous := false
 	for key, s := range gs.sessions {
@@ -3033,14 +3802,14 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 		s.mu.Lock()
 		matched := false
 		matchedClosing := false
-		if s.canResumeHibernatedParkedLocked() {
+		if s.canResumeHibernatedParkedLocked() && !s.isClosingOrAsyncLocked() {
 			for _, tr := range trs {
 				if s.HibernatedParkedCallIDs[tr.ToolCallID] {
 					matched = true
 					break
 				}
 			}
-		} else if s.closing && len(s.HibernatedParkedCallIDs) > 0 {
+		} else if s.isClosingOrAsyncLocked() && len(s.HibernatedParkedCallIDs) > 0 {
 			for _, tr := range trs {
 				if s.HibernatedParkedCallIDs[tr.ToolCallID] {
 					matchedClosing = true
@@ -3064,7 +3833,7 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 		}
 	}
 	if candidate != nil {
-		claimed := markSessionClaimedIfRequested(candidate, true)
+		claimed := claimMatchedParked(candidate)
 		gs.mu.Unlock()
 		return claimed
 	}
@@ -3094,7 +3863,7 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 				}
 				s.mu.Lock()
 				matched := false
-				if !s.closing {
+				if !s.isClosingOrAsyncLocked() {
 					for _, tr := range trs {
 						if isCryptographicAcpToolCallID(tr.ToolCallID) {
 							if _, ok := s.ParkedCalls[tr.ToolCallID]; ok {
@@ -3114,7 +3883,7 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 				}
 			}
 			if candidate != nil {
-				claimed := markSessionClaimedIfRequested(candidate, true)
+				claimed := claimMatchedParked(candidate)
 				gs.mu.Unlock()
 				return claimed
 			}
@@ -3127,14 +3896,14 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 				s.mu.Lock()
 				matched := false
 				matchedClosing := false
-				if s.canResumeHibernatedParkedLocked() {
+				if s.canResumeHibernatedParkedLocked() && !s.isClosingOrAsyncLocked() {
 					for _, tr := range trs {
 						if isCryptographicAcpToolCallID(tr.ToolCallID) && s.HibernatedParkedCallIDs[tr.ToolCallID] {
 							matched = true
 							break
 						}
 					}
-				} else if s.closing && len(s.HibernatedParkedCallIDs) > 0 {
+				} else if s.isClosingOrAsyncLocked() && len(s.HibernatedParkedCallIDs) > 0 {
 					for _, tr := range trs {
 						if isCryptographicAcpToolCallID(tr.ToolCallID) && s.HibernatedParkedCallIDs[tr.ToolCallID] {
 							matchedClosing = true
@@ -3158,7 +3927,7 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 				}
 			}
 			if candidate != nil {
-				claimed := markSessionClaimedIfRequested(candidate, true)
+				claimed := claimMatchedParked(candidate)
 				gs.mu.Unlock()
 				return claimed
 			}
@@ -3168,7 +3937,7 @@ func (gs *GatewayServer) findSessionWithParkedToolResult(baseKey string, message
 			}
 		}
 	}
-	claimed := markSessionClaimedIfRequested(candidate, true)
+	claimed := claimMatchedParked(candidate)
 	gs.mu.Unlock()
 	return claimed
 }
@@ -3229,30 +3998,102 @@ func isKeepalivePingRequest(messages []map[string]any) bool {
 }
 
 func (gs *GatewayServer) findSessionWithDetachedTurn(baseKey, cwd, sysText, toolFp, reqFp, firstUserFp string, msgCount int) (*AcpProjectSession, bool) {
-	gs.mu.RLock()
-	defer gs.mu.RUnlock()
+	var fn func() string
+	if reqFp != "" {
+		fn = func() string { return reqFp }
+	}
+	return gs.findSessionWithDetachedTurnLazy(baseKey, cwd, sysText, toolFp, fn, firstUserFp, msgCount)
+}
 
+func (gs *GatewayServer) findSessionWithDetachedTurnLazy(baseKey, cwd, sysText, toolFp string, reqFpFn func() string, firstUserFp string, msgCount int) (*AcpProjectSession, bool) {
 	baseStripped := stripSlotSuffix(baseKey)
-	var supersedeCand *AcpProjectSession
+	isFpBase := strings.HasPrefix(baseKey, "fp:")
+	baseFpScope := ""
+	if isFpBase {
+		baseFpScope = extractFpAgentScope(baseKey)
+	}
+
+	type detachedScopeCand struct {
+		key    string
+		sess   *AcpProjectSession
+		sameId bool
+	}
+
+	gs.mu.RLock()
+	var scopeCands []detachedScopeCand
 	for key, s := range gs.sessions {
-		if s == nil || (!sameConversationIdentity(key, baseKey) && !(strings.HasPrefix(baseKey, "fp:") && strings.HasPrefix(key, "fp:") && extractFpAgentScope(key) == extractFpAgentScope(baseKey) && reqFp != "")) {
+		if s == nil {
 			continue
 		}
+		sameId := sameConversationIdentity(key, baseKey)
+		sameFpScope := !sameId && isFpBase && strings.HasPrefix(key, "fp:") && extractFpAgentScope(key) == baseFpScope && reqFpFn != nil
+		if !sameId && !sameFpScope {
+			continue
+		}
+		scopeCands = append(scopeCands, detachedScopeCand{key: key, sess: s, sameId: sameId})
+	}
+	gs.mu.RUnlock()
+	if len(scopeCands) == 0 {
+		return nil, false
+	}
+
+	type detachedHit struct {
+		key       string
+		sess      *AcpProjectSession
+		sameId    bool
+		detReqFp  string
+		detMsgCnt int
+		cwd       string
+		msgCount  int
+		histFp    string
+		sysText   string
+		initSys   string
+		toolFp    string
+	}
+	var detHits []detachedHit
+	for _, sc := range scopeCands {
+		s := sc.sess
 		s.mu.Lock()
 		det := s.detachedTurn
-		matchesExact := det != nil && reqFp != "" && det.reqFp == reqFp && s.Cwd == cwd
-		sameEntryKey := stripSlotSuffix(key) == baseStripped
-		sameHist := firstUserFp != "" && s.HistoryFingerprint != "" && firstUserFp == s.HistoryFingerprint
-		sameTurn1Harness := det != nil && s.MessageCount == 0 && det.msgCount <= 1 &&
-			s.Cwd == cwd && (s.SystemText == sysText || s.InitialSystemText == sysText) &&
-			(s.ToolFingerprint == "" || s.ToolFingerprint == toolFp)
-		canSupersede := det != nil && sameConversationIdentity(key, baseKey) && (sameEntryKey || sameHist || sameTurn1Harness)
-		s.mu.Unlock()
-		if matchesExact {
-			return s, true
+		if det != nil {
+			detHits = append(detHits, detachedHit{
+				key:       sc.key,
+				sess:      s,
+				sameId:    sc.sameId,
+				detReqFp:  det.reqFp,
+				detMsgCnt: det.msgCount,
+				cwd:       s.Cwd,
+				msgCount:  s.MessageCount,
+				histFp:    s.HistoryFingerprint,
+				sysText:   s.SystemText,
+				initSys:   s.InitialSystemText,
+				toolFp:    s.ToolFingerprint,
+			})
 		}
-		if canSupersede && supersedeCand == nil {
-			supersedeCand = s
+		s.mu.Unlock()
+	}
+	if len(detHits) == 0 {
+		return nil, false
+	}
+
+	reqFp := ""
+	if reqFpFn != nil {
+		reqFp = reqFpFn()
+	}
+	var supersedeCand *AcpProjectSession
+	for _, h := range detHits {
+		if reqFp != "" && h.detReqFp == reqFp && h.cwd == cwd {
+			return h.sess, true
+		}
+		if supersedeCand == nil && h.sameId {
+			sameEntryKey := stripSlotSuffix(h.key) == baseStripped
+			sameHist := firstUserFp != "" && h.histFp != "" && firstUserFp == h.histFp
+			sameTurn1Harness := h.msgCount == 0 && h.detMsgCnt <= 1 &&
+				h.cwd == cwd && (h.sysText == sysText || h.initSys == sysText) &&
+				(h.toolFp == "" || h.toolFp == toolFp)
+			if sameEntryKey || sameHist || sameTurn1Harness {
+				supersedeCand = h.sess
+			}
 		}
 	}
 	if supersedeCand != nil {
@@ -3265,29 +4106,93 @@ func (gs *GatewayServer) findSessionWithActiveTurn(baseKey, cwd, reqFp string) (
 	if reqFp == "" {
 		return nil, nil
 	}
-	gs.mu.RLock()
-	defer gs.mu.RUnlock()
+	return gs.findSessionWithActiveTurnLazy(baseKey, cwd, func() string { return reqFp })
+}
+
+func (gs *GatewayServer) findSessionWithActiveTurnLazy(baseKey, cwd string, reqFpFn func() string) (*AcpProjectSession, context.CancelFunc) {
+	if reqFpFn == nil {
+		return nil, nil
+	}
 	baseStripped := stripSlotSuffix(baseKey)
+	isFpBase := strings.HasPrefix(baseKey, "fp:")
+	baseFpScope := ""
+	if isFpBase {
+		baseFpScope = extractFpAgentScope(baseKey)
+	}
+
+	gs.mu.RLock()
+	var cands []*AcpProjectSession
 	for key, s := range gs.sessions {
 		if s == nil {
 			continue
 		}
 		sameScope := stripSlotSuffix(key) == baseStripped || sameConversationIdentity(key, baseKey) ||
-			(strings.HasPrefix(baseKey, "fp:") && strings.HasPrefix(key, "fp:") && extractFpAgentScope(key) == extractFpAgentScope(baseKey))
-		if !sameScope {
+			(isFpBase && strings.HasPrefix(key, "fp:") && extractFpAgentScope(key) == baseFpScope)
+		if sameScope {
+			cands = append(cands, s)
+		}
+	}
+	gs.mu.RUnlock()
+	if len(cands) == 0 {
+		return nil, nil
+	}
+
+	var reqFp string
+	reqFpResolved := false
+	for _, s := range cands {
+		s.mu.Lock()
+		eligible := s.Cwd == cwd && s.detachedTurn == nil && s.activeTurn != nil &&
+			s.activeTurn.CanSoftDetach() && s.activeReqCancel != nil && !s.closing
+		eagerFp := s.activeTurnReqFp
+		s.mu.Unlock()
+		if !eligible {
 			continue
 		}
+		var activeTok uint64
+		var activeFp string
+		if eagerFp != "" {
+			activeFp = eagerFp
+		} else {
+			tok, fn := gs.getActiveReqFpEntry(s)
+			if fn == nil {
+				continue
+			}
+			activeTok = tok
+			activeFp = fn()
+		}
+		if activeFp == "" {
+			continue
+		}
+		if !reqFpResolved {
+			reqFp = reqFpFn()
+			reqFpResolved = true
+		}
+		if reqFp == "" || activeFp != reqFp {
+			continue
+		}
+
 		s.mu.Lock()
-		canCoalesce := s.Cwd == cwd && s.detachedTurn == nil && s.activeTurn != nil &&
-			s.activeTurn.CanSoftDetach() && s.activeTurnReqFp == reqFp && s.activeReqCancel != nil && !s.closing
+		stillEligible := s.Cwd == cwd && s.detachedTurn == nil && s.activeTurn != nil &&
+			s.activeTurn.CanSoftDetach() && s.activeReqCancel != nil && !s.closing
+		sameTurn := false
+		if stillEligible {
+			if eagerFp != "" {
+				sameTurn = s.activeTurnReqFp == reqFp
+			} else {
+				sameTurn = s.activeTurnReqFp == reqFp || (s.activeTurnReqFp == "" && gs.activeReqFpTokenMatches(s, activeTok))
+			}
+		}
 		var cancelFn context.CancelFunc
-		if canCoalesce {
+		if stillEligible && sameTurn {
+			if s.activeTurnReqFp == "" {
+				s.activeTurnReqFp = reqFp
+			}
 			s.coalesceHandoff = true
 			s.claimTurnLocked()
 			cancelFn = s.activeReqCancel
 		}
 		s.mu.Unlock()
-		if canCoalesce && cancelFn != nil {
+		if stillEligible && sameTurn && cancelFn != nil {
 			return s, cancelFn
 		}
 	}
@@ -3518,7 +4423,59 @@ func (gs *GatewayServer) findPreCompactionTarget(compSess *AcpProjectSession, ba
 	return winner.sess.addCompactionPendingLease(winner.sid, 5*time.Minute, markSid)
 }
 
+// precomputedToolsCatalogMatchesBody verifies that body["tools"] has not been replaced post-decode
+// so consumers can safely reuse PrecomputedToolsCatalog without re-hashing the map tree.
+func precomputedToolsCatalogMatchesBody(tc PrecomputedToolsCatalog, rawTools any) bool {
+	if tc.ToolFp == "" {
+		return false
+	}
+	if rawTools == nil {
+		return len(tc.Catalog) == 0
+	}
+	arr, ok := rawTools.([]any)
+	if !ok {
+		return false
+	}
+	if len(arr) == 0 {
+		return len(tc.Catalog) == 0
+	}
+	proj := projectedToolsBodyForCatalog(tc.Catalog, tc.ToolFp)
+	if len(arr) != len(proj) || len(proj) == 0 {
+		return false
+	}
+	// O(1) fast path: exact slice backing-array match from decodeHotAPIRequestBody.
+	if &arr[0] == &proj[0] {
+		return true
+	}
+	// Secondary path: copied projected slice (/v1/responses without custom tools) or Gemini
+	// pre-normalized tools where each element is an untyped {name, description, input_schema} map.
+	for i, item := range arr {
+		m, okM := item.(map[string]any)
+		if !okM {
+			return false
+		}
+		if m["type"] != nil || m["parameters"] != nil {
+			return false
+		}
+		if _, hasIS := m["input_schema"]; !hasIS {
+			return false
+		}
+		pm, _ := proj[i].(map[string]any)
+		if pm == nil {
+			return false
+		}
+		n1, _ := m["name"].(string)
+		n2, _ := pm["name"].(string)
+		if n1 == "" || strings.TrimSpace(n1) != n2 {
+			return false
+		}
+	}
+	return true
+}
+
 func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]any, messages []map[string]any, onDelta func(DeltaChunk)) (outRes TurnResult, outErr error) {
+	recordMonitorTripActivity("")
+	defer recordMonitorTripActivity("")
 	ctx := context.Background()
 	if r != nil {
 		ctx = r.Context()
@@ -3529,8 +4486,14 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 	rawSys := rawSystemText(body["system"])
 	sysText := PruneClientSystemPrompt(rawSys)
 	cwd := extractCwdFromSystem(sysText, messages)
-	toolsCatalog := sanitizeToolsCatalog(body["tools"])
-	toolFp, toolDigests := toolCatalogFingerprintAndDigests(toolsCatalog)
+	var toolsCatalog []ToolDef
+	var toolFp string
+	var toolDigests []string
+	if precomp, ok := precomputedToolsCatalogFromContext(ctx); ok && precomputedToolsCatalogMatchesBody(precomp, body["tools"]) {
+		toolsCatalog, toolFp, toolDigests = precomp.Catalog, precomp.ToolFp, precomp.ToolDigests
+	} else {
+		toolsCatalog, toolFp, toolDigests = sanitizeAndHashTools(body["tools"])
+	}
 	isStandaloneCompaction := isStandaloneCompactionSummary(sysText, toolsCatalog, messages)
 	ctx = withStandaloneCompaction(ctx, isStandaloneCompaction)
 	modelStr, _ := body["model"].(string)
@@ -3583,18 +4546,21 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 	firstUserFp := computeFirstUserFingerprint(messages)
 	baseKey := deriveConversationKeyWithFirstFp(r, body, sysText, toolsCatalog, messages, firstUserFp)
 	clientIdent := DetectClientIdentity(r, body, baseKey, rawSys, sysText, body["tools"])
-	turnDir := extractTurnPromptDirective(body)
+	turnDir := extractTurnPromptDirectiveWithCatalog(body, toolsCatalog)
 	ctx = withTurnDirective(ctx, turnDir)
 	ctx = withFirstUserFingerprint(ctx, firstUserFp)
 	ctx = withToolCatalogFp(ctx, toolFp)
-	reqFp := computeTurnRequestFingerprintPrecomputed(modelID, thoughtLevel, cwd, toolDigests, messages, turnDir.FingerprintToken())
-	ctx = withRequestFingerprint(ctx, reqFp)
+	lazyReqFp := sync.OnceValue(func() string {
+		return computeTurnRequestFingerprintPrecomputed(modelID, thoughtLevel, cwd, toolDigests, messages, turnDir.FingerprintToken())
+	})
+	ctx = withLazyRequestFingerprint(ctx, lazyReqFp)
 
-	if detSess, matched := gs.findSessionWithDetachedTurn(baseKey, cwd, sysText, toolFp, reqFp, firstUserFp, len(messages)); detSess != nil {
+	if detSess, matched := gs.findSessionWithDetachedTurnLazy(baseKey, cwd, sysText, toolFp, lazyReqFp, firstUserFp, len(messages)); detSess != nil {
 		if err := detSess.acquireTurnQueue(ctx); err != nil {
 			return TurnResult{}, err
 		}
 		if matched {
+			reqFp := lazyReqFp()
 			detSess.mu.Lock()
 			detSess.setClientIdentityLocked(clientIdent)
 			detSess.mu.Unlock()
@@ -3606,16 +4572,20 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 				} else {
 					compRef.release()
 				}
+				gs.syncSessionGauge(detSess)
 				return res, err
 			}
 			compRef.release()
+			gs.syncSessionGauge(detSess)
 		} else {
 			detSess.AbortDetachedTurn("superseded_by_new_request")
 			detSess.releaseTurnQueue()
+			gs.syncSessionGauge(detSess)
 		}
 	}
 
-	if actSess, cancelPrev := gs.findSessionWithActiveTurn(baseKey, cwd, reqFp); actSess != nil {
+	if actSess, cancelPrev := gs.findSessionWithActiveTurnLazy(baseKey, cwd, lazyReqFp); actSess != nil {
+		reqFp := lazyReqFp()
 		actClaimReleased := false
 		releaseActClaim := func() {
 			if !actClaimReleased {
@@ -3624,6 +4594,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 			}
 		}
 		defer releaseActClaim()
+		defer gs.syncSessionGauge(actSess)
 		cancelPrev()
 		if err := actSess.acquireTurnQueue(ctx); err != nil {
 			var orphanRes TurnResult
@@ -3725,17 +4696,24 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 			parkedSess.lastCompletedCompactionTarget = nil
 		}
 		setSessionPendingSystemLocked(parkedSess, rawSys, sysText)
-		parkedSess.activeTurnReqFp = reqFp
+		parkedSess.activeTurnReqFp = ""
 		parkedSess.activeReqCancel = cancelActive
 		parkedSess.coalesceHandoff = false
 		parkedSess.mu.Unlock()
 		staleParkedCompRef.release()
+		activeFpTok := gs.setActiveReqFpFn(parkedSess, lazyReqFp)
+		defer gs.clearActiveReqFpFn(parkedSess, activeFpTok)
+		defer gs.syncSessionGauge(parkedSess)
 
 		res, err := parkedSess.RunTurn(turnCtx, messages, toolsCatalog, thoughtLevel, onDelta, &sel)
 		var leftoverParkedRef *compactionTargetRef
 		var displacedParkedRef *compactionTargetRef
 		parkedSess.mu.Lock()
 		handedOff := parkedSess.coalesceHandoff || parkedSess.turnClaimCount > 1
+		var reqFp string
+		if handedOff || parkedSess.lastCompletedReqFp != "" {
+			reqFp = lazyReqFp()
+		}
 		if handedOff && err == nil && parkedSess.lastCompletedReqFp != reqFp && reqFp != "" &&
 			len(res.ToolCalls) == 0 && res.FailedNotice == "" && DetectAntigravitySoftError(res.Text) == nil {
 			parkedSess.lastCompletedReqFp = reqFp
@@ -3747,7 +4725,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 				parkedSess.activeCompactionTarget = nil
 			}
 		}
-		handoffActive := handedOff && (isSoftDetachedErr(err) || (err == nil && parkedSess.lastCompletedReqFp == reqFp))
+		handoffActive := handedOff && (isSoftDetachedErr(err) || (err == nil && reqFp != "" && parkedSess.lastCompletedReqFp == reqFp))
 		if !handoffActive {
 			leftoverParkedRef = parkedSess.activeCompactionTarget
 			parkedSess.activeCompactionTarget = nil
@@ -3771,6 +4749,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 			parkedSess.releaseTurnClaimLocked()
 		}
 		parkedSess.mu.Unlock()
+		gs.clearActiveReqFpFn(parkedSess, activeFpTok)
 		displacedParkedRef.release()
 		releaseParkedQueue()
 		if isOneShotCompaction {
@@ -3778,6 +4757,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 		} else {
 			leftoverParkedRef.release()
 		}
+		gs.syncSessionGauge(parkedSess)
 		return res, err
 	}
 
@@ -3805,11 +4785,11 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 	waitedClosing := false
 	for _, s := range closingTargets {
 		s.mu.Lock()
-		isClosing := s.closingDone != nil
+		isClosing := s.isClosingOrAsyncLocked()
 		s.mu.Unlock()
 		if isClosing {
 			waitedClosing = true
-			s.waitIfClosing(3 * time.Second)
+			s.waitIfClosing(s.effectiveCloseWaitTimeout())
 		}
 	}
 	if waitedClosing && len(extractToolResultsFromMessages(messages)) > 0 {
@@ -3867,15 +4847,22 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 			}
 			setSessionPendingSystemLocked(abortedParked, rawSys, sysText)
 			abortedParked.explicitCompactionReq = isExplicitCompaction || isInConvCompaction
-			abortedParked.activeTurnReqFp = reqFp
+			abortedParked.activeTurnReqFp = ""
 			abortedParked.activeReqCancel = cancelActive
 			abortedParked.coalesceHandoff = false
 			abortedParked.mu.Unlock()
 			staleAbortedCompRef.release()
+			abortedFpTok := gs.setActiveReqFpFn(abortedParked, lazyReqFp)
+			defer gs.clearActiveReqFpFn(abortedParked, abortedFpTok)
+			defer gs.syncSessionGauge(abortedParked)
 			res, err := abortedParked.RunTurn(turnCtx, messages, toolsCatalog, thoughtLevel, onDelta, &sel)
 			abortedParked.mu.Lock()
 			abortedParked.explicitCompactionReq = false
 			handedOff := abortedParked.coalesceHandoff || abortedParked.turnClaimCount > 1
+			var reqFp string
+			if handedOff || abortedParked.lastCompletedReqFp != "" {
+				reqFp = lazyReqFp()
+			}
 			var displacedAbortedRef, leftoverAbortedRef *compactionTargetRef
 			if err == nil && handedOff && reqFp != "" && abortedParked.lastCompletedReqFp != reqFp &&
 				len(res.ToolCalls) == 0 && res.FailedNotice == "" && DetectAntigravitySoftError(res.Text) == nil {
@@ -3888,7 +4875,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 					abortedParked.activeCompactionTarget = nil
 				}
 			}
-			handoffActive := handedOff && (isSoftDetachedErr(err) || (err == nil && abortedParked.lastCompletedReqFp == reqFp))
+			handoffActive := handedOff && (isSoftDetachedErr(err) || (err == nil && reqFp != "" && abortedParked.lastCompletedReqFp == reqFp))
 			if !handoffActive {
 				leftoverAbortedRef = abortedParked.activeCompactionTarget
 				abortedParked.activeCompactionTarget = nil
@@ -3912,6 +4899,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 				abortedParked.releaseTurnClaimLocked()
 			}
 			abortedParked.mu.Unlock()
+			gs.clearActiveReqFpFn(abortedParked, abortedFpTok)
 			displacedAbortedRef.release()
 			releaseAbortedQueue()
 			if isOneShotCompaction {
@@ -3919,6 +4907,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 			} else {
 				leftoverAbortedRef.release()
 			}
+			gs.syncSessionGauge(abortedParked)
 			return res, err
 		}
 	}
@@ -3968,18 +4957,25 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 	displacedCompRef := sess.activeCompactionTarget
 	sess.activeCompactionTarget = boundTargetRef
 	setSessionPendingSystemLocked(sess, rawSys, sysText)
-	sess.activeTurnReqFp = reqFp
+	sess.activeTurnReqFp = ""
 	sess.activeReqCancel = cancelActive
 	sess.coalesceHandoff = false
 	sess.mu.Unlock()
 	staleCompletedRef.release()
 	displacedCompRef.release()
+	activeFpTok := gs.setActiveReqFpFn(sess, lazyReqFp)
+	defer gs.clearActiveReqFpFn(sess, activeFpTok)
+	defer gs.syncSessionGauge(sess)
 
 	res, err := sess.RunTurn(turnCtx, messages, toolsCatalog, thoughtLevel, onDelta, &sel)
 	var leftoverCompRef *compactionTargetRef
 	var displacedCompletedRef *compactionTargetRef
 	sess.mu.Lock()
 	handedOff := sess.coalesceHandoff || sess.turnClaimCount > 1
+	var reqFp string
+	if handedOff || sess.lastCompletedReqFp != "" {
+		reqFp = lazyReqFp()
+	}
 	if handedOff && err == nil && sess.lastCompletedReqFp != reqFp && reqFp != "" &&
 		len(res.ToolCalls) == 0 && res.FailedNotice == "" && DetectAntigravitySoftError(res.Text) == nil {
 		// Coalesce handoff arrived after finalizeCompletedTurn -> recordRecentCompletedTurn;
@@ -3993,7 +4989,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 			sess.activeCompactionTarget = nil
 		}
 	}
-	handoffActive := handedOff && (isSoftDetachedErr(err) || (err == nil && sess.lastCompletedReqFp == reqFp))
+	handoffActive := handedOff && (isSoftDetachedErr(err) || (err == nil && reqFp != "" && sess.lastCompletedReqFp == reqFp))
 	if !handoffActive {
 		leftoverCompRef = sess.activeCompactionTarget
 		sess.activeCompactionTarget = nil
@@ -4017,6 +5013,7 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 		sess.releaseTurnClaimLocked()
 	}
 	sess.mu.Unlock()
+	gs.clearActiveReqFpFn(sess, activeFpTok)
 	displacedCompletedRef.release()
 	releaseSessQueue()
 	if isOneShotCompaction {
@@ -4024,19 +5021,29 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 	} else {
 		leftoverCompRef.release()
 	}
+	gs.syncSessionGauge(sess)
 	return res, err
 }
 
 func (gs *GatewayServer) GetStats() map[string]any {
 	gs.mu.RLock()
-	defer gs.mu.RUnlock()
+	snapSessions := make([]sessionSnapEntry, 0, len(gs.sessions))
+	for key, s := range gs.sessions {
+		if s != nil {
+			snapSessions = append(snapSessions, sessionSnapEntry{key: key, sess: s})
+		}
+	}
+	gs.mu.RUnlock()
 
 	var projects []map[string]any
 	liveWorkers := 0
 	hibernatedCount := 0
 	parkedCalls := 0
-	for key, s := range gs.sessions {
+	for _, entry := range snapSessions {
+		key := entry.key
+		s := entry.sess
 		s.mu.Lock()
+		contrib, seq := s.captureGaugeContribLocked()
 		if s.SessionID != "" {
 			liveWorkers++
 			parkedCalls += len(s.ParkedCalls)
@@ -4045,6 +5052,7 @@ func (gs *GatewayServer) GetStats() map[string]any {
 		}
 		if s.SessionID == "" && !s.IsBusy {
 			s.mu.Unlock()
+			gs.applySessionGaugeContrib(s, contrib, seq)
 			continue
 		}
 		turnsCopy := append([]TurnHistoryEntry(nil), s.TurnHistory...)
@@ -4078,6 +5086,7 @@ func (gs *GatewayServer) GetStats() map[string]any {
 		}
 		projects = append(projects, proj)
 		s.mu.Unlock()
+		gs.applySessionGaugeContrib(s, contrib, seq)
 	}
 
 	sort.Slice(projects, func(i, j int) bool {
@@ -4140,7 +5149,13 @@ func (gs *GatewayServer) GetStats() map[string]any {
 
 func (gs *GatewayServer) CollectDashboardTelemetry(gwSids map[string]bool) ([]map[string]any, []map[string]any) {
 	gs.mu.RLock()
-	defer gs.mu.RUnlock()
+	snapSessions := make([]sessionSnapEntry, 0, len(gs.sessions))
+	for key, s := range gs.sessions {
+		if s != nil {
+			snapSessions = append(snapSessions, sessionSnapEntry{key: key, sess: s})
+		}
+	}
+	gs.mu.RUnlock()
 
 	type dashTurnCandidate struct {
 		convKey      string
@@ -4153,8 +5168,11 @@ func (gs *GatewayServer) CollectDashboardTelemetry(gwSids map[string]bool) ([]ma
 	var liveSessions []map[string]any
 	var turnCandidates []dashTurnCandidate
 
-	for key, s := range gs.sessions {
+	for _, entry := range snapSessions {
+		key := entry.key
+		s := entry.sess
 		s.mu.Lock()
+		contrib, seq := s.captureGaugeContribLocked()
 		lastSid := ""
 		if s.SessionID != "" {
 			gwSids[strings.ToLower(s.SessionID)] = true
@@ -4274,6 +5292,7 @@ func (gs *GatewayServer) CollectDashboardTelemetry(gwSids map[string]bool) ([]ma
 			})
 		}
 		s.mu.Unlock()
+		gs.applySessionGaugeContrib(s, contrib, seq)
 	}
 
 	// Sort liveSessions deterministically by creation time (then convKey) so cards never jump around on refresh

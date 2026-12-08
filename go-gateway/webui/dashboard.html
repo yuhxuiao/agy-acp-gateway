@@ -1768,6 +1768,7 @@ function setHTML(id, html, allowSkipSelection = false) {
   domCache.set(id, html);
   el.innerHTML = html;
   enhanceAtelierSelects(el);
+  if (el.querySelector('[data-countdown-until]')) tickCountdowns(el);
   return true;
 }
 
@@ -2063,14 +2064,16 @@ function fmtMonitorCountdown(iso, expiredText = '即将恢复') {
   return s + 's';
 }
 
-function tickCountdowns() {
-  if (document.hidden) return;
-  const nodes = document.querySelectorAll('[data-countdown-until]');
+function tickCountdowns(root = document) {
+  const scope = (root && typeof root.querySelectorAll === 'function') ? root : document;
+  if (scope === document && document.hidden) return;
+  const nodes = scope.querySelectorAll('[data-countdown-until]');
   if (!nodes.length) return;
   nodes.forEach(el => {
     const iso = el.dataset.countdownUntil || '';
     if (!iso) return;
-    el.textContent = fmtMonitorCountdown(iso, el.dataset.countdownExpired || '即将恢复');
+    const expiredText = el.dataset.countdownExpired !== undefined ? el.dataset.countdownExpired : '即将恢复';
+    el.textContent = fmtMonitorCountdown(iso, expiredText);
   });
 }
 
@@ -3009,12 +3012,11 @@ function buildHealthBadgesHTML(schedState, isActiveTarget, health, opts = {}) {
   }
   const mon = resolveAccountMonitor(opts.accountId, h, opts.poolStats);
   if (mon.tripped) {
-    const cd = fmtMonitorCountdown(mon.tripUntil);
     const monTip = '5 小时工具安全检查次数触发 429 限制' +
       (mon.tripUntil ? ', 预计 ' + fmtLogTime(mon.tripUntil) + ' 恢复' : '') +
       ' (含工具请求会自动换号或返回 429, 纯文本不受影响, 可手动清除)';
     const cdSpan = mon.tripUntil
-      ? ' <span data-countdown-until="' + esc(mon.tripUntil) + '">' + esc(cd) + '</span>'
+      ? ' <span data-countdown-until="' + esc(mon.tripUntil) + '">--</span>'
       : '';
     out.push('<span class="pool-badge bad num" title="' + esc(monTip) + '">' + svg('shield') + '检查 429' + cdSpan + '</span>');
   } else if (mon.zone === 'yellow') {
@@ -3282,7 +3284,12 @@ function toggleQuotaCollapse(nextVal) {
   try { localStorage.setItem('acp.quotaCollapsed', state.quotaCollapsed ? '1' : '0'); } catch (e) {}
   applyQuotaCollapseUI();
   if (state.data) {
-    renderQuotaMiniBar(projectInstanceView(state.data), state.data);
+    const view = projectInstanceView(state.data);
+    if (state.quotaCollapsed) {
+      renderQuotaMiniBar(view, state.data);
+    } else {
+      renderPools(view, state.data, false);
+    }
   }
 }
 
@@ -3356,6 +3363,7 @@ function renderQuotaMiniBar(d, rootData = d) {
 }
 
 function renderMultiInstanceQuotaCards(rootData, fromPoll = false) {
+  if (state.quotaCollapsed) return;
   const wrap = document.getElementById('quota-multi');
   const ctrlBar = document.getElementById('pool-ctrl-bar');
   const single = document.getElementById('quota-single');
@@ -3601,90 +3609,95 @@ function renderMultiInstanceQuotaCards(rootData, fromPoll = false) {
 
 function renderPools(d, rootData = d, fromPoll = false) {
   const q = d.quota || {};
-  const W = d.windows || {};
-  const gw5 = W.window5h || {}, gwk = W.windowWeekly || {};
-
-  const gp = q.geminiPool || { state: q.status === 'loading' ? 'loading' : (q.status === 'error' ? 'error' : 'not_enabled'), error: q.error };
-  const gKnown = gp.state === 'known' || gp.state === 'stale';
-  const g = (q.groups || []).find(x => /^gemini\s+models$/i.test(x.name)) || (q.groups || []).find(x => /gemini/i.test(x.name)) || {};
-  const b5 = (g.buckets || []).find(x => x.window === '5h');
-  const bw = (g.buckets || []).find(x => x.window === 'weekly');
-  const ded = q.deduction || {};
-  const gWkExhausted = !!(bw && bw.remainingFraction <= 0.0005);
-
-  const isProPlan = q.planTier === 'pro';
-  const unknownCaps = q.planTier === 'ultra_5x';
-  const gemCap5hFallback = unknownCaps ? null : (isProPlan ? 10 : 200);
-  const gemCapWkFallback = unknownCaps ? null : (isProPlan ? 35 : 800);
-  const tpCap5hFallback = unknownCaps ? null : (isProPlan ? 2.5 : 25);
-  const tpCapWkFallback = unknownCaps ? null : (isProPlan ? 5 : 50);
-
   const visPoolInsts = getVisibleInstances(rootData);
+  const pr = rootData && rootData.poolRouting ? rootData.poolRouting : null;
+  const isMultiAll = (isMultiInstances(rootData) || !!(pr && pr.poolStats && pr.poolStats.totalAccounts > 1)) && state.inst === 'ALL';
   const activeSingleInst = visPoolInsts.length
     ? (state.inst !== 'ALL' ? visPoolInsts.find(x => x && x.id === state.inst) : visPoolInsts[0])
     : null;
   const activeSingleId = (d && d.instanceId) || (activeSingleInst && activeSingleInst.id) || 'primary';
   const activeSingleAcc = (accState.accounts || []).find(a => a && a.id === activeSingleId) || null;
   const activeSingleShared = isSharedAccount(activeSingleInst || d, activeSingleAcc);
-  const gemAgyVer = (d.gateway && d.gateway.agyVersion) || '';
-  const gemAgentMode = (d.gateway && d.gateway.agentMode) || '';
-  setHTML('b-gem', poolBadgeHTML(gp.state, gp.updatedAt, q.argonPool, q.planLabel) + (activeSingleShared ? '' : buildBurnAnomalyPillsHTML(ded, gemAgyVer, gemAgentMode)));
-  setPoolGauge('gem', '5h', b5 ? b5.remainingFraction : null, gp.state, b5 && b5.resetTime, gw5.idle, gWkExhausted);
-  setPoolGauge('gem', 'wk', bw ? bw.remainingFraction : null, gp.state, bw && bw.resetTime, gwk.idle, gWkExhausted);
-  setHTML('f-gem', poolMetricCells({
-    used5h: ded.poolUsed5hUsd,
-    cap5h: ded.cap5hUsd || gemCap5hFallback,
-    local5h: ded.localTotal5hUsd,
-    steps5h: ded.localSteps5h != null ? ded.localSteps5h : null,
-    idle5h: gw5.idle,
-    mon5hUsd: ded.monitorEst5hUsd || 0,
-    mon5hCalls: ded.monitorCalls5h || 0,
-    mon5hEsc: ded.monitorEscalated5h || 0,
-    usedWk: ded.poolUsedWeeklyUsd,
-    capWk: ded.capWeeklyUsd || gemCapWkFallback,
-    localWk: ded.localTotalWeeklyUsd,
-    stepsWk: ded.localStepsWeekly != null ? ded.localStepsWeekly : null,
-    monWkUsd: ded.monitorEstWeeklyUsd || 0,
-    monWkCalls: ded.monitorCallsWeekly || 0,
-    monWkEsc: ded.monitorEscalatedWeekly || 0,
-    impliedCap5h: ded.impliedCap5hUsd,
-    impliedCapWk: ded.impliedCapWeeklyUsd,
-    ratio5hToWk: ded.ratio5hToWeekly,
-    deltaRatio5hToWk: ded.deltaRatio5hToWeekly,
-    effTok99: ded.remEffectiveTokensAt99PctCache != null ? ded.remEffectiveTokensAt99PctCache : ded.rem5hTokensAt99PctCache,
-    effTok0: ded.remEffectiveTokensAt0PctCache != null ? ded.remEffectiveTokensAt0PctCache : ded.rem5hTokensAt0PctCache,
-    effRemUsd: ded.effectiveRemUsd != null ? ded.effectiveRemUsd : ded.poolRem5hUsd,
-    bottleneck: ded.bottleneck || '5h',
-    known: gKnown,
-  }));
-  setHTML('a-gem', poolAlertHTML(gp.state, gp.error));
 
-  const tp = q.thirdPartyPool || {};
-  const tst = tp.state || (tp.available ? 'known' : (q.status === 'loading' ? 'loading' : (q.status === 'error' ? 'error' : 'not_enabled')));
-  const tKnown = tst === 'known' || tst === 'stale';
-  const t5 = tp.window5h || {}, tw = tp.windowWeekly || {};
-  const tWkExhausted = !!(tw.remainingFraction != null && tw.remainingFraction <= 0.0005);
+  if (!state.quotaCollapsed && !isMultiAll) {
+    const W = d.windows || {};
+    const gw5 = W.window5h || {}, gwk = W.windowWeekly || {};
 
-  setHTML('b-tp', poolBadgeHTML(tst, tp.updatedAt, null, q.planLabel));
-  setPoolGauge('tp', '5h', t5.remainingFraction, tst, t5.reset, t5.idle, tWkExhausted);
-  setPoolGauge('tp', 'wk', tw.remainingFraction, tst, tw.reset, tw.idle, tWkExhausted);
-  setHTML('f-tp', poolMetricCells({
-    used5h: tp.poolUsed5hUsd,
-    cap5h: tp.cap5hUsd || tpCap5hFallback,
-    local5h: t5.localCostUsd,
-    steps5h: t5.steps,
-    idle5h: t5.idle,
-    usedWk: tp.poolUsedWeeklyUsd,
-    capWk: tp.capWeeklyUsd || tpCapWkFallback,
-    localWk: tw.localCostUsd,
-    stepsWk: tw.steps,
-    effTok99: tp.remEffectiveTokensAt99PctCache,
-    effTok0: tp.remEffectiveTokensAt0PctCache,
-    effRemUsd: tp.effectiveRemUsd,
-    bottleneck: tp.bottleneck || '5h',
-    known: tKnown,
-  }));
-  setHTML('a-tp', poolAlertHTML(tst, tp.error));
+    const gp = q.geminiPool || { state: q.status === 'loading' ? 'loading' : (q.status === 'error' ? 'error' : 'not_enabled'), error: q.error };
+    const gKnown = gp.state === 'known' || gp.state === 'stale';
+    const g = (q.groups || []).find(x => /^gemini\s+models$/i.test(x.name)) || (q.groups || []).find(x => /gemini/i.test(x.name)) || {};
+    const b5 = (g.buckets || []).find(x => x.window === '5h');
+    const bw = (g.buckets || []).find(x => x.window === 'weekly');
+    const ded = q.deduction || {};
+    const gWkExhausted = !!(bw && bw.remainingFraction <= 0.0005);
+
+    const isProPlan = q.planTier === 'pro';
+    const unknownCaps = q.planTier === 'ultra_5x';
+    const gemCap5hFallback = unknownCaps ? null : (isProPlan ? 10 : 200);
+    const gemCapWkFallback = unknownCaps ? null : (isProPlan ? 35 : 800);
+    const tpCap5hFallback = unknownCaps ? null : (isProPlan ? 2.5 : 25);
+    const tpCapWkFallback = unknownCaps ? null : (isProPlan ? 5 : 50);
+
+    const gemAgyVer = (d.gateway && d.gateway.agyVersion) || '';
+    const gemAgentMode = (d.gateway && d.gateway.agentMode) || '';
+    setHTML('b-gem', poolBadgeHTML(gp.state, gp.updatedAt, q.argonPool, q.planLabel) + (activeSingleShared ? '' : buildBurnAnomalyPillsHTML(ded, gemAgyVer, gemAgentMode)));
+    setPoolGauge('gem', '5h', b5 ? b5.remainingFraction : null, gp.state, b5 && b5.resetTime, gw5.idle, gWkExhausted);
+    setPoolGauge('gem', 'wk', bw ? bw.remainingFraction : null, gp.state, bw && bw.resetTime, gwk.idle, gWkExhausted);
+    setHTML('f-gem', poolMetricCells({
+      used5h: ded.poolUsed5hUsd,
+      cap5h: ded.cap5hUsd || gemCap5hFallback,
+      local5h: ded.localTotal5hUsd,
+      steps5h: ded.localSteps5h != null ? ded.localSteps5h : null,
+      idle5h: gw5.idle,
+      mon5hUsd: ded.monitorEst5hUsd || 0,
+      mon5hCalls: ded.monitorCalls5h || 0,
+      mon5hEsc: ded.monitorEscalated5h || 0,
+      usedWk: ded.poolUsedWeeklyUsd,
+      capWk: ded.capWeeklyUsd || gemCapWkFallback,
+      localWk: ded.localTotalWeeklyUsd,
+      stepsWk: ded.localStepsWeekly != null ? ded.localStepsWeekly : null,
+      monWkUsd: ded.monitorEstWeeklyUsd || 0,
+      monWkCalls: ded.monitorCallsWeekly || 0,
+      monWkEsc: ded.monitorEscalatedWeekly || 0,
+      impliedCap5h: ded.impliedCap5hUsd,
+      impliedCapWk: ded.impliedCapWeeklyUsd,
+      ratio5hToWk: ded.ratio5hToWeekly,
+      deltaRatio5hToWk: ded.deltaRatio5hToWeekly,
+      effTok99: ded.remEffectiveTokensAt99PctCache != null ? ded.remEffectiveTokensAt99PctCache : ded.rem5hTokensAt99PctCache,
+      effTok0: ded.remEffectiveTokensAt0PctCache != null ? ded.remEffectiveTokensAt0PctCache : ded.rem5hTokensAt0PctCache,
+      effRemUsd: ded.effectiveRemUsd != null ? ded.effectiveRemUsd : ded.poolRem5hUsd,
+      bottleneck: ded.bottleneck || '5h',
+      known: gKnown,
+    }));
+    setHTML('a-gem', poolAlertHTML(gp.state, gp.error));
+
+    const tp = q.thirdPartyPool || {};
+    const tst = tp.state || (tp.available ? 'known' : (q.status === 'loading' ? 'loading' : (q.status === 'error' ? 'error' : 'not_enabled')));
+    const tKnown = tst === 'known' || tst === 'stale';
+    const t5 = tp.window5h || {}, tw = tp.windowWeekly || {};
+    const tWkExhausted = !!(tw.remainingFraction != null && tw.remainingFraction <= 0.0005);
+
+    setHTML('b-tp', poolBadgeHTML(tst, tp.updatedAt, null, q.planLabel));
+    setPoolGauge('tp', '5h', t5.remainingFraction, tst, t5.reset, t5.idle, tWkExhausted);
+    setPoolGauge('tp', 'wk', tw.remainingFraction, tst, tw.reset, tw.idle, tWkExhausted);
+    setHTML('f-tp', poolMetricCells({
+      used5h: tp.poolUsed5hUsd,
+      cap5h: tp.cap5hUsd || tpCap5hFallback,
+      local5h: t5.localCostUsd,
+      steps5h: t5.steps,
+      idle5h: t5.idle,
+      usedWk: tp.poolUsedWeeklyUsd,
+      capWk: tp.capWeeklyUsd || tpCapWkFallback,
+      localWk: tw.localCostUsd,
+      stepsWk: tw.steps,
+      effTok99: tp.remEffectiveTokensAt99PctCache,
+      effTok0: tp.remEffectiveTokensAt0PctCache,
+      effRemUsd: tp.effectiveRemUsd,
+      bottleneck: tp.bottleneck || '5h',
+      known: tKnown,
+    }));
+    setHTML('a-tp', poolAlertHTML(tst, tp.error));
+  }
 
   const latestVisUpdatedAt = visPoolInsts.reduce((best, x) => {
     const u = x && x.quota && x.quota.updatedAt;
@@ -3702,12 +3715,13 @@ function renderPools(d, rootData = d, fromPoll = false) {
             ? (q.error === '账号已停用' ? '已停用' : '待授权')
             : '读取异常');
   document.getElementById('quota-note').textContent = note;
-  renderMultiInstanceQuotaCards(rootData, fromPoll);
+  if (!state.quotaCollapsed) {
+    renderMultiInstanceQuotaCards(rootData, fromPoll);
+  }
   applyQuotaCollapseUI();
   renderQuotaMiniBar(d, rootData);
 
-  const ctrlBar = document.getElementById('pool-ctrl-bar');
-  const showSingleMonPills = !ctrlBar || ctrlBar.hidden;
+  const showSingleMonPills = !(isMultiAll && pr);
   if (showSingleMonPills) {
     const ps = (rootData && rootData.poolRouting && rootData.poolRouting.poolStats) || accState.poolStats || {};
     const singleInst = visPoolInsts.length
@@ -3734,8 +3748,7 @@ function renderPools(d, rootData = d, fromPoll = false) {
       pills.push('<span class="pool-badge warn" title="' + esc(verificationReasonText(singleHealth)) + '">' + svg('triangle-alert') + '需验证</span>');
     }
     if (mon.tripped) {
-      const cd = fmtMonitorCountdown(mon.tripUntil);
-      const cdSpan = mon.tripUntil ? ' <span data-countdown-until="' + esc(mon.tripUntil) + '">' + esc(cd) + '</span>' : '';
+      const cdSpan = mon.tripUntil ? ' <span data-countdown-until="' + esc(mon.tripUntil) + '">--</span>' : '';
       pills.push('<span class="pool-badge bad num" title="' + esc(monitorBudgetTooltip(mon)) + '">' + svg('shield') + '检查 429' + cdSpan + '</span>');
     } else if (mon.zone === 'yellow') {
       pills.push('<span class="pool-badge warn" title="' + esc(monitorBudgetTooltip(mon)) + '">' + svg('shield') + '接近上限</span>');
@@ -3877,9 +3890,8 @@ function renderBanners(d, rootData = d) {
   const monSummary = collectMonitorSummary(bannerCands, scopedPs);
   if (monSummary.tripped.length > 0) {
     const chips = monSummary.tripped.map(it => {
-      const cd = fmtMonitorCountdown(it.tripUntil);
       const cdHtml = it.tripUntil
-        ? ' · 剩余 <span class="mono" data-countdown-until="' + esc(it.tripUntil) + '">' + esc(cd) + '</span>'
+        ? ' · 剩余 <span class="mono" data-countdown-until="' + esc(it.tripUntil) + '">--</span>'
         : '';
       return '<span class="route-chip">' + esc(it.label) + cdHtml + '</span>';
     }).join('');
@@ -4193,6 +4205,8 @@ function calcWireStreamTps(outTok, ttftMs, elapsedMs) {
   return v > 0 && v <= 1200 ? v : 0;
 }
 
+const sessionFallbackUntilMap = new Map();
+
 function renderSessions(d) {
   const list = d.liveSessions || [];
   const wb = resolveDisplayWorkerBudget(d);
@@ -4205,9 +4219,12 @@ function renderSessions(d) {
   }
   document.getElementById('sess-note').textContent = noteParts.join(' · ');
   if (!list.length) {
+    sessionFallbackUntilMap.clear();
     setHTML('sessions', '<div class="empty">' + svg('moon') + '<span>当前无活跃驻留会话，新请求到达时自动拉起</span></div>');
     return;
   }
+  const snapNowMs = (d.now && !isNaN(Date.parse(d.now))) ? Date.parse(d.now) : Date.now();
+  const seenFbKeys = new Set();
   const html = '<div class="sessions">' + list.map(s => {
     const famKey = modelFamilyOf(s.family, s.model);
     const sessColor = modelColorOf(s.family, s.model);
@@ -4224,15 +4241,27 @@ function renderSessions(d) {
     if (s.capacityFallbackTier) {
       const fbLabel = Object.hasOwn(TIER, s.capacityFallbackTier) ? TIER[s.capacityFallbackTier] : s.capacityFallbackTier;
       const rem = Number(s.capacityFallbackRemainingSec) || 0;
-      const remTxt = rem > 0 ? (rem >= 60 ? Math.floor(rem / 60) + 'm' + (rem % 60 ? (rem % 60) + 's' : '') : rem + 's') : '';
       const strikes = Number(s.capacityFallbackStrikes) || 0;
       const reasonMap = { capacity_429: '高档容量 429', zero_cache_degrade: '长上下文连续零缓存' };
       const reasonTxt = reasonMap[s.capacityFallbackReason] || s.capacityFallbackReason || '容量保护';
       const tipParts = ['降档锁定至 ' + fbLabel, '原因: ' + reasonTxt];
       if (strikes > 0) tipParts.push('连续降档 ' + strikes + ' 次');
-      if (remTxt) tipParts.push('剩余冷却 ' + remTxt + ' 后在安全边界探测恢复');
-      else tipParts.push('等待安全边界探测恢复');
-      fbBadge = '<span class="tier pending" title="' + esc(tipParts.join(' · ')) + '">' + svg('timer') + '降档锁定 ' + esc(fbLabel) + (remTxt ? ' ' + esc(remTxt) : '') + '</span>';
+      let cdSpan = '';
+      if (rem > 0) {
+        const fbKey = String(s.sessionId || s.convKey || '') + ':' + s.capacityFallbackTier + ':' + strikes;
+        seenFbKeys.add(fbKey);
+        const rawUntilMs = snapNowMs + rem * 1000;
+        const prevUntilMs = sessionFallbackUntilMap.get(fbKey);
+        const stableUntilMs = (prevUntilMs != null && Math.abs(prevUntilMs - rawUntilMs) <= 5000)
+          ? prevUntilMs
+          : Math.round(rawUntilMs / 1000) * 1000;
+        sessionFallbackUntilMap.set(fbKey, stableUntilMs);
+        cdSpan = ' <span data-countdown-until="' + esc(new Date(stableUntilMs).toISOString()) + '" data-countdown-expired="">--</span>';
+        tipParts.push('冷却期间将在安全边界探测恢复');
+      } else {
+        tipParts.push('等待安全边界探测恢复');
+      }
+      fbBadge = '<span class="tier pending" title="' + esc(tipParts.join(' · ')) + '">' + svg('timer') + '降档锁定 ' + esc(fbLabel) + cdSpan + '</span>';
     }
     const subHTML = (shortId && shortId !== '--') || folder
       ? '<div class="sess-sub">' +
@@ -4262,6 +4291,9 @@ function renderSessions(d) {
       </div>
     </div>`;
   }).join('') + '</div>';
+  for (const k of sessionFallbackUntilMap.keys()) {
+    if (!seenFbKeys.has(k)) sessionFallbackUntilMap.delete(k);
+  }
   setHTML('sessions', html);
 }
 
@@ -4376,37 +4408,97 @@ function matchGwTurnFilters(t, sessLow) {
   return true;
 }
 
-function syncLogFilterControls(d, fromPoll = false) {
-  const dbRows = d.recentDbSteps || [];
-  const gwRows = d.gatewayTurns || [];
-  if (!state.userPickedTab) {
-    if (gwRows.length === 0 && dbRows.length > 0) {
-      state.tab = 'db';
-    } else if (dbRows.length === 0 && gwRows.length > 0) {
-      state.tab = 'gw';
+let lastLogRenderSig = '';
+
+function scanLogRowsSinglePass(dbRows, gwRows, liveSessions, sessLow) {
+  let hasGpt = false;
+  let liveSessMatched = null;
+  for (let i = 0; i < liveSessions.length; i++) {
+    const s = liveSessions[i];
+    if (!hasGpt && modelFamilyOf(s.family, s.model) === 'gpt') hasGpt = true;
+    if (sessLow && !liveSessMatched && String(s.sessionId || '').toLowerCase() === sessLow) {
+      liveSessMatched = s;
     }
   }
-  const hasGpt = dbRows.some(r => modelFamilyOf(r.family, r.modelId) === 'gpt')
-    || gwRows.some(t => modelFamilyOf(t.family, t.model) === 'gpt')
-    || (d.liveSessions || []).some(s => modelFamilyOf(s.family, s.model) === 'gpt');
+  const counts = new Map();
+  const labels = new Map();
+  const wantDb = state.tab === 'db';
+  const matchedRows = [];
+  let dbMatchCnt = 0;
+  let gwMatchCnt = 0;
+  let canaryCnt = 0;
+  let gwSessMatched = null;
+  let dbSessMatched = null;
+
+  for (let i = 0; i < dbRows.length; i++) {
+    const r = dbRows[i];
+    const fam = modelFamilyOf(r.family, r.modelId);
+    if (!hasGpt && fam === 'gpt') hasGpt = true;
+    const ck = rowClientKey(r);
+    if (!labels.has(ck)) {
+      labels.set(ck, Object.hasOwn(CLI_FILTER_LABEL, ck) ? CLI_FILTER_LABEL[ck] : rowClientLabel(r));
+    }
+    if (wantDb) counts.set(ck, (counts.get(ck) || 0) + 1);
+    const sidMatch = !sessLow || String(r.sessionId || '').toLowerCase() === sessLow;
+    if (sessLow && sidMatch && !dbSessMatched) dbSessMatched = r;
+    if ((state.fam === 'ALL' || fam === state.fam) && (state.cli === 'ALL' || ck === state.cli) && sidMatch) {
+      const mismatch = r.servedMismatch != null ? r.servedMismatch : !!(r.servedModel && r.servedModel !== r.modelId);
+      if (wantDb && mismatch) canaryCnt++;
+      const fltOk = state.flt === 'all'
+        ? true
+        : (state.flt === 'canary' ? mismatch : isDbRowIssue(r));
+      if (fltOk) {
+        dbMatchCnt++;
+        if (wantDb) matchedRows.push(r);
+      }
+    }
+  }
+
+  for (let i = 0; i < gwRows.length; i++) {
+    const t = gwRows[i];
+    const fam = modelFamilyOf(t.family, t.model);
+    if (!hasGpt && fam === 'gpt') hasGpt = true;
+    const ck = rowClientKey(t);
+    if (!labels.has(ck)) {
+      labels.set(ck, Object.hasOwn(CLI_FILTER_LABEL, ck) ? CLI_FILTER_LABEL[ck] : rowClientLabel(t));
+    }
+    if (!wantDb) counts.set(ck, (counts.get(ck) || 0) + 1);
+    const sidMatch = !sessLow || String(t.sessionId || '').toLowerCase() === sessLow;
+    if (sessLow && sidMatch && !gwSessMatched) gwSessMatched = t;
+    if ((state.fam === 'ALL' || fam === state.fam) && (state.cli === 'ALL' || ck === state.cli) && sidMatch) {
+      const mismatch = t.servedMismatch != null ? t.servedMismatch : !!(t.servedModel && t.servedModel !== t.model);
+      if (!wantDb && mismatch) canaryCnt++;
+      const fltOk = state.flt === 'all'
+        ? true
+        : (state.flt === 'canary' ? mismatch : isGwTurnIssue(t));
+      if (fltOk) {
+        gwMatchCnt++;
+        if (!wantDb) matchedRows.push(t);
+      }
+    }
+  }
+
+  return {
+    hasGpt,
+    counts,
+    labels,
+    dbMatchCnt,
+    gwMatchCnt,
+    canaryCnt,
+    matchedRows,
+    sessMatched: liveSessMatched || gwSessMatched || dbSessMatched,
+  };
+}
+
+function syncLogFilterControls(scan, fromPoll = false) {
+  let deferred = false;
   const gptBtn = document.getElementById('fam-gpt-btn');
-  if (gptBtn) gptBtn.hidden = !hasGpt && state.fam !== 'gpt';
+  if (gptBtn) gptBtn.hidden = !scan.hasGpt && state.fam !== 'gpt';
 
   const cliSel = document.getElementById('cli-sel');
   if (cliSel) {
-    const srcRows = state.tab === 'db' ? dbRows : gwRows;
-    const counts = new Map();
-    const labels = new Map();
-    for (const item of [...dbRows, ...gwRows]) {
-      const k = rowClientKey(item);
-      if (!labels.has(k)) {
-        labels.set(k, Object.hasOwn(CLI_FILTER_LABEL, k) ? CLI_FILTER_LABEL[k] : rowClientLabel(item));
-      }
-    }
-    for (const item of srcRows) {
-      const k = rowClientKey(item);
-      counts.set(k, (counts.get(k) || 0) + 1);
-    }
+    const counts = scan.counts;
+    const labels = scan.labels;
     if (state.cli !== 'ALL' && !counts.has(state.cli)) {
       counts.set(state.cli, 0);
       if (!labels.has(state.cli)) {
@@ -4417,68 +4509,163 @@ function syncLogFilterControls(d, fromPoll = false) {
     const optHTML = '<option value="ALL">全部客户端</option>' + sorted.map(([k, n]) =>
       '<option value="' + esc(k) + '"' + (state.cli === k ? ' selected' : '') + '>' + esc(labels.get(k) || k) + ' (' + n + ')</option>'
     ).join('');
-    if (domCache.get('cli-sel') !== optHTML && !(fromPoll && (document.activeElement === cliSel || uiSelMenuState.select === cliSel))) {
-      domCache.set('cli-sel', optHTML);
-      cliSel.innerHTML = optHTML;
+    if (domCache.get('cli-sel') !== optHTML) {
+      if (fromPoll && (document.activeElement === cliSel || uiSelMenuState.select === cliSel)) {
+        deferred = true;
+      } else {
+        domCache.set('cli-sel', optHTML);
+        cliSel.innerHTML = optHTML;
+      }
     }
     cliSel.value = state.cli;
     cliSel.classList.toggle('active', state.cli !== 'ALL');
     syncAtelierSelect(cliSel);
   }
 
-  const sessLow = state.sess.toLowerCase();
-  const dbMatchCnt = dbRows.filter(r => matchDbStepFilters(r, sessLow)).length;
-  const gwMatchCnt = gwRows.filter(t => matchGwTurnFilters(t, sessLow)).length;
   const tabDbBtn = document.getElementById('tab-db-btn');
   if (tabDbBtn) {
-    tabDbBtn.textContent = '单步明细 (' + dbMatchCnt + ')';
+    tabDbBtn.textContent = '单步明细 (' + scan.dbMatchCnt + ')';
     tabDbBtn.classList.toggle('on', state.tab === 'db');
   }
   const tabGwBtn = document.getElementById('tab-gw-btn');
   if (tabGwBtn) {
-    tabGwBtn.textContent = '网关轮次 (' + gwMatchCnt + ')';
+    tabGwBtn.textContent = '网关轮次 (' + scan.gwMatchCnt + ')';
     tabGwBtn.classList.toggle('on', state.tab === 'gw');
   }
   document.querySelectorAll('#tab-seg button').forEach(b => b.classList.toggle('on', b.dataset.t === state.tab));
 
-  const canaryCnt = state.tab === 'db'
-    ? dbRows.filter(r => {
-        if (state.fam !== 'ALL' && modelFamilyOf(r.family, r.modelId) !== state.fam) return false;
-        if (state.cli !== 'ALL' && rowClientKey(r) !== state.cli) return false;
-        if (sessLow && String(r.sessionId || '').toLowerCase() !== sessLow) return false;
-        return r.servedMismatch != null ? r.servedMismatch : !!(r.servedModel && r.servedModel !== r.modelId);
-      }).length
-    : gwRows.filter(t => {
-        if (state.fam !== 'ALL' && modelFamilyOf(t.family, t.model) !== state.fam) return false;
-        if (state.cli !== 'ALL' && rowClientKey(t) !== state.cli) return false;
-        if (sessLow && String(t.sessionId || '').toLowerCase() !== sessLow) return false;
-        return t.servedMismatch != null ? t.servedMismatch : !!(t.servedModel && t.servedModel !== t.model);
-      }).length;
   const canaryBtn = document.getElementById('flt-canary-btn');
-  if (canaryBtn) canaryBtn.textContent = canaryCnt > 0 ? '仅灰度 (' + canaryCnt + ')' : '仅灰度';
+  if (canaryBtn) canaryBtn.textContent = scan.canaryCnt > 0 ? '仅灰度 (' + scan.canaryCnt + ')' : '仅灰度';
 
   document.querySelectorAll('#flt-seg button').forEach(b => b.classList.toggle('on', b.dataset.k === state.flt));
   document.querySelectorAll('#fam-seg button').forEach(b => b.classList.toggle('on', b.dataset.f === state.fam));
 
   const chip = document.getElementById('sess-chip');
   if (state.sess) {
-    const sidLow = state.sess.toLowerCase();
-    const matched = (d.liveSessions || []).find(s => String(s.sessionId || '').toLowerCase() === sidLow) ||
-      gwRows.find(t => String(t.sessionId || '').toLowerCase() === sidLow) ||
-      dbRows.find(r => String(r.sessionId || '').toLowerCase() === sidLow);
-    const prefix = matched && matched.clientLabel ? matched.clientLabel + ' · ' : '';
+    const prefix = scan.sessMatched && scan.sessMatched.clientLabel ? scan.sessMatched.clientLabel + ' · ' : '';
     chip.hidden = false;
     chip.innerHTML = svg('boxes') + '<span>' + esc(prefix + '#' + state.sess.slice(0, 8)) + '</span>' + svg('x');
   } else {
     chip.hidden = true;
     chip.innerHTML = '';
   }
+  return deferred;
+}
+
+function hashLogFeed(acc, v) {
+  let h1 = acc[0];
+  let h2 = acc[1];
+  if (v !== undefined && v !== null) {
+    const s = typeof v === 'string' ? v : String(v);
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619);
+      h2 = (Math.imul(h2, 33) ^ c) | 0;
+    }
+  }
+  h1 = Math.imul(h1 ^ 31, 16777619);
+  h2 = (Math.imul(h2, 33) ^ 31) | 0;
+  acc[0] = h1;
+  acc[1] = h2;
+}
+
+function computeLogRowsDigest(dbRows, gwRows, liveSessions) {
+  const acc = [2166136261 | 0, 5381 | 0];
+  hashLogFeed(acc, 'db');
+  hashLogFeed(acc, dbRows.length);
+  for (let i = 0; i < dbRows.length; i++) {
+    const r = dbRows[i];
+    if (!r) { hashLogFeed(acc, ''); continue; }
+    hashLogFeed(acc, r.sessionId);
+    hashLogFeed(acc, r.stepIdx);
+    hashLogFeed(acc, r.ts);
+    hashLogFeed(acc, r.instanceLabel || r.instanceId);
+    hashLogFeed(acc, r.clientId);
+    hashLogFeed(acc, r.clientLabel);
+    hashLogFeed(acc, r.protocol);
+    hashLogFeed(acc, r.cacheMiss);
+    hashLogFeed(acc, r.servedModel);
+    hashLogFeed(acc, r.servedMismatch);
+    hashLogFeed(acc, r.modelId);
+    hashLogFeed(acc, r.family);
+    hashLogFeed(acc, r.costUsd);
+    hashLogFeed(acc, r.alignedHitRate);
+  }
+  hashLogFeed(acc, 'gw');
+  hashLogFeed(acc, gwRows.length);
+  for (let i = 0; i < gwRows.length; i++) {
+    const t = gwRows[i];
+    if (!t) { hashLogFeed(acc, ''); continue; }
+    hashLogFeed(acc, t.convKey);
+    hashLogFeed(acc, t.turnIndex);
+    hashLogFeed(acc, t.completedAtMs);
+    hashLogFeed(acc, t.ts);
+    hashLogFeed(acc, t.sessionId);
+    hashLogFeed(acc, t.instanceLabel || t.instanceId);
+    hashLogFeed(acc, t.clientId);
+    hashLogFeed(acc, t.clientLabel);
+    hashLogFeed(acc, t.protocol);
+    hashLogFeed(acc, t.cacheMiss);
+    hashLogFeed(acc, t.status);
+    hashLogFeed(acc, t.stopReason);
+    hashLogFeed(acc, t.mode);
+    hashLogFeed(acc, t.retryCount);
+    hashLogFeed(acc, t.usageSource);
+    hashLogFeed(acc, t.cacheHitRate);
+    hashLogFeed(acc, t.servedModel);
+    hashLogFeed(acc, t.servedMismatch);
+    hashLogFeed(acc, t.model);
+    hashLogFeed(acc, t.family);
+    hashLogFeed(acc, t.costUsd);
+  }
+  hashLogFeed(acc, 'live');
+  hashLogFeed(acc, liveSessions.length);
+  for (let i = 0; i < liveSessions.length; i++) {
+    const s = liveSessions[i];
+    if (!s) { hashLogFeed(acc, ''); continue; }
+    hashLogFeed(acc, s.sessionId);
+    hashLogFeed(acc, s.family);
+    hashLogFeed(acc, s.model);
+    hashLogFeed(acc, s.clientLabel);
+  }
+  return (acc[0] >>> 0).toString(36) + ':' + (acc[1] >>> 0).toString(36);
 }
 
 function renderLog(d, fromPoll = false) {
-  syncLogFilterControls(d, fromPoll);
-  let rows, headHTML = '', html = '';
+  const dbRows = d.recentDbSteps || [];
+  const gwRows = d.gatewayTurns || [];
+  const liveSessions = d.liveSessions || [];
+  if (!state.userPickedTab) {
+    if (gwRows.length === 0 && dbRows.length > 0) {
+      state.tab = 'db';
+    } else if (dbRows.length === 0 && gwRows.length > 0) {
+      state.tab = 'gw';
+    }
+  }
+  const now = new Date();
+  const todayKey = now.getFullYear() + '-' + pad2(now.getMonth() + 1) + '-' + pad2(now.getDate());
+  const rowsDigest = computeLogRowsDigest(dbRows, gwRows, liveSessions);
+  const filterStateSig = [
+    state.inst,
+    d.instanceId || '',
+    state.tab,
+    state.userPickedTab ? 1 : 0,
+    state.fam,
+    state.cli,
+    state.flt,
+    state.sess,
+    state.limit,
+    isMultiInstances(state.data) ? 1 : 0,
+  ].join('|');
+  const openKeySig = state.open.size ? [...state.open].sort().join(',') : '';
+  const renderSig = [rowsDigest, todayKey, filterStateSig, openKeySig].join('\x1f');
+  if (renderSig === lastLogRenderSig) return;
+
   const sessFilter = state.sess.toLowerCase();
+  const scan = scanLogRowsSinglePass(dbRows, gwRows, liveSessions, sessFilter);
+  let deferred = syncLogFilterControls(scan, fromPoll);
+  const rows = scan.matchedRows;
+  let headHTML = '', html = '';
   const emptyMsg = state.flt === 'canary'
     ? '当前暂无灰度路由记录（所有请求均命中标准主池端点）'
     : state.flt === 'issue'
@@ -4486,7 +4673,6 @@ function renderLog(d, fromPoll = false) {
       : state.tab === 'db' ? '暂无匹配的调用记录' : '暂无匹配的网关轮次';
 
   if (state.tab === 'db') {
-    rows = (d.recentDbSteps || []).filter(r => matchDbStepFilters(r, sessFilter));
     headHTML = '<tr><th class="chev"></th><th>时间</th><th>客户端 · 会话</th><th>模型</th><th class="r">总上下文</th><th class="r">命中缓存</th><th class="r">新增输入</th><th>输出 · 思考</th><th>首字 · 速率</th><th>缓存命中</th><th class="r">费用</th></tr>';
     for (const r of rows.slice(0, state.limit)) {
       const key = 'db:' + r.sessionId + ':' + r.stepIdx;
@@ -4528,7 +4714,6 @@ function renderLog(d, fromPoll = false) {
     }
     if (!rows.length) html = '<tr><td colspan="11"><div class="empty">' + svg('inbox') + '<span>' + esc(emptyMsg) + '</span></div></td></tr>';
   } else {
-    rows = (d.gatewayTurns || []).filter(t => matchGwTurnFilters(t, sessFilter));
     headHTML = '<tr><th class="chev"></th><th>时间 / 轮次</th><th>客户端 · 会话</th><th>模型</th><th>调度</th><th>结果</th><th>首字 / 总耗时</th><th>缓存命中</th><th class="r">费用</th></tr>';
     for (const t of rows.slice(0, state.limit)) {
       const key = 'gw:' + t.convKey + ':' + t.turnIndex + ':' + (t.completedAtMs || '');
@@ -4580,7 +4765,11 @@ function renderLog(d, fromPoll = false) {
     if (!rows.length) html = '<tr><td colspan="9"><div class="empty">' + svg('inbox') + '<span>' + esc(emptyMsg) + '</span></div></td></tr>';
   }
   setHTML('log-head', headHTML);
-  setHTML('log-body', html, fromPoll);
+  const bodyEl = document.getElementById('log-body');
+  const bodyUnchanged = domCache.get('log-body') === html;
+  const bodyUpdated = setHTML('log-body', html, fromPoll);
+  if (!bodyUnchanged && !bodyUpdated && bodyEl) deferred = true;
+  if (!deferred) lastLogRenderSig = renderSig;
   const more = document.getElementById('more-btn');
   more.style.display = rows.length > state.limit ? '' : 'none';
   document.getElementById('more-txt').textContent = '显示更多 (' + Math.min(rows.length, state.limit) + ' / ' + rows.length + ')';
@@ -4710,6 +4899,12 @@ function render(d, fromPoll = false) {
       renderModalPoolBar(fromPoll);
     }
   }
+  if (!accState.accounts.length) {
+    const accCnt = (d && d.poolRouting && d.poolRouting.poolStats && d.poolRouting.poolStats.totalAccounts)
+      || (Array.isArray(d && d.instances) ? d.instances.length : 0);
+    const btnTxt = document.getElementById('acc-btn-txt');
+    if (btnTxt && accCnt > 0) btnTxt.textContent = '账号 (' + accCnt + ')';
+  }
   const view = projectInstanceView(d);
   renderTop(view, d);
   renderBanners(view, d);
@@ -4718,11 +4913,97 @@ function render(d, fromPoll = false) {
   renderModels(view);
   renderSessions(view);
   renderLog(view, fromPoll);
+  updateSyncBtnSpin(d);
 }
 
 let loadSeq = 0;
 let pollInFlight = false;
 let refreshInFlight = false;
+let refreshFollowupTimer = null;
+let autoPollTimer = null;
+let lastUserActivityAt = Date.now();
+function getAdaptivePollIntervalMs() {
+  const idleMs = Date.now() - lastUserActivityAt;
+  if (idleMs >= 5 * 60 * 1000) return 15000;
+  if (idleMs >= 30 * 1000) return 5000;
+  return 2500;
+}
+function clearAutoPollTimer() {
+  if (autoPollTimer) {
+    if (typeof clearTimeout === 'function') clearTimeout(autoPollTimer);
+    autoPollTimer = null;
+  }
+}
+function scheduleNextAutoPoll() {
+  clearAutoPollTimer();
+  if (!state.auto || document.hidden) return;
+  autoPollTimer = setTimeout(async () => {
+    autoPollTimer = null;
+    if (!state.auto || document.hidden) return;
+    try {
+      await load(false, true);
+    } finally {
+      scheduleNextAutoPoll();
+    }
+  }, getAdaptivePollIntervalMs());
+}
+function markUserActivity() {
+  const now = Date.now();
+  if (now - lastUserActivityAt < 1000) return;
+  const prevInterval = getAdaptivePollIntervalMs();
+  lastUserActivityAt = now;
+  if (state.auto && !document.hidden && prevInterval > 2500) {
+    scheduleNextAutoPoll();
+  }
+}
+['pointerdown', 'keydown', 'mousemove', 'scroll'].forEach(ev => {
+  document.addEventListener(ev, markUserActivity, { passive: true });
+});
+function hasAnyVisibleQuotaRefreshing(d) {
+  if (!d || typeof d !== 'object') return false;
+  if (Array.isArray(d.instances) && d.instances.length) {
+    return d.instances.some(inst => inst && !inst.disabled && !inst.unauthenticated && inst.reachable !== false && !inst.stale && inst.quota && inst.quota.refreshing === true);
+  }
+  return !!(d.quota && d.quota.refreshing === true);
+}
+function updateSyncBtnSpin(d) {
+  const b = document.getElementById('sync-btn');
+  if (!b) return;
+  const refreshing = hasAnyVisibleQuotaRefreshing(d || state.data);
+  b.classList.toggle('spin', refreshInFlight || refreshing);
+  if (refreshing && !state.auto && !refreshFollowupTimer) {
+    refreshFollowupTimer = setTimeout(() => {
+      refreshFollowupTimer = null;
+      if (!hasAnyVisibleQuotaRefreshing(state.data)) return;
+      if (document.hidden) {
+        updateSyncBtnSpin(state.data);
+        return;
+      }
+      load(false, true);
+    }, 2500);
+  } else if ((!refreshing || state.auto) && refreshFollowupTimer) {
+    if (typeof clearTimeout === 'function') clearTimeout(refreshFollowupTimer);
+    refreshFollowupTimer = null;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    clearAutoPollTimer();
+    return;
+  }
+  lastUserActivityAt = Date.now();
+  const needQuotaRefresh = hasAnyVisibleQuotaRefreshing(state.data);
+  if (needQuotaRefresh && refreshFollowupTimer) {
+    if (typeof clearTimeout === 'function') clearTimeout(refreshFollowupTimer);
+    refreshFollowupTimer = null;
+  }
+  if (state.auto || needQuotaRefresh) {
+    load(false, true).finally(() => {
+      if (state.auto) scheduleNextAutoPoll();
+    });
+    updateSyncBtnSpin(state.data);
+  }
+});
 async function load(force = false, fromPoll = false) {
   if (fromPoll && (pollInFlight || refreshInFlight)) return;
   if (force && refreshInFlight) return;
@@ -4731,7 +5012,7 @@ async function load(force = false, fromPoll = false) {
   if (force) refreshInFlight = true;
   try {
     const base = location.protocol.startsWith('http') ? '' : 'http://127.0.0.1:18891/';
-    const r = await fetch(base + 'api/dashboard' + (force ? '?refresh=1' : ''), { credentials: 'same-origin', cache: 'no-store' });
+    const r = await fetch(base + 'api/dashboard' + (force ? '?refresh=1' : ''), { credentials: 'same-origin', cache: 'no-cache' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
     if (!d || typeof d !== 'object' || !d.windows) throw new Error('Invalid dashboard payload');
@@ -4744,6 +5025,7 @@ async function load(force = false, fromPoll = false) {
   } finally {
     if (fromPoll) pollInFlight = false;
     if (force) refreshInFlight = false;
+    updateSyncBtnSpin(state.data);
   }
 }
 
@@ -4753,12 +5035,22 @@ function toggleAuto() {
   const ic = document.getElementById('auto-ic');
   ic.innerHTML = svg(state.auto ? 'pause' : 'play');
   document.getElementById('auto-txt').textContent = state.auto ? '自动' : '已暂停';
+  updateSyncBtnSpin(state.data);
+  if (state.auto) {
+    lastUserActivityAt = Date.now();
+    scheduleNextAutoPoll();
+  } else {
+    clearAutoPollTimer();
+  }
 }
 async function syncQuota() {
   const b = document.getElementById('sync-btn');
-  b.classList.add('spin');
-  await load(true, false);
-  b.classList.remove('spin');
+  if (b) b.classList.add('spin');
+  try {
+    await load(true, false);
+  } finally {
+    updateSyncBtnSpin(state.data);
+  }
 }
 function showMore() { state.limit += 30; if (state.data) renderLog(projectInstanceView(state.data), false); }
 function setSessionFilter(sid) {
@@ -5061,8 +5353,7 @@ function renderUpgrade() {
       const notBeforeIso = String(c.verifyNotBefore || '').trim();
       const notBeforeLocal = notBeforeIso ? fmtLogTime(notBeforeIso) : '';
       if (notBeforeLocal && notBeforeLocal !== '--') {
-        const nbCd = fmtMonitorCountdown(notBeforeIso, '可立即验收');
-        const nbSub = nbCd ? '<span data-countdown-until="' + esc(notBeforeIso) + '" data-countdown-expired="可立即验收">' + esc(nbCd) + '</span>' : '';
+        const nbSub = '<span data-countdown-until="' + esc(notBeforeIso) + '" data-countdown-expired="可立即验收">--</span>';
         extraRowsHTML += upRow('下次验收', esc(notBeforeLocal), nbSub);
       }
       if (!stateNote) {
@@ -5113,7 +5404,11 @@ function renderUpgrade() {
     const okLabel = approvalPending ? '已确认，等待执行' : '确定更新';
     html += '<div class="up-act"><button class="btn" id="up-cancel">' + (approvalPending ? '关闭' : '稍后') + '</button><button class="btn solid" id="up-ok"' + (okDisabled ? ' disabled' : '') + '>' + svg('check') + '<span>' + okLabel + '</span></button></div>';
   }
-  document.getElementById('up-body').innerHTML = html;
+  const upBody = document.getElementById('up-body');
+  if (upBody) {
+    upBody.innerHTML = html;
+    tickCountdowns(upBody);
+  }
   const ok = document.getElementById('up-ok');
   if (ok && !approvalPending) ok.onclick = () => approveUpgrade(c);
   const cancel = document.getElementById('up-cancel');
@@ -5267,7 +5562,10 @@ function clearActiveAccountRoute() {
 function apiBaseUrl() {
   return location.protocol.startsWith('http') ? '' : 'http://127.0.0.1:18891/';
 }
-async function loadAccounts() {
+async function loadAccounts(opts = {}) {
+  const modalOpen = !document.getElementById('acc-backdrop').hidden;
+  const wantKeys = opts.includeKeys !== undefined ? !!opts.includeKeys : modalOpen;
+  const ckPromise = wantKeys ? loadClientKeys() : null;
   try {
     const r = await fetch(apiBaseUrl() + 'api/accounts', { credentials: 'same-origin', cache: 'no-store' });
     if (!r.ok) return;
@@ -5310,7 +5608,7 @@ async function loadAccounts() {
       }
     }
   } catch (_) {}
-  await loadClientKeys();
+  if (ckPromise) await ckPromise;
 }
 async function loadClientKeys() {
   try {
@@ -5318,6 +5616,7 @@ async function loadClientKeys() {
     if (!r.ok) return;
     const d = await r.json();
     if (d && d.ok) {
+      accState.ckLoaded = true;
       accState.clientKeys = Array.isArray(d.keys) ? d.keys : [];
       accState.ckMeta = { dashboardAuth: d.dashboardAuth || '', dataPlaneAuthActive: !!d.dataPlaneAuthActive, storeError: d.storeError || '' };
       const tabCkBtn = document.getElementById('acc-tab-ck-btn');
@@ -5484,6 +5783,7 @@ function switchAccModalTab(tab) {
   closeModalPanels();
   if (isCk) {
     renderClientKeysList();
+    if (!accState.ckLoaded) loadClientKeys();
   } else if (isGrp) {
     renderGroupsList();
   } else {
@@ -5895,7 +6195,7 @@ async function runAccountAction(accountId, action, extra = {}) {
 async function openAccModal(focusAccId = '', mode = '') {
   document.getElementById('acc-backdrop').hidden = false;
   closeModalPanels();
-  await loadAccounts();
+  await loadAccounts({ includeKeys: true });
   if (mode === 'groups') {
     switchAccModalTab('groups');
     return;
@@ -6071,6 +6371,7 @@ function renderAccountsList() {
   }).join('');
   listEl.innerHTML = html;
   hydrateIcons(listEl);
+  tickCountdowns(listEl);
 }
 
 function renderGroupsList() {
@@ -6865,9 +7166,8 @@ buildPools();
 applyQuotaCollapseUI();
 load(false, false);
 loadUpgrade();
-loadAccounts();
 setInterval(() => { if (!document.hidden) loadUpgrade(); }, 30000);
-setInterval(() => { if (state.auto && !document.hidden) load(false, true); }, 2500);
+scheduleNextAutoPoll();
 setInterval(tickCountdowns, 1000);
 </script>
 </body>

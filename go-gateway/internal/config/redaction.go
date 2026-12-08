@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 )
 
 var (
@@ -76,40 +77,273 @@ func RedactURLSecretsForError(s string) string {
 	return s
 }
 
-// RedactLogValue redacts secret fields and string values recursively before log encoding.
+// RedactLogValue redacts secret fields and string values recursively before log encoding
+// using copy-on-write on typed maps and slices.
 func RedactLogValue(v any) any {
+	out, _ := redactLogValueCoW(v)
+	return out
+}
+
+func redactLogValueCoW(v any) (any, bool) {
 	switch x := v.(type) {
 	case string:
-		return RedactSecretsInString(x)
+		nv := RedactSecretsInString(x)
+		if nv == x {
+			return v, false
+		}
+		return nv, true
 	case map[string]any:
-		out := make(map[string]any, len(x))
+		if x == nil {
+			return v, false
+		}
 		header, _ := x["name"].(string)
+		headerIsSecret := header != "" && isSecretLogKeyFold(header)
+		var out map[string]any
 		for k, val := range x {
-			low := strings.ToLower(k)
-			if isSecretLogKey(low) || (low == "value" && isSecretLogKey(strings.ToLower(header))) {
-				out[k] = "[REDACTED]"
+			var nv any
+			var ch bool
+			if isSecretLogKeyFold(k) || (headerIsSecret && strings.EqualFold(k, "value")) {
+				nv = "[REDACTED]"
+				s, ok := val.(string)
+				ch = !ok || s != "[REDACTED]"
 			} else {
-				out[k] = RedactLogValue(val)
+				nv, ch = redactLogValueCoW(val)
+			}
+			if out == nil {
+				if !ch {
+					continue
+				}
+				out = make(map[string]any, len(x))
+				for k0, v0 := range x {
+					out[k0] = v0
+				}
+			}
+			out[k] = nv
+		}
+		if out == nil {
+			return v, false
+		}
+		return out, true
+	case map[string]string:
+		if x == nil {
+			return v, false
+		}
+		header := x["name"]
+		headerIsSecret := header != "" && isSecretLogKeyFold(header)
+		var out map[string]string
+		for k, val := range x {
+			var nv string
+			if isSecretLogKeyFold(k) || (headerIsSecret && strings.EqualFold(k, "value")) {
+				nv = "[REDACTED]"
+			} else {
+				nv = RedactSecretsInString(val)
+			}
+			if out == nil {
+				if nv == val {
+					continue
+				}
+				out = make(map[string]string, len(x))
+				for k0, v0 := range x {
+					out[k0] = v0
+				}
+			}
+			out[k] = nv
+		}
+		if out == nil {
+			return v, false
+		}
+		return out, true
+	case []any:
+		var out []any
+		for i, val := range x {
+			nv, ch := redactLogValueCoW(val)
+			if out == nil && ch {
+				out = make([]any, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
 			}
 		}
-		return out
-	case []any:
-		out := make([]any, len(x))
-		for i, val := range x {
-			out[i] = RedactLogValue(val)
+		if out == nil {
+			return v, false
 		}
-		return out
+		return out, true
+	case []string:
+		var out []string
+		for i, val := range x {
+			nv := RedactSecretsInString(val)
+			if out == nil && nv != val {
+				out = make([]string, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
+		}
+		if out == nil {
+			return v, false
+		}
+		return out, true
+	case []map[string]any:
+		var out []map[string]any
+		for i, val := range x {
+			nv, ch := redactLogValueCoW(val)
+			if out == nil && ch {
+				out = make([]map[string]any, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv.(map[string]any)
+			}
+		}
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	default:
-		return v
+		return v, false
+	}
+}
+
+func redactLogValueForJSON(v any) (any, bool, error) {
+	switch x := v.(type) {
+	case nil, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64,
+		json.Number, time.Time, time.Duration,
+		[]int, []int64, []float64, []bool:
+		return v, false, nil
+	case string:
+		nv := RedactSecretsInString(x)
+		if nv == x {
+			return v, false, nil
+		}
+		return nv, true, nil
+	case map[string]any:
+		if x == nil {
+			return v, false, nil
+		}
+		header, _ := x["name"].(string)
+		headerIsSecret := header != "" && isSecretLogKeyFold(header)
+		var out map[string]any
+		for k, val := range x {
+			var nv any
+			var ch bool
+			if isSecretLogKeyFold(k) || (headerIsSecret && strings.EqualFold(k, "value")) {
+				nv = "[REDACTED]"
+				s, ok := val.(string)
+				ch = !ok || s != "[REDACTED]"
+			} else {
+				var err error
+				nv, ch, err = redactLogValueForJSON(val)
+				if err != nil {
+					return nil, false, err
+				}
+			}
+			if out == nil {
+				if !ch {
+					continue
+				}
+				out = make(map[string]any, len(x))
+				for k0, v0 := range x {
+					out[k0] = v0
+				}
+			}
+			out[k] = nv
+		}
+		if out == nil {
+			return v, false, nil
+		}
+		return out, true, nil
+	case map[string]string:
+		nv, ch := redactLogValueCoW(v)
+		return nv, ch, nil
+	case []any:
+		if x == nil {
+			return v, false, nil
+		}
+		var out []any
+		for i, val := range x {
+			nv, ch, err := redactLogValueForJSON(val)
+			if err != nil {
+				return nil, false, err
+			}
+			if out == nil && ch {
+				out = make([]any, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
+		}
+		if out == nil {
+			return v, false, nil
+		}
+		return out, true, nil
+	case []string:
+		nv, ch := redactLogValueCoW(v)
+		return nv, ch, nil
+	case []map[string]any:
+		if x == nil {
+			return v, false, nil
+		}
+		var out []map[string]any
+		for i, val := range x {
+			nv, ch, err := redactLogValueForJSON(val)
+			if err != nil {
+				return nil, false, err
+			}
+			if out == nil && ch {
+				out = make([]map[string]any, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv.(map[string]any)
+			}
+		}
+		if out == nil {
+			return v, false, nil
+		}
+		return out, true, nil
+	default:
+		// Complex / custom JSON types (structs, pointers, json.RawMessage, json.Marshaler):
+		// normalize only this leaf via JSON round-trip while preserving exact numbers.
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, false, err
+		}
+		var parsed any
+		if err = UnmarshalJSONPreserveNumbers(raw, &parsed); err != nil {
+			return nil, false, err
+		}
+		redacted, _ := redactLogValueCoW(parsed)
+		return redacted, true, nil
+	}
+}
+
+func isSecretLogKeyFold(k string) bool {
+	switch len(k) {
+	case 6:
+		return strings.EqualFold(k, "tenant") || strings.EqualFold(k, "apikey")
+	case 7:
+		return strings.EqualFold(k, "api_key")
+	case 9:
+		return strings.EqualFold(k, "tenantkey") || strings.EqualFold(k, "x-api-key")
+	case 12:
+		return strings.EqualFold(k, "access_token")
+	case 13:
+		return strings.EqualFold(k, "authorization") || strings.EqualFold(k, "refresh_token")
+	case 14:
+		return strings.EqualFold(k, "x-goog-api-key")
+	default:
+		return false
 	}
 }
 
 func isSecretLogKey(k string) bool {
-	switch k {
-	case "tenant", "tenantkey", "authorization", "x-api-key", "x-goog-api-key", "api_key", "apikey", "access_token", "refresh_token":
-		return true
-	}
-	return false
+	return isSecretLogKeyFold(k)
 }
 
 // UnmarshalJSONPreserveNumbers decodes single-value JSON while preserving integers/decimals as json.Number.
@@ -130,17 +364,14 @@ func UnmarshalJSONPreserveNumbers(data []byte, dst any) error {
 	return nil
 }
 
-// RedactLogJSON marshals v while preserving exact JSON numbers and masking credential fields.
+// RedactLogJSON marshals v in a single pass for typed maps/slices/scalars while preserving
+// exact JSON numbers and masking credential fields.
 func RedactLogJSON(v any) ([]byte, error) {
-	raw, err := json.Marshal(v)
+	redacted, _, err := redactLogValueForJSON(v)
 	if err != nil {
 		return nil, err
 	}
-	var parsed any
-	if err = UnmarshalJSONPreserveNumbers(raw, &parsed); err != nil {
-		return nil, err
-	}
-	return json.Marshal(RedactLogValue(parsed))
+	return json.Marshal(redacted)
 }
 
 // OpenPrivateLog opens or creates a private log file with 0600 permissions inside a 0700 parent dir.

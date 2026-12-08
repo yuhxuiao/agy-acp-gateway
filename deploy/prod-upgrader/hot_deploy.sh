@@ -137,10 +137,19 @@ log_file="$lock_dir/release-$name.log"
 (umask 077 && : > "$log_file")
 chmod 0600 "$log_file"
 
+run_prio=""
+if command -v nice >/dev/null 2>&1; then
+  run_prio="nice -n 10"
+fi
+if command -v ionice >/dev/null 2>&1 && ionice -c2 -n4 true 2>/dev/null; then
+  run_prio="${run_prio:+$run_prio }ionice -c2 -n4"
+fi
+
 if [ "$foreground" -eq 1 ]; then
   printf 'staged_dir=%s\nlog_file=%s\nmode=foreground\n' "$release_dir" "$log_file"
   rc=0
-  /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 || rc=$?
+  # shellcheck disable=SC2086
+  $run_prio /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 || rc=$?
   if [ "$rc" -eq 0 ]; then
     exit 0
   fi
@@ -158,6 +167,9 @@ if [ "$use_systemd" -eq 1 ]; then
     --collect \
     --unit="$unit_name" \
     --working-directory="$ROOT" \
+    -p "Nice=10" \
+    -p "CPUQuota=85%" \
+    -p "IOSchedulingClass=best-effort" \
     -p "StandardOutput=append:$log_file" \
     -p "StandardError=append:$log_file" \
     --setenv="AGY_PROD_ROOT=$ROOT"
@@ -182,9 +194,11 @@ if [ "$use_systemd" -eq 1 ]; then
 fi
 
 if command -v setsid >/dev/null 2>&1; then
-  setsid nohup /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
+  # shellcheck disable=SC2086
+  setsid nohup $run_prio /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
 else
-  nohup /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
+  # shellcheck disable=SC2086
+  nohup $run_prio /bin/sh "$release_dir/release.sh" >>"$log_file" 2>&1 </dev/null &
 fi
 bg_pid=$!
 exec 9>&-

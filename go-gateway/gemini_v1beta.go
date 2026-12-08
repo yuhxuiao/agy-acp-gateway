@@ -2,10 +2,12 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"math"
 	"net/http"
@@ -13,9 +15,181 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"agy-acp-gateway-go/internal/protocol"
 )
+
+// --- W2-01: Raw-byte Gemini tools cache (zero json.Unmarshal on warm turns) ---
+
+type geminiRawToolsCacheKey struct {
+	h1       uint64
+	h2       uint64
+	length   int
+	wafStamp wafStateKey
+}
+
+type geminiPreNormalizedTools struct {
+	normTools   []any
+	catalog     []ToolDef
+	toolFp      string
+	toolDigests []string
+}
+
+var (
+	geminiToolsHashSeed1       = maphash.MakeSeed()
+	geminiToolsHashSeed2       = maphash.MakeSeed()
+	geminiRawToolsUnmarshalCnt atomic.Int64
+	geminiRawToolsCache        = struct {
+		mu      sync.RWMutex
+		entries map[geminiRawToolsCacheKey]geminiPreNormalizedTools
+	}{
+		entries: make(map[geminiRawToolsCacheKey]geminiPreNormalizedTools, 128),
+	}
+)
+
+func normalizeGeminiToolsRaw(raw json.RawMessage) (geminiPreNormalizedTools, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("[]")) {
+		return geminiPreNormalizedTools{}, true
+	}
+	if trimmed[0] != '[' {
+		return geminiPreNormalizedTools{}, false
+	}
+	key := geminiRawToolsCacheKey{
+		h1:       maphash.Bytes(geminiToolsHashSeed1, trimmed),
+		h2:       maphash.Bytes(geminiToolsHashSeed2, trimmed),
+		length:   len(trimmed),
+		wafStamp: currentWafStateKey(),
+	}
+	geminiRawToolsCache.mu.RLock()
+	if cached, ok := geminiRawToolsCache.entries[key]; ok {
+		geminiRawToolsCache.mu.RUnlock()
+		return cached, true
+	}
+	geminiRawToolsCache.mu.RUnlock()
+
+	geminiRawToolsUnmarshalCnt.Add(1)
+	var arr []any
+	if err := unmarshalJSONPreserveNumbers(trimmed, &arr); err != nil {
+		return geminiPreNormalizedTools{}, false
+	}
+	normTools := normalizeGeminiToolsSlice(arr)
+	var cat []ToolDef
+	var fp string
+	var digests []string
+	if len(normTools) > 0 {
+		cat, fp, digests = sanitizeAndHashTools(normTools)
+	}
+	entry := geminiPreNormalizedTools{
+		normTools:   normTools,
+		catalog:     cat,
+		toolFp:      fp,
+		toolDigests: digests,
+	}
+	geminiRawToolsCache.mu.Lock()
+	if len(geminiRawToolsCache.entries) >= 128 {
+		clear(geminiRawToolsCache.entries)
+	}
+	geminiRawToolsCache.entries[key] = entry
+	geminiRawToolsCache.mu.Unlock()
+	return entry, true
+}
+
+func decodeGeminiJSONBodyFast(rawBody []byte) (map[string]any, error) {
+	trimmedBody := bytes.TrimSpace(rawBody)
+	if len(trimmedBody) == 0 {
+		return nil, errors.New("unexpected end of JSON input")
+	}
+	var rawTop map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedBody, &rawTop); err != nil {
+		return nil, err
+	}
+	if rawTop == nil {
+		return nil, nil
+	}
+	body := make(map[string]any, len(rawTop))
+	for k, rawVal := range rawTop {
+		if k == "tools" {
+			if pre, ok := normalizeGeminiToolsRaw(rawVal); ok {
+				body["tools"] = pre
+				continue
+			}
+		}
+		v, err := decodeHotJSONScalarOrValue(rawVal)
+		if err != nil {
+			return nil, err
+		}
+		body[k] = v
+	}
+	return body, nil
+}
+
+// --- W2-08: Compact typed Gemini streaming delta structs & pooled frame buffer ---
+
+const maxPooledGeminiFrameBufCap = 64 * 1024
+
+var geminiFrameBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 1024))
+	},
+}
+
+func acquireGeminiFrameBuf() *bytes.Buffer {
+	buf := geminiFrameBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
+}
+
+func releaseGeminiFrameBuf(buf *bytes.Buffer) {
+	if buf == nil || buf.Cap() > maxPooledGeminiFrameBufCap {
+		return
+	}
+	buf.Reset()
+	geminiFrameBufPool.Put(buf)
+}
+
+type sseGeminiThoughtPart struct {
+	Thought bool   `json:"thought"`
+	Text    string `json:"text"`
+}
+
+type sseGeminiTextPart struct {
+	Text string `json:"text"`
+}
+
+type sseGeminiThoughtContent struct {
+	Role  string                  `json:"role"`
+	Parts [1]sseGeminiThoughtPart `json:"parts"`
+}
+
+type sseGeminiTextContent struct {
+	Role  string               `json:"role"`
+	Parts [1]sseGeminiTextPart `json:"parts"`
+}
+
+type sseGeminiThoughtCandidate struct {
+	Index   int                     `json:"index"`
+	Content sseGeminiThoughtContent `json:"content"`
+}
+
+type sseGeminiTextCandidate struct {
+	Index   int                  `json:"index"`
+	Content sseGeminiTextContent `json:"content"`
+}
+
+type sseGeminiThoughtChunk struct {
+	ResponseID   string                       `json:"responseId"`
+	ModelVersion string                       `json:"modelVersion"`
+	Candidates   [1]sseGeminiThoughtCandidate `json:"candidates"`
+}
+
+type sseGeminiTextChunk struct {
+	ResponseID   string                    `json:"responseId"`
+	ModelVersion string                    `json:"modelVersion"`
+	Candidates   [1]sseGeminiTextCandidate `json:"candidates"`
+}
 
 func geminiStatusFromHTTP(code int) string {
 	switch code {
@@ -193,8 +367,7 @@ func readGeminiJSONBody(w http.ResponseWriter, r *http.Request) (map[string]any,
 	if preRead, ok := preReadBodyFromContext(r); ok {
 		rawBody = preRead
 	} else {
-		r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
-		rawBody, err = io.ReadAll(r.Body)
+		rawBody, err = readBoundedRequestBody(w, r, MaxBodyBytes)
 	}
 	if err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -209,8 +382,8 @@ func readGeminiJSONBody(w http.ResponseWriter, r *http.Request) (map[string]any,
 		writeGeminiError(w, http.StatusBadRequest, "Empty JSON request body")
 		return nil, false
 	}
-	var body map[string]any
-	if err := unmarshalJSONPreserveNumbers(rawBody, &body); err != nil || body == nil {
+	body, err := decodeGeminiJSONBodyFast(rawBody)
+	if err != nil || body == nil {
 		clearPreReadBody(r)
 		writeGeminiError(w, http.StatusBadRequest, "Malformed JSON request body: "+fmt.Sprint(err))
 		return nil, false
@@ -310,6 +483,10 @@ type normalizedGeminiRequest struct {
 	IncludeThoughts   bool
 	SyntheticBindings []syntheticToolBinding
 	TotalImages       int
+	ToolsCatalog      []ToolDef
+	ToolFp            string
+	ToolDigests       []string
+	ToolsCatalogReady bool
 }
 
 func mapField(m map[string]any, camel, snake string) map[string]any {
@@ -502,8 +679,18 @@ func extractGeminiToolChoice(geminiBody map[string]any) any {
 }
 
 func normalizeGeminiTools(geminiBody map[string]any) []any {
+	if pre, ok := geminiBody["tools"].(geminiPreNormalizedTools); ok {
+		return pre.normTools
+	}
 	rawTools, ok := geminiBody["tools"].([]any)
 	if !ok || len(rawTools) == 0 {
+		return nil
+	}
+	return normalizeGeminiToolsSlice(rawTools)
+}
+
+func normalizeGeminiToolsSlice(rawTools []any) []any {
+	if len(rawTools) == 0 {
 		return nil
 	}
 	var out []any
@@ -998,19 +1185,32 @@ func normalizeGeminiV1BetaRequest(pathModel string, geminiBody map[string]any, a
 	}
 
 	displayModel := normalizeDisplayModel(reqModel, outBody)
-	return &normalizedGeminiRequest{
+	normOut := &normalizedGeminiRequest{
 		Body:              outBody,
 		Messages:          messages,
 		DisplayModel:      displayModel,
 		IncludeThoughts:   extractIncludeThoughts(geminiBody),
 		SyntheticBindings: syntheticBindings,
 		TotalImages:       totalImgs,
-	}, nil
+	}
+	if pre, ok := geminiBody["tools"].(geminiPreNormalizedTools); ok && len(pre.normTools) > 0 {
+		normOut.ToolsCatalog = pre.catalog
+		normOut.ToolFp = pre.toolFp
+		normOut.ToolDigests = pre.toolDigests
+		normOut.ToolsCatalogReady = true
+	}
+	return normOut, nil
 }
 
 // rebindUnidentifiedGeminiToolResults maps synthetic FIFO IDs back to the real parked MCP call IDs
 // of the unique same-identity session when a Gemini client omits functionCall.id / functionResponse.id.
 func (gs *GatewayServer) rebindUnidentifiedGeminiToolResults(r *http.Request, norm *normalizedGeminiRequest) {
+	gs.rebindUnidentifiedGeminiToolResultsWithCatalog(r, norm, nil)
+}
+
+// rebindUnidentifiedGeminiToolResultsWithCatalog reuses a pre-sanitized toolsCatalog when provided
+// (or cached on norm) instead of re-parsing norm.Body["tools"].
+func (gs *GatewayServer) rebindUnidentifiedGeminiToolResultsWithCatalog(r *http.Request, norm *normalizedGeminiRequest, toolsCatalog []ToolDef) {
 	if gs == nil || norm == nil || len(norm.SyntheticBindings) == 0 || len(norm.Messages) == 0 {
 		return
 	}
@@ -1038,7 +1238,15 @@ func (gs *GatewayServer) rebindUnidentifiedGeminiToolResults(r *http.Request, no
 	}
 
 	sysText := normalizeSystemText(norm.Body["system"])
-	toolsCatalog := sanitizeToolsCatalog(norm.Body["tools"])
+	if toolsCatalog == nil {
+		if norm.ToolsCatalogReady {
+			toolsCatalog = norm.ToolsCatalog
+		} else {
+			toolsCatalog, _, _ = sanitizeAndHashTools(norm.Body["tools"])
+			norm.ToolsCatalog = toolsCatalog
+			norm.ToolsCatalogReady = true
+		}
+	}
 	baseKey := deriveConversationKey(r, norm.Body, sysText, toolsCatalog, norm.Messages)
 
 	gs.mu.RLock()
@@ -1302,8 +1510,18 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 
 	respID := "gem_" + randomHex(12)
 	displayModel := norm.DisplayModel
+	if norm.ToolsCatalogReady && norm.ToolFp != "" {
+		r = withPrecomputedToolsCatalog(r, PrecomputedToolsCatalog{
+			Catalog:     norm.ToolsCatalog,
+			ToolFp:      norm.ToolFp,
+			ToolDigests: norm.ToolDigests,
+		})
+	}
+	defer invalidateAPIDashboardCache()
 
 	if !isStream {
+		wafCtx, wafPrompt429Flag := ensureWafPrompt429Flag(r.Context())
+		r = r.WithContext(wafCtx)
 		res, turnErr := gs.HandleMessagesRequest(r, norm.Body, norm.Messages, nil)
 		if turnErr == nil {
 			if softErr := DetectAntigravitySoftError(res.Text); softErr != nil {
@@ -1317,12 +1535,19 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 			if retryAfter {
 				raHdr = extractRetryAfterHeaderValue(errMsg)
 			}
+			wafPrompt429 := isPromptWaf429Response(httpCode, wafPrompt429Flag, turnErr)
+			if wafPrompt429 && wafPrompt429Flag != nil {
+				wafPrompt429Flag.Store(true)
+			}
 			recordPrimaryDirectOutcome(r, httpCode, errType, raHdr, errMsg)
 			LogEvent("HTTP_ERR", fmt.Sprintf("REQ #%d Failed: %v", reqID, turnErr), nil)
 			if retryAfter {
 				w.Header().Set("Retry-After", extractRetryAfterHeaderValue(errMsg))
 			}
 			if isChildAccountWorker() {
+				if wafPrompt429 {
+					StampWafPrompt429Header(w.Header())
+				}
 				if isLocalWorkerSlotError(httpCode, errType, errMsg, nil) {
 					w.Header().Set(internalLocalSlotFullHeader, "1")
 				}
@@ -1343,9 +1568,12 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 		if res.Text != "" {
 			parts = append(parts, map[string]any{"text": res.Text})
 		}
-		for _, tc := range res.ToolCalls {
-			args := tc.Input
-			if args == nil {
+		toolArgsJSON := gs.resolveToolCallArgsJSON(res.ConvKey, res.ToolCalls)
+		for i, tc := range res.ToolCalls {
+			var args any = tc.Input
+			if rawArgs := bytes.TrimSpace(toolArgsJSON[i]); len(rawArgs) > 0 && rawArgs[0] == '{' {
+				args = rawArgs
+			} else if tc.Input == nil {
 				args = map[string]any{}
 			}
 			parts = append(parts, map[string]any{
@@ -1389,23 +1617,51 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 	streamedThinking := false
 	streamedText := false
 
-	emitChunkLocked := func(sw *protocol.StreamWriter, obj map[string]any) {
-		b, _ := json.Marshal(obj)
+	emitChunkValueLocked := func(sw *protocol.StreamWriter, obj any) {
 		if useSSE {
-			sw.WriteRaw(fmt.Sprintf("data: %s\n\n", string(b)))
+			_ = sw.WriteDataJSON(obj)
 			return
 		}
-		var frame strings.Builder
+		buf := acquireGeminiFrameBuf()
+		defer releaseGeminiFrameBuf(buf)
 		if !arrayOpened {
 			arrayOpened = true
-			frame.WriteString("[\n")
+			buf.WriteString("[\n")
 		}
 		if arrayCount > 0 {
-			frame.WriteString(",\n")
+			buf.WriteString(",\n")
 		}
-		frame.Write(b)
+		enc := json.NewEncoder(buf)
+		enc.SetEscapeHTML(true)
+		_ = enc.Encode(obj)
+		raw := buf.Bytes()
+		if len(raw) > 0 && raw[len(raw)-1] == '\n' {
+			raw = raw[:len(raw)-1]
+		}
 		arrayCount++
-		sw.WriteRaw(frame.String())
+		sw.WriteRawBytes(raw)
+	}
+
+	thoughtChunk := &sseGeminiThoughtChunk{
+		ResponseID:   respID,
+		ModelVersion: displayModel,
+		Candidates: [1]sseGeminiThoughtCandidate{{
+			Index: 0,
+			Content: sseGeminiThoughtContent{
+				Role:  "model",
+				Parts: [1]sseGeminiThoughtPart{{Thought: true}},
+			},
+		}},
+	}
+	textChunk := &sseGeminiTextChunk{
+		ResponseID:   respID,
+		ModelVersion: displayModel,
+		Candidates: [1]sseGeminiTextCandidate{{
+			Index: 0,
+			Content: sseGeminiTextContent{
+				Role: "model",
+			},
+		}},
 	}
 
 	stream.StartHeartbeat(func(sw *protocol.StreamWriter) {
@@ -1424,24 +1680,14 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 			}
 			stream.DoLocked(func(sw *protocol.StreamWriter) {
 				streamedThinking = true
-				emitChunkLocked(sw, buildGeminiResponseObject(
-					respID,
-					displayModel,
-					[]map[string]any{{"thought": true, "text": c.Thinking}},
-					"",
-					nil,
-				))
+				thoughtChunk.Candidates[0].Content.Parts[0].Text = c.Thinking
+				emitChunkValueLocked(sw, thoughtChunk)
 			})
 		} else if c.Type == "text" && c.Text != "" {
 			stream.DoLocked(func(sw *protocol.StreamWriter) {
 				streamedText = true
-				emitChunkLocked(sw, buildGeminiResponseObject(
-					respID,
-					displayModel,
-					[]map[string]any{{"text": c.Text}},
-					"",
-					nil,
-				))
+				textChunk.Candidates[0].Content.Parts[0].Text = c.Text
+				emitChunkValueLocked(sw, textChunk)
 			})
 		}
 	}
@@ -1449,6 +1695,8 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 	r = withSessionWarnHook(r, func(warn string) {
 		stream.SetPreHeader("X-Agy-Cache-Warning", warn)
 	})
+	wafCtx, wafPrompt429Flag := ensureWafPrompt429Flag(r.Context())
+	r = r.WithContext(wafCtx)
 	res, turnErr := gs.HandleMessagesRequest(r, norm.Body, norm.Messages, onDelta)
 	stream.StopHeartbeat()
 
@@ -1464,6 +1712,10 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 		if retryAfter {
 			raHdr = extractRetryAfterHeaderValue(errMsg)
 		}
+		wafPrompt429 := isPromptWaf429Response(httpCode, wafPrompt429Flag, turnErr)
+		if wafPrompt429 && wafPrompt429Flag != nil {
+			wafPrompt429Flag.Store(true)
+		}
 		recordPrimaryDirectOutcome(r, httpCode, errType, raHdr, errMsg)
 		LogEvent("HTTP_ERR", fmt.Sprintf("REQ #%d Failed: %v", reqID, turnErr), nil)
 		stream.DoLocked(func(sw *protocol.StreamWriter) {
@@ -1473,6 +1725,12 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 					extra = map[string]string{"Retry-After": extractRetryAfterHeaderValue(errMsg)}
 				}
 				if isChildAccountWorker() {
+					if wafPrompt429 {
+						if extra == nil {
+							extra = map[string]string{}
+						}
+						extra[internalWafPrompt429Header] = "1"
+					}
 					if isLocalWorkerSlotError(httpCode, errType, errMsg, nil) {
 						if extra == nil {
 							extra = map[string]string{}
@@ -1520,9 +1778,12 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 	if !streamedText && res.Text != "" {
 		finalParts = append(finalParts, map[string]any{"text": res.Text})
 	}
-	for _, tc := range res.ToolCalls {
-		args := tc.Input
-		if args == nil {
+	toolArgsJSON := gs.resolveToolCallArgsJSON(res.ConvKey, res.ToolCalls)
+	for i, tc := range res.ToolCalls {
+		var args any = tc.Input
+		if rawArgs := bytes.TrimSpace(toolArgsJSON[i]); len(rawArgs) > 0 && rawArgs[0] == '{' {
+			args = rawArgs
+		} else if tc.Input == nil {
 			args = map[string]any{}
 		}
 		finalParts = append(finalParts, map[string]any{
@@ -1541,7 +1802,7 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 		if !sw.HeadersCommitted() {
 			setAgyTurnHeadersOn(sw.Header(), res.Usage)
 		}
-		emitChunkLocked(sw, buildGeminiResponseObject(
+		emitChunkValueLocked(sw, buildGeminiResponseObject(
 			respID,
 			displayModel,
 			finalParts,

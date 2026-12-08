@@ -106,4 +106,33 @@ if [ "${AGY_SKIP_SYSTEMCTL:-0}" != "1" ]; then
   systemctl daemon-reload
   systemctl enable --now agy-upgrader-check.timer agy-upgrader-apply.path
 fi
+
+# Prune old upgrader backup directories keeping the newest 3 (always protecting the current backup).
+python3 -I - "$ROOT/backups" "$backup" <<'PY' || true
+import pathlib, shutil, sys
+
+backups_dir = pathlib.Path(sys.argv[1])
+current_backup = pathlib.Path(sys.argv[2]).resolve()
+if backups_dir.is_symlink() or not backups_dir.is_dir():
+    raise SystemExit(0)
+backups_root = backups_dir.resolve()
+entries = []
+for d in backups_dir.iterdir():
+    if d.is_symlink() or not d.is_dir() or not d.name.startswith("upgrader-"):
+        continue
+    try:
+        resolved = d.resolve()
+        if resolved.parent != backups_root:
+            continue
+        mtime = d.lstat().st_mtime
+    except OSError:
+        continue
+    entries.append((mtime, d.name, d, resolved))
+entries.sort(reverse=True)
+for idx, (_mtime, _name, d, resolved) in enumerate(entries):
+    if idx < 3 or resolved == current_backup:
+        continue
+    shutil.rmtree(d, ignore_errors=True)
+PY
+
 echo "installed to $dest (backup: $backup)"

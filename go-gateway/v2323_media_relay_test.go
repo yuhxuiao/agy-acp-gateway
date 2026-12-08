@@ -1354,8 +1354,8 @@ func TestV2323_PDFParserAdversarialCrashAndDoSGuards(t *testing.T) {
 	}
 	cmapBuf.WriteString("endbfrange\n")
 	cm := parseCMapStream([]byte(cmapBuf.String()))
-	if cm == nil || len(cm.byHex) > maxPDFCMapTotalEntries {
-		t.Fatalf("expected CMap entries capped <= %d, got %d", maxPDFCMapTotalEntries, len(cm.byHex))
+	if cm == nil || cm.entryCount() > maxPDFCMapTotalEntries {
+		t.Fatalf("expected CMap entries capped <= %d, got %d", maxPDFCMapTotalEntries, cm.entryCount())
 	}
 
 	// 5. Truncated mid-"method" malformed JSON-RPC line must NOT be treated as a response!

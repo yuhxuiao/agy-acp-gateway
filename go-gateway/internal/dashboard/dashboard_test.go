@@ -40,3 +40,17 @@ func TestNormalizeUpgradeMetricState(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkW3_09_HTMLAssetCache_WarmLookup(b *testing.B) {
+	tpl := "<!doctype html><html><body>" + strings.Repeat("<div>panel</div>", 1024) + "<script>/*__UI_BUILD__*//*__LUCIDE__*/</script></body></html>"
+	cache := NewHTMLAssetCache(tpl, `{"check":"<svg/>"}`)
+	_, _, _ = cache.Assets()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		raw, gz, etag := cache.Assets()
+		if len(raw) == 0 || len(gz) == 0 || etag == "" {
+			b.Fatal("empty warm assets")
+		}
+	}
+}

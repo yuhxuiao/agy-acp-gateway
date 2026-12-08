@@ -63,6 +63,7 @@ const (
 	stemOpenCode
 	stemPIDesktop
 	stemCline
+	allStageCStems uint32 = (1 << iota) - 1
 )
 
 var stageCPhraseReplacements = []stageCReplacement{
@@ -132,6 +133,32 @@ func hasPrefixFoldASCII(s, lowerStem string) bool {
 	return true
 }
 
+func equalFoldASCII(s, lowerTarget string) bool {
+	return len(s) == len(lowerTarget) && hasPrefixFoldASCII(s, lowerTarget)
+}
+
+func containsFoldASCII(s, lowerSub string) bool {
+	subLen := len(lowerSub)
+	if subLen == 0 {
+		return true
+	}
+	if len(s) < subLen {
+		return false
+	}
+	first := lowerSub[0]
+	firstIsLetter := first >= 'a' && first <= 'z'
+	limit := len(s) - subLen
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c == first || (firstIsLetter && (c|0x20) == first) {
+			if hasPrefixFoldASCII(s[i:], lowerSub) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func scanStageCStems(s string) uint32 {
 	var mask uint32
 	n := len(s)
@@ -198,21 +225,23 @@ func scanStageCStems(s string) uint32 {
 				mask |= stemPIDesktop
 			}
 		}
+		if mask == allStageCStems {
+			return mask
+		}
 	}
 	return mask
 }
 
 func shouldSkipMaskingToken(tok string) bool {
-	low := strings.ToLower(tok)
-	if strings.Contains(low, "claude.ai/code") ||
-		strings.Contains(low, "code.claude.com/docs") ||
-		strings.Contains(low, "claude.com/docs") ||
-		strings.Contains(low, "anthropic.com/news/claude-") ||
-		strings.Contains(low, "github.com/anthropics/claude-code") ||
-		low == "anthropic-ai" ||
-		low == "pi-desktop" ||
-		low == "system-reminder" ||
-		strings.HasPrefix(low, "\"/help ") {
+	if containsFoldASCII(tok, "claude.ai/code") ||
+		containsFoldASCII(tok, "code.claude.com/docs") ||
+		containsFoldASCII(tok, "claude.com/docs") ||
+		containsFoldASCII(tok, "anthropic.com/news/claude-") ||
+		containsFoldASCII(tok, "github.com/anthropics/claude-code") ||
+		equalFoldASCII(tok, "anthropic-ai") ||
+		equalFoldASCII(tok, "pi-desktop") ||
+		equalFoldASCII(tok, "system-reminder") ||
+		hasPrefixFoldASCII(tok, "\"/help ") {
 		return true
 	}
 	return false
@@ -558,37 +587,93 @@ func PruneClientSystemPrompt(rawSys string, applyWaf, applyWafCtx func(string) s
 	return sanitized
 }
 
-// SanitizeStructuredValue returns a deep copy of v with all string leaves scrubbed via Stage C.
+// SanitizeStructuredValue scrubs all string leaves via Stage C using copy-on-write,
+// allocating new maps/slices only from the first mutated child onward.
 func SanitizeStructuredValue(v any, applyWafCtx func(string) string) any {
+	out, _ := sanitizeStructuredValueCoW(v, applyWafCtx)
+	return out
+}
+
+func sanitizeStructuredValueCoW(v any, applyWafCtx func(string) string) (any, bool) {
 	switch x := v.(type) {
 	case string:
-		return SanitizeOutboundText(x, applyWafCtx)
+		nv := SanitizeOutboundText(x, applyWafCtx)
+		if nv == x {
+			return v, false
+		}
+		return nv, true
 	case map[string]any:
-		out := make(map[string]any, len(x))
+		if x == nil {
+			return v, false
+		}
+		var out map[string]any
 		for k, val := range x {
-			out[k] = SanitizeStructuredValue(val, applyWafCtx)
+			nv, ch := sanitizeStructuredValueCoW(val, applyWafCtx)
+			if out == nil {
+				if !ch {
+					continue
+				}
+				out = make(map[string]any, len(x))
+				for k0, v0 := range x {
+					out[k0] = v0
+				}
+			}
+			out[k] = nv
 		}
-		return out
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	case []any:
-		out := make([]any, len(x))
+		var out []any
 		for i, val := range x {
-			out[i] = SanitizeStructuredValue(val, applyWafCtx)
+			nv, ch := sanitizeStructuredValueCoW(val, applyWafCtx)
+			if out == nil && ch {
+				out = make([]any, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
 		}
-		return out
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	case []string:
-		out := make([]string, len(x))
+		var out []string
 		for i, val := range x {
-			out[i] = SanitizeOutboundText(val, applyWafCtx)
+			nv := SanitizeOutboundText(val, applyWafCtx)
+			if out == nil && nv != val {
+				out = make([]string, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv
+			}
 		}
-		return out
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	case []map[string]any:
-		out := make([]map[string]any, len(x))
+		var out []map[string]any
 		for i, val := range x {
-			out[i] = SanitizeStructuredValue(val, applyWafCtx).(map[string]any)
+			nv, ch := sanitizeStructuredValueCoW(val, applyWafCtx)
+			if out == nil && ch {
+				out = make([]map[string]any, len(x))
+				copy(out[:i], x[:i])
+			}
+			if out != nil {
+				out[i] = nv.(map[string]any)
+			}
 		}
-		return out
+		if out == nil {
+			return v, false
+		}
+		return out, true
 	default:
-		return v
+		return v, false
 	}
 }
 
@@ -611,6 +696,216 @@ func leadingLine1HorizontalIndent(s string) string {
 }
 
 // SanitizeOutboundText implements Stage C single-pass token-masked sanitization and XML tag normalization.
+type stageCWindow struct {
+	start int
+	end   int
+	mask  uint32
+}
+
+func isBlankASCIILine(line string) bool {
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case ' ', '\t', '\r', '\f', '\n':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// lineStartsWithASCIIIdent reports whether line begins with optional horizontal
+// RE2 whitespace ([ \t\r\f]*) followed by an ASCII identifier start byte [A-Za-z_].
+func lineStartsWithASCIIIdent(line string) bool {
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch c {
+		case ' ', '\t', '\r', '\f':
+			continue
+		default:
+			return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		}
+	}
+	return false
+}
+
+// lineEndsWithDeclKeyword reports whether line ends with one of the 10
+// maskTokenMasterRe declaration keywords (\b(?:const|let|var|type|struct|interface|class|def|fn|func))
+// followed only by trailing RE2 whitespace ([ \t\r\f\n]*).
+func lineEndsWithDeclKeyword(line string) bool {
+	end := len(line)
+	for end > 0 {
+		switch line[end-1] {
+		case ' ', '\t', '\r', '\f', '\n':
+			end--
+		default:
+			goto wordScan
+		}
+	}
+	return false
+wordScan:
+	start := end
+	for start > 0 && isAsciiWordByte(line[start-1]) {
+		start--
+	}
+	if start == end {
+		return false
+	}
+	switch line[start:end] {
+	case "const", "let", "var", "type", "struct", "interface", "class", "def", "fn", "func":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeStageCSegment(seg string, stemMask uint32) string {
+	var cleaned string
+	var masked []string
+	var protBuf strings.Builder
+	protBuf.Grow(len(seg))
+	lastPos := 0
+	for _, loc := range maskTokenMasterRe.FindAllStringIndex(seg, -1) {
+		start, end := loc[0], loc[1]
+		m := seg[start:end]
+		protBuf.WriteString(seg[lastPos:start])
+		if shouldSkipMaskingToken(m) || isSlashJoinedVendorList(seg, start, end) {
+			protBuf.WriteString(m)
+		} else {
+			stored := m
+			if len(m) == len("tools.opencode.") && strings.EqualFold(m, "tools.opencode.") {
+				// Semantic JS/TS bracket-notation rewrite neutralizes `tools.opencode.` without
+				// ZWSP U+200B and shields the token from the standalone `\bOpenCode\b` phrase pass.
+				stored = m[:5] + `["` + m[6:14] + `"].`
+			}
+			idx := len(masked)
+			masked = append(masked, stored)
+			protBuf.WriteString("\x00TOK_")
+			protBuf.WriteString(strconv.Itoa(idx))
+			protBuf.WriteByte(0)
+		}
+		lastPos = end
+	}
+	protBuf.WriteString(seg[lastPos:])
+	cleaned = protBuf.String()
+
+	for _, item := range stageCPhraseReplacements {
+		if stemMask&item.stemBit == 0 {
+			continue
+		}
+		cleaned = item.re.ReplaceAllString(cleaned, item.repl)
+	}
+
+	if len(masked) > 0 {
+		var b strings.Builder
+		b.Grow(len(cleaned))
+		for i := 0; i < len(cleaned); {
+			if cleaned[i] == 0 && i+5 < len(cleaned) && cleaned[i:i+5] == "\x00TOK_" {
+				end := strings.IndexByte(cleaned[i+5:], 0)
+				if end > 0 {
+					numStr := cleaned[i+5 : i+5+end]
+					if idx, err := strconv.Atoi(numStr); err == nil && idx >= 0 && idx < len(masked) {
+						b.WriteString(masked[idx])
+						i = i + 5 + end + 1
+						continue
+					}
+				}
+			}
+			b.WriteByte(cleaned[i])
+			i++
+		}
+		cleaned = b.String()
+	}
+	return cleaned
+}
+
+func sanitizeStageCLineWindows(s string) string {
+	if strings.IndexByte(s, '\n') < 0 {
+		if stemMask := scanStageCStems(s); stemMask != 0 {
+			return sanitizeStageCSegment(s, stemMask)
+		}
+		return s
+	}
+	var windows []stageCWindow
+	prevChainStart := 0
+	prevEndsWithDeclKW := false
+	hasPrevNonBlank := false
+	pendingTailNonBlank := 0
+	for pos := 0; pos < len(s); {
+		nl := strings.IndexByte(s[pos:], '\n')
+		lineStart := pos
+		lineEnd := len(s)
+		if nl >= 0 {
+			lineEnd = pos + nl + 1
+		}
+		pos = lineEnd
+		line := s[lineStart:lineEnd]
+		isBlank := isBlankASCIILine(line)
+		if m := scanStageCStems(line); m != 0 {
+			winStart := lineStart
+			if hasPrevNonBlank {
+				winStart = prevChainStart
+			}
+			tailNeed := 1
+			if m&(stemDSH|stemDeepSeek) != 0 {
+				tailNeed = 2
+			}
+			mergedMask := m
+			for len(windows) > 0 && winStart <= windows[len(windows)-1].end {
+				if windows[len(windows)-1].start < winStart {
+					winStart = windows[len(windows)-1].start
+				}
+				mergedMask |= windows[len(windows)-1].mask
+				windows = windows[:len(windows)-1]
+			}
+			windows = append(windows, stageCWindow{
+				start: winStart,
+				end:   lineEnd,
+				mask:  mergedMask,
+			})
+			if tailNeed > pendingTailNonBlank {
+				pendingTailNonBlank = tailNeed
+			}
+		} else if pendingTailNonBlank > 0 {
+			windows[len(windows)-1].end = lineEnd
+			if !isBlank {
+				pendingTailNonBlank--
+			}
+		}
+		if !isBlank {
+			// Maintain prevChainStart: the earliest line start reachable by walking
+			// backward across preceding non-blank lines while the current line starts
+			// with [ \t\r\f]*[A-Za-z_] and the immediately preceding non-blank line
+			// ends with a declaration keyword. Preserves exact full-string greedy
+			// consumption of chained declaration keywords across newlines in O(1) space.
+			if !hasPrevNonBlank || !prevEndsWithDeclKW || !lineStartsWithASCIIIdent(line) {
+				prevChainStart = lineStart
+			}
+			prevEndsWithDeclKW = lineEndsWithDeclKeyword(line)
+			hasPrevNonBlank = true
+		}
+	}
+	if len(windows) == 0 {
+		return s
+	}
+	if len(windows) == 1 && windows[0].start == 0 && windows[0].end == len(s) {
+		return sanitizeStageCSegment(s, windows[0].mask)
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	cursor := 0
+	for _, w := range windows {
+		if w.start > cursor {
+			out.WriteString(s[cursor:w.start])
+		}
+		out.WriteString(sanitizeStageCSegment(s[w.start:w.end], w.mask))
+		cursor = w.end
+	}
+	if cursor < len(s) {
+		out.WriteString(s[cursor:])
+	}
+	return out.String()
+}
+
 func SanitizeOutboundText(s string, applyWafCtx func(string) string) string {
 	if s == "" || strings.TrimSpace(s) == "" {
 		return ""
@@ -623,64 +918,7 @@ func SanitizeOutboundText(s string, applyWafCtx func(string) string) string {
 		s = pastedContentCloseRe.ReplaceAllString(s, "</user-excerpt>")
 	}
 
-	cleaned := s
-	if stemMask := scanStageCStems(s); stemMask != 0 {
-		var masked []string
-		var protBuf strings.Builder
-		protBuf.Grow(len(s))
-		lastPos := 0
-		for _, loc := range maskTokenMasterRe.FindAllStringIndex(s, -1) {
-			start, end := loc[0], loc[1]
-			m := s[start:end]
-			protBuf.WriteString(s[lastPos:start])
-			if shouldSkipMaskingToken(m) || isSlashJoinedVendorList(s, start, end) {
-				protBuf.WriteString(m)
-			} else {
-				stored := m
-				if len(m) == len("tools.opencode.") && strings.EqualFold(m, "tools.opencode.") {
-					// Semantic JS/TS bracket-notation rewrite neutralizes `tools.opencode.` without
-					// ZWSP U+200B and shields the token from the standalone `\bOpenCode\b` phrase pass.
-					stored = m[:5] + `["` + m[6:14] + `"].`
-				}
-				idx := len(masked)
-				masked = append(masked, stored)
-				protBuf.WriteString("\x00TOK_")
-				protBuf.WriteString(strconv.Itoa(idx))
-				protBuf.WriteByte(0)
-			}
-			lastPos = end
-		}
-		protBuf.WriteString(s[lastPos:])
-		cleaned = protBuf.String()
-
-		for _, item := range stageCPhraseReplacements {
-			if stemMask&item.stemBit == 0 {
-				continue
-			}
-			cleaned = item.re.ReplaceAllString(cleaned, item.repl)
-		}
-
-		if len(masked) > 0 {
-			var b strings.Builder
-			b.Grow(len(cleaned))
-			for i := 0; i < len(cleaned); {
-				if cleaned[i] == 0 && i+5 < len(cleaned) && cleaned[i:i+5] == "\x00TOK_" {
-					end := strings.IndexByte(cleaned[i+5:], 0)
-					if end > 0 {
-						numStr := cleaned[i+5 : i+5+end]
-						if idx, err := strconv.Atoi(numStr); err == nil && idx >= 0 && idx < len(masked) {
-							b.WriteString(masked[idx])
-							i = i + 5 + end + 1
-							continue
-						}
-					}
-				}
-				b.WriteByte(cleaned[i])
-				i++
-			}
-			cleaned = b.String()
-		}
-	}
+	cleaned := sanitizeStageCLineWindows(s)
 	if applyWafCtx != nil && strings.IndexByte(cleaned, '<') >= 0 && strings.Contains(cleaned, "<workspace-context>") {
 		cleaned = applyWafCtx(cleaned)
 	}

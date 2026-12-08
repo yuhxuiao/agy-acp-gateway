@@ -352,9 +352,48 @@ type mediaNormalizeContext struct {
 	totalPDFParsedBytes int
 }
 
+// rawToolsHasClientTool reports whether rawTools contains at least one valid client tool
+// without triggering full schema sanitization or map-tree hashing.
+func rawToolsHasClientTool(rawTools any) bool {
+	arr, ok := rawTools.([]any)
+	if !ok || len(arr) == 0 {
+		return false
+	}
+	for _, item := range arr {
+		t, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := t["name"].(string)
+		if name == "" {
+			if fn, okF := t["function"].(map[string]any); okF {
+				name, _ = fn["name"].(string)
+			}
+		}
+		name = strings.TrimSpace(name)
+		if name == "" || claudeWebOnlyTools[name] {
+			continue
+		}
+		tType, _ := t["type"].(string)
+		if tType != "" && tType != "custom" && tType != "function" && t["input_schema"] == nil && t["parameters"] == nil {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func requestHasClientToolsForMedia(body map[string]any, messages []map[string]any) bool {
+	return requestHasClientToolsForMediaWithContext(nil, body, messages)
+}
+
+func requestHasClientToolsForMediaWithContext(ctx context.Context, body map[string]any, messages []map[string]any) bool {
 	if body != nil {
-		if len(sanitizeToolsCatalog(body["tools"])) > 0 {
+		if precomp, ok := precomputedToolsCatalogFromContext(ctx); ok && precomputedToolsCatalogMatchesBody(precomp, body["tools"]) {
+			if len(precomp.Catalog) > 0 {
+				return true
+			}
+		} else if rawToolsHasClientTool(body["tools"]) {
 			return true
 		}
 		if rawFns, ok := body["functions"].([]any); ok && len(rawFns) > 0 {
@@ -391,6 +430,10 @@ func requestHasClientToolsForMedia(body map[string]any, messages []map[string]an
 }
 
 func newMediaNormalizeContext(body map[string]any, messages []map[string]any) *mediaNormalizeContext {
+	return newMediaNormalizeContextWithContext(nil, body, messages)
+}
+
+func newMediaNormalizeContextWithContext(ctx context.Context, body map[string]any, messages []map[string]any) *mediaNormalizeContext {
 	var reqModel string
 	if body != nil {
 		reqModel, _ = body["model"].(string)
@@ -399,7 +442,7 @@ func newMediaNormalizeContext(body map[string]any, messages []map[string]any) *m
 	return &mediaNormalizeContext{
 		modelSel:           sel,
 		isGemini:           isGeminiModelInfo(sel.Model),
-		hasClientTools:     requestHasClientToolsForMedia(body, messages),
+		hasClientTools:     requestHasClientToolsForMediaWithContext(ctx, body, messages),
 		mediaRelayEnabled:  effectiveMediaRelayEnabled(),
 		pdfFastpathEnabled: effectivePdfTextFastpathEnabled(),
 		maxMediaBytes:      effectiveMediaRelayMaxBytes(),
@@ -604,33 +647,74 @@ func countMediaRelayBlocks(messages []map[string]any) (count int, totalBytes int
 	return count, totalBytes
 }
 
-// rawJSONLikelyContainsMediaRelay performs a fast zero-decode byte scan during multi-account routing
-// to detect requests carrying PDF/audio/video attachments so the global concurrency=1 semaphore is
-// acquired in PID=1 BEFORE forwarding to any child worker or executing locally.
-func rawJSONLikelyContainsMediaRelay(raw []byte) bool {
-	if len(raw) == 0 {
+// asciiHasPrefixFold checks whether b starts with lowerASCII (which must contain only
+// lowercase ASCII letters and non-letter bytes) using zero-allocation ASCII case folding.
+func asciiHasPrefixFold(b []byte, lowerASCII string) bool {
+	if len(b) < len(lowerASCII) {
 		return false
 	}
-	low := bytes.ToLower(raw)
-	markers := [][]byte{
-		[]byte(`"application/pdf`),
-		[]byte(`data:application/pdf`),
-		[]byte(`"audio/`),
-		[]byte(`data:audio/`),
-		[]byte(`"video/`),
-		[]byte(`data:video/`),
-		[]byte(`"input_audio"`),
-		[]byte(`"input_file"`),
-		[]byte(`"audio_url"`),
-		[]byte(`"video_url"`),
-		[]byte(`"type":"audio"`),
-		[]byte(`"type": "audio"`),
-		[]byte(`"type":"video"`),
-		[]byte(`"type": "video"`),
+	for i := 0; i < len(lowerASCII); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerASCII[i] {
+			return false
+		}
 	}
-	for _, m := range markers {
-		if bytes.Contains(low, m) {
-			return true
+	return true
+}
+
+// rawJSONLikelyContainsMediaRelay performs a fast zero-decode, zero-allocation single-pass
+// ASCII case-insensitive byte scan during multi-account routing to detect requests carrying
+// PDF/audio/video attachments so the global concurrency=1 semaphore is acquired in PID=1
+// BEFORE forwarding to any child worker or executing locally.
+func rawJSONLikelyContainsMediaRelay(raw []byte) bool {
+	n := len(raw)
+	if n < 7 {
+		return false
+	}
+	for i := 0; i < n; i++ {
+		c := raw[i]
+		if c == '"' {
+			if i+7 > n {
+				continue
+			}
+			rem := raw[i:]
+			switch raw[i+1] | 0x20 {
+			case 'a':
+				if asciiHasPrefixFold(rem, `"audio/`) ||
+					asciiHasPrefixFold(rem, `"audio_url"`) ||
+					asciiHasPrefixFold(rem, `"application/pdf`) {
+					return true
+				}
+			case 'v':
+				if asciiHasPrefixFold(rem, `"video/`) ||
+					asciiHasPrefixFold(rem, `"video_url"`) {
+					return true
+				}
+			case 'i':
+				if asciiHasPrefixFold(rem, `"input_audio"`) ||
+					asciiHasPrefixFold(rem, `"input_file"`) {
+					return true
+				}
+			case 't':
+				if asciiHasPrefixFold(rem, `"type":"audio"`) ||
+					asciiHasPrefixFold(rem, `"type": "audio"`) ||
+					asciiHasPrefixFold(rem, `"type":"video"`) ||
+					asciiHasPrefixFold(rem, `"type": "video"`) {
+					return true
+				}
+			}
+		} else if c == 'd' || c == 'D' {
+			if i+11 <= n && raw[i+4] == ':' {
+				rem := raw[i:]
+				if asciiHasPrefixFold(rem, `data:audio/`) ||
+					asciiHasPrefixFold(rem, `data:video/`) ||
+					asciiHasPrefixFold(rem, `data:application/pdf`) {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -952,12 +1036,12 @@ func cleanupMediaRelaySessionArtifacts(mediaHome, sid string) {
 }
 
 // ---------------------------------------------------------------------------
-// Lazy Auxiliary Engine Lifecycle (mirrors image_gen.go hardened sync.Cond)
+// Lazy Auxiliary Engine Lifecycle (channel-based cancellable wait, mirrors image_gen.go)
 // ---------------------------------------------------------------------------
 
 type mediaRelayManager struct {
 	mu            sync.Mutex
-	cond          *sync.Cond
+	notifyCh      chan struct{}
 	eng           *SharedAcpEngine
 	inFlight      int
 	transitioning bool
@@ -968,11 +1052,33 @@ type mediaRelayManager struct {
 var GlobalMediaRelay = newMediaRelayManager()
 
 func newMediaRelayManager() *mediaRelayManager {
-	m := &mediaRelayManager{
+	return &mediaRelayManager{
 		eng: newAuxiliaryAcpEngine(MediaRelayAgentName),
 	}
-	m.cond = sync.NewCond(&m.mu)
-	return m
+}
+
+func (m *mediaRelayManager) broadcastLocked() {
+	if m.notifyCh != nil {
+		close(m.notifyCh)
+		m.notifyCh = nil
+	}
+}
+
+func (m *mediaRelayManager) waitChanLocked() <-chan struct{} {
+	if m.notifyCh == nil {
+		m.notifyCh = make(chan struct{})
+	}
+	return m.notifyCh
+}
+
+func (m *mediaRelayManager) IsWarm() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	warm := m.eng != nil && m.eng.IsAlive()
+	m.mu.Unlock()
+	return warm
 }
 
 func (m *mediaRelayManager) poisonedLocked() bool {
@@ -1025,14 +1131,36 @@ func (m *mediaRelayManager) ModeSwitchPending() bool {
 	return m.eng.ModeSwitchPending()
 }
 
-func (m *mediaRelayManager) acquire() (*SharedAcpEngine, func(), error) {
+func (m *mediaRelayManager) acquire(ctxs ...context.Context) (*SharedAcpEngine, func(), error) {
+	ctx := context.Background()
+	if len(ctxs) > 0 && ctxs[0] != nil {
+		ctx = ctxs[0]
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if err := circuitError(); err != nil {
 		return nil, nil, err
 	}
 	m.mu.Lock()
 	for {
 		for m.transitioning || (m.inFlight > 0 && m.poisonedLocked()) {
-			m.cond.Wait()
+			if err := ctx.Err(); err != nil {
+				m.mu.Unlock()
+				return nil, nil, err
+			}
+			ch := m.waitChanLocked()
+			m.mu.Unlock()
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+			m.mu.Lock()
+		}
+		if err := ctx.Err(); err != nil {
+			m.mu.Unlock()
+			return nil, nil, err
 		}
 		if err := circuitError(); err != nil {
 			m.mu.Unlock()
@@ -1062,7 +1190,7 @@ func (m *mediaRelayManager) acquire() (*SharedAcpEngine, func(), error) {
 			m.mu.Lock()
 			m.poisonedGen = 0
 			m.transitioning = false
-			m.cond.Broadcast()
+			m.broadcastLocked()
 			continue
 		}
 		m.inFlight++
@@ -1070,6 +1198,10 @@ func (m *mediaRelayManager) acquire() (*SharedAcpEngine, func(), error) {
 		m.mu.Unlock()
 
 		if err := eng.EnsureStarted(); err != nil {
+			m.release()
+			return nil, nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			m.release()
 			return nil, nil, err
 		}
@@ -1112,7 +1244,7 @@ func (m *mediaRelayManager) release() {
 			m.mu.Lock()
 			m.poisonedGen = 0
 			m.transitioning = false
-			m.cond.Broadcast()
+			m.broadcastLocked()
 			m.mu.Unlock()
 			return
 		}
@@ -1133,25 +1265,25 @@ func (m *mediaRelayManager) release() {
 				m.mu.Lock()
 				m.poisonedGen = 0
 				m.transitioning = false
-				m.cond.Broadcast()
+				m.broadcastLocked()
 				m.mu.Unlock()
 				return
 			}
 			if m.idleTimer != nil {
 				m.idleTimer.Stop()
 			}
-			m.idleTimer = time.AfterFunc(ttl, m.StopIfIdle)
+			m.idleTimer = time.AfterFunc(ttl, func() { _ = m.StopIfIdle() })
 		}
-		m.cond.Broadcast()
+		m.broadcastLocked()
 	}
 	m.mu.Unlock()
 }
 
-func (m *mediaRelayManager) StopIfIdle() {
+func (m *mediaRelayManager) StopIfIdle() bool {
 	m.mu.Lock()
 	if m.transitioning || m.inFlight > 0 {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
@@ -1159,7 +1291,7 @@ func (m *mediaRelayManager) StopIfIdle() {
 	}
 	if !m.eng.IsAlive() {
 		m.mu.Unlock()
-		return
+		return false
 	}
 	m.transitioning = true
 	eng := m.eng
@@ -1168,8 +1300,9 @@ func (m *mediaRelayManager) StopIfIdle() {
 	LogEvent("ACP_MEDIARELAY_IDLE_STOP", "Stopped idle ws-media engine", nil)
 	m.mu.Lock()
 	m.transitioning = false
-	m.cond.Broadcast()
+	m.broadcastLocked()
 	m.mu.Unlock()
+	return true
 }
 
 func (m *mediaRelayManager) StopIfBinaryChanged() {
@@ -1189,7 +1322,7 @@ func (m *mediaRelayManager) StopIfBinaryChanged() {
 	LogEvent("ACP_MEDIARELAY_BINARY_SWITCH", "Stopped idle ws-media engine for new agy binary", nil)
 	m.mu.Lock()
 	m.transitioning = false
-	m.cond.Broadcast()
+	m.broadcastLocked()
 	m.mu.Unlock()
 }
 
@@ -1215,14 +1348,17 @@ func (m *mediaRelayManager) StopIfModeChanged() {
 	})
 	m.mu.Lock()
 	m.transitioning = false
-	m.cond.Broadcast()
+	m.broadcastLocked()
 	m.mu.Unlock()
 }
 
 func (m *mediaRelayManager) Stop() {
 	m.mu.Lock()
 	for m.transitioning {
-		m.cond.Wait()
+		ch := m.waitChanLocked()
+		m.mu.Unlock()
+		<-ch
+		m.mu.Lock()
 	}
 	if m.idleTimer != nil {
 		m.idleTimer.Stop()
@@ -1234,7 +1370,7 @@ func (m *mediaRelayManager) Stop() {
 	eng.StopEngine()
 	m.mu.Lock()
 	m.transitioning = false
-	m.cond.Broadcast()
+	m.broadcastLocked()
 	m.mu.Unlock()
 }
 
@@ -1243,6 +1379,14 @@ func StopMediaRelayEngine() {
 	if GlobalMediaRelay != nil {
 		GlobalMediaRelay.Stop()
 	}
+}
+
+// StopMediaRelayEngineIfIdle stops the dedicated ws-media ACP engine only when idle.
+func StopMediaRelayEngineIfIdle() bool {
+	if GlobalMediaRelay != nil {
+		return GlobalMediaRelay.StopIfIdle()
+	}
+	return false
 }
 
 // StopMediaRelayEngineIfBinaryChanged stops an idle ws-media engine when AGY_ACP_BIN symlink changed.
@@ -2117,7 +2261,7 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 		promptChars = promptBlocksCharLen(promptBlocks)
 	}
 
-	eng, releaseEng, err := GlobalMediaRelay.acquire()
+	eng, releaseEng, err := GlobalMediaRelay.acquire(ctx)
 	if err != nil {
 		return TurnResult{}, err
 	}
@@ -2187,18 +2331,9 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 		listener.closeDelta()
 		// 1. FIRST ingest <media-home>/antigravity-cli-media/conversations/<sid>.db into StateStore BEFORE cleanup!
 		finalUsage = ingestAndReadMediaRelayUsage(mediaHome, sid, promptResRaw, promptChars, finalOutLen, sel.Model.ID, appliedTier)
-		// 2. THEN CloseSession(sid), idempotent post-close ingest for any late WAL flush, and remove artifacts.
+		// 2. THEN CloseSession(sid), unregister listener, and remove ephemeral staging/conversation artifacts.
 		_ = eng.CloseSession(sid)
 		eng.UnregisterSession(sid)
-		if GlobalStore.IsReady() {
-			mediaConvDir := filepath.Join(mediaHome, MediaRelayAppDataDirName, "conversations")
-			gwSids := getKnownGatewaySids()
-			if gwSids == nil {
-				gwSids = make(map[string]bool)
-			}
-			gwSids[strings.ToLower(sid)] = true
-			GlobalStore.SyncUsageStepsFromDir(mediaConvDir, gwSids)
-		}
 		cleanupMediaRelaySessionArtifacts(mediaHome, sid)
 	}
 	defer cleanupSession()
@@ -2208,17 +2343,19 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 	if curOpts == nil || curOpts["model"] != sel.Model.ID {
 		ackRaw, errM := setAndVerifySessionConfigOptionWithRaw(eng, sid, "model", sel.Model.ID, configOptionTimeout)
 		if errM != nil {
-			if parseAdvertisedModelCount(rawNew) == 0 && isTransientColdStartModelPinErr("model", sel.Model.ID, errM) {
+			if !advertisedModelsContain(rawNew, sel.Model.ID) && isTransientColdStartModelPinErr("model", sel.Model.ID, errM) {
+				advCount := parseAdvertisedModelCount(rawNew)
 				GlobalMediaRelay.markPoisoned(engGen)
-				LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ws-media ACP engine advertised 0 models and rejected active model %s with -32602; recycling poisoned auxiliary engine", sel.Model.ID), map[string]any{
-					"sessionId":    sid,
-					"model":        sel.Model.ID,
-					"thoughtLevel": appliedTier,
-					"engineGen":    engGen,
-					"auxiliary":    MediaRelayAgentName,
-					"error":        errM.Error(),
+				LogEvent("ENGINE_EMPTY_MODEL_CACHE_RECYCLE", fmt.Sprintf("ws-media ACP engine advertised %d models (missing %s) and rejected active model %s with -32602; recycling poisoned auxiliary engine", advCount, sel.Model.ID, sel.Model.ID), map[string]any{
+					"sessionId":            sid,
+					"model":                sel.Model.ID,
+					"thoughtLevel":         appliedTier,
+					"engineGen":            engGen,
+					"advertisedModelCount": advCount,
+					"auxiliary":            MediaRelayAgentName,
+					"error":                errM.Error(),
 				})
-				msg := fmt.Sprintf("ws-media ACP engine booted with empty model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); recycling engine, retry shortly", sel.Model.ID)
+				msg := fmt.Sprintf("ws-media ACP engine booted with empty/partial model catalog while pinning active model %s (ENGINE_EMPTY_MODEL_CACHE_RECYCLE); recycling engine, retry shortly", sel.Model.ID)
 				return TurnResult{}, &emptyModelCacheBootError{
 					ModelID: sel.Model.ID,
 					Tier:    appliedTier,

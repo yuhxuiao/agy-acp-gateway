@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	gwcfg "agy-acp-gateway-go/internal/config"
@@ -152,7 +153,8 @@ func ParseRuleFile(raw []byte) ([]WafRewriteRule, error) {
 	return valid, nil
 }
 
-// PersistRuleFile appends a learned literal rule to target atomically with 0600 permissions.
+// PersistRuleFile appends a learned literal rule to target atomically with 0600 permissions,
+// using an exclusive cross-process flock on target+".lock" so concurrent writers never lose rules.
 func PersistRuleFile(target, literal, source string, existing []WafRewriteRule) error {
 	lit := strings.TrimSpace(gwcfg.RedactSecretsInString(literal))
 	if len(lit) < 12 {
@@ -161,12 +163,54 @@ func PersistRuleFile(target, literal, source string, existing []WafRewriteRule) 
 	if target == "" || gwcfg.IsWindowsCDrivePath(target) {
 		return errors.New("waf rules target path unavailable or forbidden")
 	}
-	for _, r := range existing {
-		if r.Literal == lit {
-			return nil
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		return err
+	}
+	lockFile, err := os.OpenFile(target+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer lockFile.Close()
+	for {
+		if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			return err
+		}
+		break
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+	}()
+
+	updated := make([]WafRewriteRule, 0, len(existing)+1)
+	seen := make(map[string]struct{}, len(existing)+1)
+	appendUnique := func(r WafRewriteRule) {
+		rl := strings.TrimSpace(r.Literal)
+		if len(rl) < 12 {
+			return
+		}
+		if _, dup := seen[rl]; dup {
+			return
+		}
+		r.Literal = rl
+		seen[rl] = struct{}{}
+		updated = append(updated, r)
+	}
+	if raw, err := os.ReadFile(target); err == nil {
+		if diskRules, parseErr := ParseRuleFile(raw); parseErr == nil {
+			for _, r := range diskRules {
+				appendUnique(r)
+			}
 		}
 	}
-	updated := append([]WafRewriteRule(nil), existing...)
+	for _, r := range existing {
+		appendUnique(r)
+	}
+	if _, exists := seen[lit]; exists {
+		return nil
+	}
 	updated = append(updated, WafRewriteRule{
 		ID:          "waf_" + gwcfg.ShortSHA256(lit)[:12],
 		Literal:     lit,
@@ -176,9 +220,6 @@ func PersistRuleFile(target, literal, source string, existing []WafRewriteRule) 
 	})
 	if len(updated) > 256 {
 		updated = updated[len(updated)-256:]
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
-		return err
 	}
 	payloadBytes, err := json.MarshalIndent(WafRuleFilePayload{
 		Version: 1,

@@ -1055,11 +1055,14 @@ func TestCarbonWarmReactive429TierRejectionPreservesModelAndDB(t *testing.T) {
 		t.Fatalf("turns table expected model_id=gemini-4-carbon thought_level=medium, got %q/%q", turnModel, turnTier)
 	}
 	var convModel, convTier string
-	if err := GlobalStore.db.QueryRow(`SELECT model_id, thought_level FROM conversations WHERE conv_key = ?`, convKey).Scan(&convModel, &convTier); err != nil {
-		t.Fatalf("query conversations table: %v", err)
+	if err := GlobalStore.db.QueryRow(`SELECT c.model_id, COALESCE(NULLIF(h.thought_level, ''), c.thought_level) FROM conversations c LEFT JOIN conversation_hot h ON c.conv_key = h.conv_key WHERE c.conv_key = ?`, convKey).Scan(&convModel, &convTier); err != nil {
+		t.Fatalf("query conversations+conversation_hot: %v", err)
 	}
 	if convModel != "gemini-4-carbon" || convTier != "medium" {
-		t.Fatalf("conversations table expected model_id=gemini-4-carbon thought_level=medium, got %q/%q", convModel, convTier)
+		t.Fatalf("conversations/hot expected model_id=gemini-4-carbon thought_level=medium, got %q/%q", convModel, convTier)
+	}
+	if restored := GlobalStore.RestoreSingleSession(convKey); restored == nil || restored.ModelID != "gemini-4-carbon" || restored.ThoughtLevel != "medium" {
+		t.Fatalf("RestoreSingleSession expected gemini-4-carbon/medium, got %+v", restored)
 	}
 
 	// Turn 3: subsequent turn recovers cleanly on same session with 0 rollovers

@@ -6,6 +6,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ type Snapshot struct {
 	PromptToolStreamIdleTimeout  time.Duration
 	PromptToolStreamIdleEnvSet   bool
 	IdleWorkerTtl                time.Duration
+	IdleWorkerTtlEnvSet          bool
 	ParkedTtl                    time.Duration
 	ParkedTtlEnvSet              bool
 	MaxToolRelays                int
@@ -101,6 +103,7 @@ type Snapshot struct {
 	ChildGatewayGoMemLimitEnvSet bool
 	ChildGoGC                    string
 	QuotaBin                     string
+	AuxCLILockFile               string
 	APIKeysRaw                   string
 	APIKeysFile                  string
 	DashboardPassword            string
@@ -352,9 +355,10 @@ func LoadFromEnv() *Snapshot {
 	toolRelayMs := EnvInt("AGY_TOOL_RELAY_MS", 0)
 	toolRelaySecEnvSet := strings.TrimSpace(os.Getenv("AGY_TOOL_RELAY_SEC")) != ""
 	toolRelaySec := EnvInt("AGY_TOOL_RELAY_SEC", 55)
+	isChildWorker := os.Getenv("AGY_CHILD_ACCOUNT_WORKER") == "1"
 	gogc := strings.TrimSpace(os.Getenv("GOGC"))
 	if gogc == "" {
-		gogc = "25"
+		gogc = strconv.Itoa(DefaultGatewayGoGC(isChildWorker))
 	}
 	gomem := strings.TrimSpace(os.Getenv("GOMEMLIMIT"))
 	if gomem == "" {
@@ -476,6 +480,7 @@ func LoadFromEnv() *Snapshot {
 		PromptToolStreamIdleTimeout:  time.Duration(toolStreamIdleSec) * time.Second,
 		PromptToolStreamIdleEnvSet:   toolStreamIdleSet && toolStreamIdleSec > 0,
 		IdleWorkerTtl:                time.Duration(EnvInt("AGY_IDLE_WORKER_TTL_SEC", 180)) * time.Second,
+		IdleWorkerTtlEnvSet:          strings.TrimSpace(os.Getenv("AGY_IDLE_WORKER_TTL_SEC")) != "",
 		ParkedTtl:                    parkedDur,
 		ParkedTtlEnvSet:              parkedSec > 0,
 		MaxToolRelays:                maxRelays,
@@ -520,7 +525,7 @@ func LoadFromEnv() *Snapshot {
 		ConvMaxMB:                    EnvIntAllowSigned("AGY_CONV_MAX_MB", 0),
 		AcpLogKeepDays:               EnvIntAllowSigned("AGY_ACP_LOG_KEEP_DAYS", 0),
 		AcpLogMaxMB:                  EnvIntAllowSigned("AGY_ACP_LOG_MAX_MB", 64),
-		EngineIdleGraceSec:           EnvIntAllowSigned("AGY_ENGINE_IDLE_GRACE_SEC", 180),
+		EngineIdleGraceSec:           EnvIntAllowSigned("AGY_ENGINE_IDLE_GRACE_SEC", 1800),
 		EngineIdleGraceEnvSet:        strings.TrimSpace(os.Getenv("AGY_ENGINE_IDLE_GRACE_SEC")) != "",
 		AcpRecordDir:                 strings.TrimSpace(os.Getenv("AGY_ACP_RECORD")),
 		AppDataLink:                  strings.TrimSpace(os.Getenv("AGY_APPDATA_LINK")),
@@ -533,11 +538,12 @@ func LoadFromEnv() *Snapshot {
 		AgyAcpShadowBuiltinSkills:    EnvBool("AGY_ACP_SHADOW_BUILTIN_SKILLS", false),
 		FakeAcpVersion:               strings.TrimSpace(os.Getenv("FAKE_ACP_VERSION")),
 		UpstreamProxy:                strings.TrimSpace(os.Getenv("AGY_UPSTREAM_PROXY")),
-		ChildGoMemLimit:              EnvStr("AGY_CHILD_GOMEMLIMIT", "150MiB"),
-		ChildGatewayGoMemLimit:       EnvStr("AGY_CHILD_GATEWAY_GOMEMLIMIT", "80MiB"),
+		ChildGoMemLimit:              EnvStr("AGY_CHILD_GOMEMLIMIT", "220MiB"),
+		ChildGatewayGoMemLimit:       EnvStr("AGY_CHILD_GATEWAY_GOMEMLIMIT", DefaultChildGatewayGoMemLimitForMB(DetectHostMemLimitMB())),
 		ChildGatewayGoMemLimitEnvSet: childGwMemEnvSet,
-		ChildGoGC:                    EnvStr("AGY_CHILD_GOGC", "25"),
+		ChildGoGC:                    EnvStr("AGY_CHILD_GOGC", "60"),
 		QuotaBin:                     strings.TrimSpace(os.Getenv("AGY_QUOTA_BIN")),
+		AuxCLILockFile:               strings.TrimSpace(os.Getenv("AGY_AUX_CLI_LOCK_FILE")),
 		APIKeysRaw:                   os.Getenv("AGY_API_KEYS"),
 		APIKeysFile:                  os.Getenv("AGY_API_KEYS_FILE"),
 		DashboardPassword:            os.Getenv("AGY_DASHBOARD_PASSWORD"),
@@ -581,10 +587,115 @@ func LoadFromEnv() *Snapshot {
 	}
 }
 
+// DefaultGatewayGoGC returns the default GOGC target when GOGC env is unset:
+// 100 on primary gateways and 75 on child account worker gateways.
+func DefaultGatewayGoGC(isChildWorker bool) int {
+	if isChildWorker {
+		return 75
+	}
+	return 100
+}
+
+// DefaultChildGatewayGoMemLimitForMB returns the default AGY_CHILD_GATEWAY_GOMEMLIMIT
+// auto-tiered by host/container memory: 144MiB on >=4096 MiB hosts and 80MiB on smaller/unknown hosts.
+func DefaultChildGatewayGoMemLimitForMB(memLimitMB int) string {
+	if memLimitMB >= 4096 {
+		return "144MiB"
+	}
+	return "80MiB"
+}
+
+var (
+	hostMemLimitOverrideMu sync.RWMutex
+	hostMemLimitOverrideFn func() int
+	hostMemLimitOnce       sync.Once
+	hostMemLimitCachedMB   int
+)
+
+// SetHostMemLimitMBOverrideForTest installs a test hook overriding DetectHostMemLimitMB.
+func SetHostMemLimitMBOverrideForTest(fn func() int) func() {
+	hostMemLimitOverrideMu.Lock()
+	prev := hostMemLimitOverrideFn
+	hostMemLimitOverrideFn = fn
+	hostMemLimitOverrideMu.Unlock()
+	return func() {
+		hostMemLimitOverrideMu.Lock()
+		hostMemLimitOverrideFn = prev
+		hostMemLimitOverrideMu.Unlock()
+	}
+}
+
+func parseHostMemLimitMB(cgroupV2, cgroupV1, procMeminfo string) int {
+	const (
+		maxPlausibleMemGiB = 1 << 20
+		v1UnlimitedBytes   = int64(1) << 50
+	)
+	if s := strings.TrimSpace(cgroupV2); s != "" && !strings.EqualFold(s, "max") {
+		if b, err := strconv.ParseInt(s, 10, 64); err == nil && b > 0 {
+			if mb := int(b / (1024 * 1024)); mb > 0 && int64(mb) < maxPlausibleMemGiB*1024 {
+				return mb
+			}
+		}
+	}
+	if s := strings.TrimSpace(cgroupV1); s != "" {
+		if b, err := strconv.ParseInt(s, 10, 64); err == nil && b > 0 && b < v1UnlimitedBytes {
+			if mb := int(b / (1024 * 1024)); mb > 0 && int64(mb) < maxPlausibleMemGiB*1024 {
+				return mb
+			}
+		}
+	}
+	for _, line := range strings.Split(procMeminfo, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "MemTotal:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			if kb, err := strconv.ParseInt(fields[1], 10, 64); err == nil && kb > 0 {
+				return int(kb / 1024)
+			}
+		}
+	}
+	return 0
+}
+
+func detectHostMemLimitMBUncached() int {
+	readStr := func(p string) string {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+	v2 := readStr("/sys/fs/cgroup/memory.max")
+	if mb := parseHostMemLimitMB(v2, "", ""); mb > 0 {
+		return mb
+	}
+	v1 := readStr("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+	if mb := parseHostMemLimitMB("", v1, ""); mb > 0 {
+		return mb
+	}
+	return parseHostMemLimitMB("", "", readStr("/proc/meminfo"))
+}
+
+// DetectHostMemLimitMB returns the detected cgroup/host memory limit in MiB (cached once per process).
+func DetectHostMemLimitMB() int {
+	hostMemLimitOverrideMu.RLock()
+	fn := hostMemLimitOverrideFn
+	hostMemLimitOverrideMu.RUnlock()
+	if fn != nil {
+		return fn()
+	}
+	hostMemLimitOnce.Do(func() {
+		hostMemLimitCachedMB = detectHostMemLimitMBUncached()
+	})
+	return hostMemLimitCachedMB
+}
+
 // InitProcessGCDefaults configures default Go GC and soft memory limit when GOGC / GOMEMLIMIT are unset.
 func InitProcessGCDefaults() {
 	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(25)
+		debug.SetGCPercent(DefaultGatewayGoGC(os.Getenv("AGY_CHILD_ACCOUNT_WORKER") == "1"))
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
 		debug.SetMemoryLimit(256 * 1024 * 1024)

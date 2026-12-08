@@ -557,7 +557,7 @@ func collectAgyMonitorEventsFromDir(logDir string, now time.Time, loc *time.Loca
 		if consumed > 0 {
 			target.offset = startOff + consumed
 		}
-		target.size = curSize
+		target.size = max(curSize, target.offset)
 		target.modTimeNs = curMtime
 	}
 

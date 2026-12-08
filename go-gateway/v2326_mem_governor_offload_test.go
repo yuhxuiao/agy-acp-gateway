@@ -39,14 +39,15 @@ func TestV2326_GlibcMallocEnvInjectionAndSafeDefaults(t *testing.T) {
 	t.Setenv("AGY_IMAGE_CACHE_MAX_MB", "")
 
 	snap := gwcfg.LoadFromEnv()
-	if snap.ChildGoMemLimit != "150MiB" {
-		t.Fatalf("ChildGoMemLimit = %q, want 150MiB", snap.ChildGoMemLimit)
+	if snap.ChildGoMemLimit != "220MiB" {
+		t.Fatalf("ChildGoMemLimit = %q, want 220MiB", snap.ChildGoMemLimit)
 	}
-	if snap.ChildGoGC != "25" {
-		t.Fatalf("ChildGoGC = %q, want 25", snap.ChildGoGC)
+	if snap.ChildGoGC != "60" {
+		t.Fatalf("ChildGoGC = %q, want 60", snap.ChildGoGC)
 	}
-	if snap.ChildGatewayGoMemLimit != "80MiB" {
-		t.Fatalf("ChildGatewayGoMemLimit = %q, want 80MiB", snap.ChildGatewayGoMemLimit)
+	wantChildGwMem := gwcfg.DefaultChildGatewayGoMemLimitForMB(gwcfg.DetectHostMemLimitMB())
+	if snap.ChildGatewayGoMemLimit != wantChildGwMem {
+		t.Fatalf("ChildGatewayGoMemLimit = %q, want %s", snap.ChildGatewayGoMemLimit, wantChildGwMem)
 	}
 
 	// 1. Default glibc trio injection with zero duplicates.
@@ -92,12 +93,13 @@ func TestV2326_GlibcMallocEnvInjectionAndSafeDefaults(t *testing.T) {
 		}
 	}
 
-	// 3. buildAccountWorkerEnvEx passes thin child defaults (GOGC=25, AGY_IMAGE_CACHE_MAX_MB=4,
-	//    GOMEMLIMIT=80MiB even when childMaxWorkers=16, plus dual-tier global vars & parent port).
+	// 3. buildAccountWorkerEnvEx passes right-sized child defaults (GOGC=75 on >=4GiB / 25 below,
+	//    AGY_IMAGE_CACHE_MAX_MB=4, explicit GOMEMLIMIT preserved, plus dual-tier global vars & parent port).
 	acc := AccountProfile{ID: "ultra-2", Label: "Ultra 2", Enabled: true, MaxLiveWorkers: 16}
+	wantWorkerGoGC, _ := defaultChildGatewayGCEnv(detectHostMemLimitMB())
 	workerEnv := buildAccountWorkerEnvEx(acc, filepath.Join(t.TempDir(), "u2"), "", "80MiB", 28902, 28903, 16, 16, 8, 18, 18891, false)
 	for k, want := range map[string]string{
-		"GOGC":                              "25",
+		"GOGC":                              wantWorkerGoGC,
 		"GOMEMLIMIT":                        "80MiB",
 		"AGY_IMAGE_CACHE_MAX_MB":            "4",
 		"AGY_MAX_LIVE_WORKERS":              "16",
@@ -142,16 +144,16 @@ func TestV2326_QuotaLiteDoesNotTouchDashboardCacheAndThinChildSlimming(t *testin
 	t.Setenv("AGY_API_KEYS", "")
 	initConfig()
 
-	// 1. Child SQLite PRAGMA cache_size = -500 for write DB, read DB, and roDB!
+	// 1. Child SQLite PRAGMA cache_size = -4000 for write DB / read DB (W1-01) and -500 for roDB.
 	st := &StateStore{}
 	st.Init(dbPath)
 	defer st.Close()
 	var writeCache, readCache, roCache int
-	if err := st.db.QueryRow("PRAGMA cache_size").Scan(&writeCache); err != nil || writeCache != -500 {
-		t.Fatalf("child writeDB PRAGMA cache_size = %d (err=%v), want -500", writeCache, err)
+	if err := st.db.QueryRow("PRAGMA cache_size").Scan(&writeCache); err != nil || writeCache != -4000 {
+		t.Fatalf("child writeDB PRAGMA cache_size = %d (err=%v), want -4000", writeCache, err)
 	}
-	if err := st.readDB.QueryRow("PRAGMA cache_size").Scan(&readCache); err != nil || readCache != -500 {
-		t.Fatalf("child readDB PRAGMA cache_size = %d (err=%v), want -500", readCache, err)
+	if err := st.readDB.QueryRow("PRAGMA cache_size").Scan(&readCache); err != nil || readCache != -4000 {
+		t.Fatalf("child readDB PRAGMA cache_size = %d (err=%v), want -4000", readCache, err)
 	}
 	roDB, err := gwstore.OpenReadOnlySQLite(dbPath)
 	if err != nil {
@@ -237,12 +239,12 @@ func TestV2326_QuotaLiteDoesNotTouchDashboardCacheAndThinChildSlimming(t *testin
 		t.Fatalf("GET /api/internal/quota-lite unexpectedly modified dashCacheLastAccess: before=%v after=%v", oldAccess, afterAccess)
 	}
 
-	// 3. Child worker EvictStaleDashboardCache expires at 30s (not 5m) and also evicts agyMonitorCachedEvents.
-	if EvictStaleDashboardCache(oldAccess.Add(25 * time.Second)) {
-		t.Fatal("expected child dashboard cache retained before 30s TTL")
+	// 3. Child worker EvictStaleDashboardCache expires at dashCacheChildIdleTTL (W2-02: 300s) and also evicts agyMonitorCachedEvents.
+	if EvictStaleDashboardCache(oldAccess.Add(dashCacheChildIdleTTL - 5*time.Second)) {
+		t.Fatalf("expected child dashboard cache retained before %v child TTL", dashCacheChildIdleTTL)
 	}
-	if !EvictStaleDashboardCache(oldAccess.Add(35 * time.Second)) {
-		t.Fatal("expected child dashboard cache evicted at 35s (>30s child TTL)")
+	if !EvictStaleDashboardCache(oldAccess.Add(dashCacheChildIdleTTL + 5*time.Second)) {
+		t.Fatalf("expected child dashboard cache evicted after %v child TTL", dashCacheChildIdleTTL)
 	}
 	agyMonitorCacheMu.Lock()
 	rawMonLen := len(agyMonitorCachedEvents)
@@ -317,9 +319,9 @@ func TestV2326_DualTierBurstAdmission25ConcurrentAndWatermarkTieredLRU(t *testin
 		InitGlobalStore(origDB)
 	})
 
-	// 1. Verify autoGlobalBurstMaxLiveWorkers(6144, 8) == 18 and single-account burst unlock.
-	if got := autoGlobalBurstMaxLiveWorkers(6144, 8); got != 18 {
-		t.Fatalf("autoGlobalBurstMaxLiveWorkers(6144, 8) = %d, want 18", got)
+	// 1. Verify autoGlobalBurstMaxLiveWorkers(6144, 8) == 20 (W1-06) and single-account burst unlock.
+	if got := autoGlobalBurstMaxLiveWorkers(6144, 8); got != 20 {
+		t.Fatalf("autoGlobalBurstMaxLiveWorkers(6144, 8) = %d, want 20", got)
 	}
 	if got := autoGlobalBurstMaxLiveWorkers(2048, 8); got != 8 {
 		t.Fatalf("autoGlobalBurstMaxLiveWorkers(2048, 8) = %d, want >= idleTarget(8)", got)

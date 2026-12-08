@@ -69,6 +69,10 @@ LIVE_BUDGET_USD = 0.05
 GATEWAY_UID = 10001
 MAX_STAGE_KEEP = 2
 MAX_AGY_KEEP = 2
+MAX_BACKUP_KEEP = 3
+APPROVAL_ARCHIVE_KEEP_DAYS = 30
+UPGRADER_LOG_MAX_BYTES = 5 * 1024 * 1024
+UPGRADER_LOG_BACKUPS = 2
 INSTALLED_AGY_DIR_RE = re.compile(r"^\d+\.\d+\.\d+-[0-9a-f]{8}$")
 DEFAULT_VERIFY_DEFER_BACKOFF_SECS = (900, 1800, 3600)
 ALWAYS_BLOCKED_AGY_VERSIONS = {
@@ -161,11 +165,34 @@ def _redact_obj(obj):
     return obj
 
 
+def _rotate_upgrader_log(log_path=None, max_bytes=UPGRADER_LOG_MAX_BYTES, backups=UPGRADER_LOG_BACKUPS):
+    p = Path(log_path) if log_path is not None else (STATE / "upgrader.log")
+    try:
+        if p.is_symlink() or not p.is_file():
+            return False
+        if p.stat().st_size < max_bytes:
+            return False
+    except OSError:
+        return False
+    keep = max(1, int(backups))
+    for idx in range(keep, 0, -1):
+        src = p if idx == 1 else p.with_name(f"{p.name}.{idx - 1}")
+        dst = p.with_name(f"{p.name}.{idx}")
+        if src.is_symlink():
+            continue
+        if src.is_file():
+            with contextlib.suppress(OSError):
+                os.replace(src, dst)
+    return True
+
+
 def log(msg):
     line = f"[{now()}] {redact_secrets(msg)}"
     print(line, flush=True)
     STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (STATE / "upgrader.log").open("a") as f:
+    log_path = STATE / "upgrader.log"
+    _rotate_upgrader_log(log_path)
+    with log_path.open("a") as f:
         f.write(line + "\n")
 
 
@@ -467,15 +494,74 @@ def _parse_api_keys_output(raw):
     return ""
 
 
-def gateway_key():
-    cmd = (
-        'if [ -n "${AGY_API_KEYS:-}" ]; then printf "%s\\n" "$AGY_API_KEYS" | tr "," "\\n"; fi; '
-        'if [ -n "${AGY_API_KEYS_FILE:-}" ] && [ -r "$AGY_API_KEYS_FILE" ]; then cat "$AGY_API_KEYS_FILE"; fi'
-    )
-    r = run(["docker", "exec", CONTAINER, "sh", "-c", cmd], timeout=30)
-    key = _parse_api_keys_output(r.stdout)
+_GATEWAY_ENV_BATCH_KEYS = (
+    "AGY_UPSTREAM_PROXY",
+    "AGY_RESIN_PROXY_TOKEN",
+    "AGY_RESIN_HOST",
+    "AGY_ACP_AGENT_MODE",
+)
+_GATEWAY_ENV_SENTINEL = "__AGY_ENV_K__="
+_GATEWAY_ENV_KEY_MARKER = "__AGY_API_KEYS_SECTION__"
+_container_env_cache = None
+_container_api_key_cache = None
+
+
+def reset_gateway_env_cache():
+    global _container_env_cache, _container_api_key_cache
+    _container_env_cache = None
+    _container_api_key_cache = None
+
+
+def _build_gateway_env_batch_cmd():
+    parts = [
+        f'printf "{_GATEWAY_ENV_SENTINEL}%s=%s\\n" "{k}" "$(printf "%s" "${{{k}:-}}" | tr "\\r\\n" "  ")"'
+        for k in _GATEWAY_ENV_BATCH_KEYS
+    ]
+    parts.append(f'printf "{_GATEWAY_ENV_KEY_MARKER}\\n"')
+    parts.append('if [ -n "${AGY_API_KEYS:-}" ]; then printf "%s\\n" "$AGY_API_KEYS" | tr "," "\\n"; fi')
+    parts.append('if [ -n "${AGY_API_KEYS_FILE:-}" ] && [ -r "$AGY_API_KEYS_FILE" ]; then cat "$AGY_API_KEYS_FILE"; fi')
+    return "; ".join(parts)
+
+
+def _load_gateway_container_env(check=False):
+    """Batch-read allowlisted env vars + API key from the running container in 1 memoized docker exec call.
+    NEVER reads host .env directly."""
+    global _container_env_cache, _container_api_key_cache
+    if _container_env_cache is not None and _container_api_key_cache is not None:
+        return _container_env_cache, _container_api_key_cache
+    cmd = _build_gateway_env_batch_cmd()
+    r = run(["docker", "exec", CONTAINER, "sh", "-c", cmd], timeout=30, check=check)
+    if r.returncode != 0:
+        return None, ""
+    stdout = r.stdout or ""
+    if _GATEWAY_ENV_KEY_MARKER in stdout:
+        env_part, key_part = stdout.split(_GATEWAY_ENV_KEY_MARKER, 1)
+        env_map = {k: "" for k in _GATEWAY_ENV_BATCH_KEYS}
+        for line in env_part.splitlines():
+            if line.startswith(_GATEWAY_ENV_SENTINEL):
+                rest = line[len(_GATEWAY_ENV_SENTINEL):]
+                if "=" in rest:
+                    k, v = rest.split("=", 1)
+                    if k in env_map:
+                        env_map[k] = v.strip()
+        key = _parse_api_keys_output(key_part)
+        if key:
+            _register_secret(key)
+        _container_env_cache = env_map
+        _container_api_key_cache = key
+        return env_map, key
+    # Fallback for mocked/unframed single-purpose stdout (e.g. unit tests returning raw key lines).
+    key = _parse_api_keys_output(stdout)
     if key:
         _register_secret(key)
+    return None, key
+
+
+def gateway_key():
+    global _container_api_key_cache
+    if _container_api_key_cache is not None:
+        return _container_api_key_cache
+    _env_map, key = _load_gateway_container_env(check=True)
     return key
 
 
@@ -809,11 +895,15 @@ def download_g1(rel, stage):
 
 
 def patch_g2(stage):
+    official = stage / "agy-official"
     target = stage / "agy-acp-900k"
-    shutil.copy2(stage / "agy-official", target)
+    shutil.copy2(official, target)
     run([sys.executable, HERE / "third_party/agy-context-unlock/agy-patch.py", "--binary", target, "--in-place", "--acp-only", "--no-env-fix", "--no-backup"])
     run([sys.executable, HERE / "tools/agy_extra_patch.py", "--binary", target, "--in-place"])
     run([sys.executable, HERE / "tools/agy_extra_patch.py", "--binary", target, "--check"])
+    # Reclaim ~180MB of stage disk/page-cache immediately now that agy-acp-900k is verified.
+    with contextlib.suppress(FileNotFoundError):
+        official.unlink()
     return "context unlock (acp-only) and checkpoint patches applied and checked"
 
 
@@ -1105,15 +1195,24 @@ def is_verification_required_failure(detail=None, *, err_code=None):
 
 
 def gateway_env(name):
-    """Read one variable from the running gateway container (same trust path as gateway_key);
-    the value is only passed on, never logged."""
+    """Read one variable from the running gateway container via the memoized batch docker exec
+    (same trust path as gateway_key; NEVER reads host .env); the value is only passed on, never logged."""
     if not re.fullmatch(r"[A-Z0-9_]+", name):
         raise ValueError("bad env name")
     try:
+        if _container_env_cache is not None and name in _container_env_cache:
+            return _container_env_cache[name]
+        if name in _GATEWAY_ENV_BATCH_KEYS:
+            env_map, _key = _load_gateway_container_env(check=False)
+            if env_map is not None and name in env_map:
+                return env_map[name]
         r = run(["docker", "exec", CONTAINER, "sh", "-c", f'printf "%s" "${{{name}}}"'], timeout=30, check=False)
     except Exception:  # noqa: BLE001
         return ""
-    return r.stdout.strip() if r.returncode == 0 else ""
+    val = r.stdout.strip() if r.returncode == 0 else ""
+    if r.returncode == 0 and _container_env_cache is not None:
+        _container_env_cache[name] = val
+    return val
 
 
 def _is_docker_service_hostname(hostname):
@@ -1767,9 +1866,11 @@ def test_container(agy_binary, stage, auth=None, data_dir=None):
                         os.close(fd)
                 run(["docker", "rm", "-f", TEST_CONTAINER], check=False)
                 started_container = True
-                run(["docker", "run", "-d", "--name", TEST_CONTAINER, "--memory", "1500m", "-p", f"127.0.0.1:{TEST_PORT}:18890",
+                run(["docker", "run", "-d", "--name", TEST_CONTAINER,
+                     "--memory", "768m", "--memory-swap", "768m", "--cpus", "1.0",
+                     "-p", f"127.0.0.1:{TEST_PORT}:18890",
                      "--env-file", env_file, "-e", "AGY_ACP_BIN=/cand/agy-acp-900k", "-e", "AGY_QUOTA_BIN=/cand/agy-acp-900k",
-                     "-e", "AGY_MAX_LIVE_WORKERS=2", *extra_docker_args,
+                     "-e", "AGY_MAX_LIVE_WORKERS=1", "-e", "GOMEMLIMIT=128MiB", *extra_docker_args,
                      "-v", f"{agy_binary}:/cand/agy-acp-900k:ro", "-v", f"{data}:/data",
                      "-v", f"{tok}:/data/.gemini/antigravity-cli/antigravity-oauth-token:ro", IMAGE])
             finally:
@@ -2081,6 +2182,59 @@ def prune_installed_agy(st, keep=MAX_AGY_KEEP):
     return removed
 
 
+def prune_upgrader_backups(keep=MAX_BACKUP_KEEP):
+    """Retain at most `keep` newest backups/upgrader-* directories under ROOT/backups."""
+    backups_dir = ROOT / "backups"
+    if ROOT.is_symlink() or backups_dir.is_symlink() or not backups_dir.is_dir():
+        return []
+    try:
+        backups_root = backups_dir.resolve()
+    except OSError:
+        return []
+    keep_n = max(1, int(keep))
+    entries = []
+    for d in backups_dir.iterdir():
+        if d.is_symlink() or not d.is_dir() or not d.name.startswith("upgrader-"):
+            continue
+        try:
+            if d.resolve().parent != backups_root:
+                continue
+            mtime = d.lstat().st_mtime
+        except OSError:
+            continue
+        entries.append((mtime, d.name, d))
+    entries.sort(reverse=True)
+    removed = []
+    for idx, (_mtime, name, d) in enumerate(entries):
+        if idx < keep_n:
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            removed.append(name)
+    if removed:
+        log(f"pruned old upgrader backups: {', '.join(removed)}")
+    return removed
+
+
+def prune_archived_approvals(max_age_days=APPROVAL_ARCHIVE_KEEP_DAYS, now_ts=None):
+    """Prune archived approval files under STATE/approvals older than max_age_days."""
+    used = STATE / "approvals"
+    if STATE.is_symlink() or used.is_symlink() or not used.is_dir():
+        return []
+    cutoff = (time.time() if now_ts is None else float(now_ts)) - max(1, int(max_age_days)) * 86400
+    removed = []
+    for p in sorted(used.iterdir(), key=lambda x: x.name):
+        if p.is_symlink() or not p.is_file():
+            continue
+        try:
+            if p.lstat().st_mtime < cutoff:
+                p.unlink()
+                removed.append(p.name)
+        except OSError:
+            continue
+    return removed
+
+
 def prune_candidates(st, keep=MAX_STAGE_KEEP):
     """Retain at most `keep` newest staged candidate directories plus any active stage."""
     cands_dir = STATE / "candidates"
@@ -2112,6 +2266,8 @@ def prune_candidates(st, keep=MAX_STAGE_KEEP):
                 continue
             shutil.rmtree(d, ignore_errors=True)
     prune_installed_agy(st)
+    prune_upgrader_backups()
+    prune_archived_approvals()
 
 
 def _rollback_agy_candidate(cand, reason):
@@ -2312,6 +2468,7 @@ def take_approval(cand):
             log(f"ignored approval {p.name}: does not match the ready candidate or expired")
         except Exception as exc:  # noqa: BLE001
             log(f"ignored malformed approval {p.name}: {exc}")
+    prune_archived_approvals()
     return matched
 
 

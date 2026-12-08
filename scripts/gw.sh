@@ -79,11 +79,37 @@ start_ticks() {
     LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true
   fi
 }
+is_zombie() {
+  local pid="$1" stat_line rest
+  if [[ -r "/proc/$pid/stat" ]]; then
+    IFS= read -r stat_line < "/proc/$pid/stat" 2>/dev/null || return 1
+    rest="${stat_line##*)}"
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    [[ "${rest:0:1}" == "Z" ]]
+  else
+    [[ "$(ps -o stat= -p "$pid" 2>/dev/null || true)" == Z* ]]
+  fi
+}
+rotate_out_log() {
+  local f="$1" max_bytes=$((10 * 1024 * 1024)) size=0
+  [[ -f "$f" && ! -L "$f" ]] || return 0
+  if stat -c%s "$f" >/dev/null 2>&1; then
+    size="$(stat -c%s "$f" 2>/dev/null || echo 0)"
+  elif stat -f%z "$f" >/dev/null 2>&1; then
+    size="$(stat -f%z "$f" 2>/dev/null || echo 0)"
+  else
+    size="$(wc -c < "$f" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+  fi
+  if [[ "$size" =~ ^[0-9]+$ ]] && (( size >= max_bytes )); then
+    [[ -f "$f.1" && ! -L "$f.1" ]] && mv -f "$f.1" "$f.2"
+    mv -f "$f" "$f.1"
+  fi
+}
 owned_pid() {
   local name="$1" pid actual expected actual_ticks
   [[ -f "$RUN/$name.pid" ]] || return 1
   pid="$(cat "$RUN/$name.pid")"
-  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && [[ "$(ps -o stat= -p "$pid" 2>/dev/null || true)" != Z* ]] || return 1
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null && ! is_zombie "$pid" || return 1
   if [[ -f "$RUN/$name.start" ]]; then
     expected="$(cat "$RUN/$name.start")"
     actual_ticks="$(start_ticks "$pid")"
@@ -131,7 +157,7 @@ stop_one() {
   kill -TERM "$pid" 2>/dev/null || true
   for ((i=0;i<120;i++)); do
     kill -0 "$pid" 2>/dev/null || break
-    [[ "$(ps -o stat= -p "$pid" 2>/dev/null || true)" == Z* ]] && break
+    is_zombie "$pid" && break
     sleep 0.1
   done
   if (( ${#descendants[@]} > 0 )); then
@@ -140,11 +166,11 @@ stop_one() {
       if [[ -n "$ticks" && "$(start_ticks "$child" || true)" == "$ticks" ]]; then kill -TERM "$child" 2>/dev/null || true; fi
     done
   fi
-  if kill -0 "$pid" 2>/dev/null && [[ "$(ps -o stat= -p "$pid" 2>/dev/null || true)" != Z* ]]; then
+  if kill -0 "$pid" 2>/dev/null && ! is_zombie "$pid"; then
     if owned_pid "$name" >/dev/null; then kill -KILL "$pid" 2>/dev/null || true; fi
     for ((i=0;i<20;i++)); do
       kill -0 "$pid" 2>/dev/null || break
-      [[ "$(ps -o stat= -p "$pid" 2>/dev/null || true)" == Z* ]] && break
+      is_zombie "$pid" && break
       sleep 0.1
     done
   fi
@@ -159,6 +185,7 @@ start() {
   if [[ ! -x "$BIN" ]]; then echo "Gateway binary not executable: $BIN" >&2; return 1; fi
   if port_busy "$GW_PORT" || port_busy "$DASH_PORT"; then echo 'Instance port already occupied' >&2; return 1; fi
   cd "$ROOT"
+  rotate_out_log "$LOGS/go-gateway.out"
   if command -v setsid >/dev/null 2>&1; then
     AGY_UPSTREAM_PROXY="${AGY_UPSTREAM_PROXY-}" \
       setsid nohup "$BIN" >>"$LOGS/go-gateway.out" 2>&1 < /dev/null 9>&- &

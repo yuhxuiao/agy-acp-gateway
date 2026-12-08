@@ -580,6 +580,8 @@ func TestEnforceWorkerCapDoesNotEvictFreshParkedAtZeroRelays(t *testing.T) {
 			sParked.SessionID, sParked.HibernatedSessionID, sParked.orphanCapStreak)
 	}
 	sParked.mu.Unlock()
+	// Drain W2-04 async eviction close before mutating package config via initConfig().
+	sParked.waitIfClosing(2 * time.Second)
 
 	// 2. AGY_MAX_TOOL_RELAYS=4 with orphanCapStreak=1: fresh parked (hops=0) stays live; hops=1 is evicted.
 	t.Setenv("AGY_MAX_TOOL_RELAYS", "4")
