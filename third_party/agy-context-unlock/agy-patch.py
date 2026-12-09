@@ -1149,6 +1149,53 @@ def _x86_find_zeroing_xor(body, start):
     return None
 
 
+_X86_ALIGN_NOPS = (
+    b"\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    b"\x0f\x1f\x84\x00\x00\x00\x00\x00",
+    b"\x0f\x1f\x80\x00\x00\x00\x00",
+    b"\x66\x0f\x1f\x44\x00\x00",
+    b"\x0f\x1f\x44\x00\x00",
+    b"\x0f\x1f\x40\x00",
+    b"\x0f\x1f\x00",
+    b"\x66\x90",
+    b"\x90",
+)
+
+
+def _x86_skip_nops(body, pos, max_bytes=15):
+    """Advance past standard x86-64 compiler alignment NOPs (bounded)."""
+    limit = min(len(body), pos + max_bytes)
+    while pos < limit:
+        matched = False
+        for seq in _X86_ALIGN_NOPS:
+            end = pos + len(seq)
+            if end <= limit and body[pos:end] == seq:
+                pos = end
+                matched = True
+                break
+        if not matched:
+            break
+    return pos
+
+
+def _x86_is_all_nops(body, start, end, max_bytes=15):
+    """Return True iff body[start:end] consists solely of x86-64 alignment NOPs."""
+    if start < 0 or end < start or end > len(body) or (end - start) > max_bytes:
+        return False
+    pos = start
+    while pos < end:
+        matched = False
+        for seq in _X86_ALIGN_NOPS:
+            nxt = pos + len(seq)
+            if nxt <= end and body[pos:nxt] == seq:
+                pos = nxt
+                matched = True
+                break
+        if not matched:
+            return False
+    return True
+
+
 def _scan_oneharness_x86(body):
     """Find the OneHarness `0xe` / `0x17` step-type dispatch in x86-64 code.
 
@@ -1156,8 +1203,8 @@ def _scan_oneharness_x86(body):
       - ("je", je_rel, zero_rel):
             cmp $0xe,%r32 ; je <64k> ; cmp $0x17,%r32 ; jne <16k> ; xor %rDst,%rDst
       - ("jne_fallthrough", fall_start, patched_fall):
-            cmp $0xe,%r32 ; jne <c17> ; <load 64k> ; jmp <merge>
-        c17:cmp $0x17,%r32 ; jne <16k> ; xor %rDst,%rDst ; jmp <merge>
+            cmp $0xe,%r32 ; jne <c17> ; <load 64k> ; jmp <merge> [align nops]
+        c17:cmp $0x17,%r32 ; jne <16k> ; [align nops] xor %rDst,%rDst ; [align nops] jmp <merge>
     """
     n = len(body)
     for rel in range(0, max(0, n - 16)):
@@ -1185,19 +1232,28 @@ def _scan_oneharness_x86(body):
                 continue
             fall_start = br_rel + 2
             c17 = fall_start + disp0
-            if c17 > n or body[c17 - 2] != 0xEB:  # fallthrough ends in jmp rel8
+            if c17 > n:
                 continue
-            merge_from_0e = c17 + struct.unpack_from("<b", body, c17 - 1)[0]
+            jmp0e = None
+            for cand in range(c17 - 2, fall_start - 1, -1):
+                if body[cand] == 0xEB and _x86_is_all_nops(body, cand + 2, c17):
+                    jmp0e = cand
+                    break
+            if jmp0e is None:
+                continue
+            merge_from_0e = (jmp0e + 2) + struct.unpack_from("<b", body, jmp0e + 1)[0]
             jne = _x86_match_cmp_imm8(body, c17, rex, modrm, 0x17)
             if jne is None or jne + 1 >= n or body[jne] != 0x75:
                 continue
-            zero_rel = jne + 2
+            zero_rel = _x86_skip_nops(body, jne + 2)
             zlen = _x86_zero_insn_len(body, zero_rel)
-            jmp17 = zero_rel + zlen
-            if zlen == 0 or jmp17 + 1 >= n or body[jmp17] != 0xEB:
+            if zlen == 0:
+                continue
+            jmp17 = _x86_skip_nops(body, zero_rel + zlen)
+            if jmp17 + 1 >= n or body[jmp17] != 0xEB:
                 continue
             merge_from_17 = (jmp17 + 2) + struct.unpack_from("<b", body, jmp17 + 1)[0]
-            slot_len = (c17 - 2) - fall_start
+            slot_len = jmp0e - fall_start
             if merge_from_0e != merge_from_17 or slot_len < zlen:
                 continue
             patched_fall = body[zero_rel:zero_rel + zlen] + (b"\x90" * (slot_len - zlen))

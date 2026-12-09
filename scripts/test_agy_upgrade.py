@@ -985,6 +985,37 @@ class UpgradeGateTests(unittest.TestCase):
                 text_va, text_off, "arm64",
             )
 
+        # x86-64 Gate 4B jne_fallthrough with compiler alignment NOP (`66 90` between `xor` and `jmp`, agy 1.5.27+)
+        # Exact instruction layout observed in agy 1.5.27 serializers.DefaultSerializer.stepToMessage:
+        #   cmp $0xe,%edx ; jne +0x0a ; mov 0x240(%rsp),%rdi ; jmp +0x13
+        #   cmp $0x17,%edx ; jne +0x06 ; xor %edi,%edi ; xchg %ax,%ax (66 90) ; jmp +0x08
+        #   mov 0x238(%rsp),%rdi ; test %rdi,%rdi
+        g4b_1527 = bytes.fromhex(
+            "83fa0e"            # cmp $0xe, %edx
+            "750a"              # jne c17 (+10)
+            "488bbc2440020000"  # mov 0x240(%rsp), %rdi (8B)
+            "eb13"              # jmp merge (+19 -> offset 34)
+            "83fa17"            # cmp $0x17, %edx (offset 15)
+            "7506"              # jne default (+6 -> offset 26)
+            "31ff"              # xor %edi, %edi (offset 20)
+            "6690"              # 2-byte alignment NOP (offset 22)
+            "eb08"              # jmp merge (+8 -> offset 34)
+            "488bbc2438020000"  # mov 0x238(%rsp), %rdi (offset 26)
+            "4885ff"            # test %rdi, %rdi (merge @ offset 34)
+        )
+        buf_4b_1527 = bytearray(0x1000)
+        buf_4b_1527[text_off + 0x100:text_off + 0x100 + len(g4b_1527)] = g4b_1527
+        funcs_4b_1527 = {up.FUNC_ONEHARNESS_STEP: (0x100, len(g4b_1527))}
+        c4b_1527, m4b_1527 = up.patch_gate4b_oneharness_user_input(buf_4b_1527, funcs_4b_1527, text_va, text_off, "x86-64")
+        self.assertTrue(c4b_1527)
+        self.assertIn("routed STEP_TYPE_USER_INPUT (0xe) to zero limit", m4b_1527)
+        # 8-byte mov replaced with `xor %edi,%edi` + 6x nop; following `jmp +0x13` untouched
+        self.assertEqual(buf_4b_1527[text_off + 0x105:text_off + 0x10F], b"\x31\xff" + b"\x90" * 6 + b"\xeb\x13")
+        # Second pass must be idempotent
+        c4b_1527_again, m4b_1527_again = up.patch_gate4b_oneharness_user_input(buf_4b_1527, funcs_4b_1527, text_va, text_off, "x86-64")
+        self.assertFalse(c4b_1527_again)
+        self.assertIn("already patched", m4b_1527_again)
+
         # --- 4. CLI --acp-only mode skips Gate 1 & Gate 2 (even if missing or vanilla) while default preserves them ---
         # Build a tiny synthetic x86-64 binary with Gate 1, Gate 2, Gate 3A (vanilla), Gate 3B (vanilla), Gate 4A (vanilla), Gate 4B (vanilla)
         synth = bytearray(0x2000)
