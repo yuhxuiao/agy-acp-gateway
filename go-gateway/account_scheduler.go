@@ -1182,7 +1182,11 @@ func (am *AccountManager) triggerAsyncAuthReprobe(accountID string) {
 		}
 		if strings.EqualFold(strings.TrimSpace(q.Status), "ok") && strings.TrimSpace(q.Error) == "" {
 			clearPeerQuotaErrorSeen(acc.ID)
-			am.ClearQuotaSyncAuthError(acc.ID)
+			if updatedAt := parseQuotaUpdatedAt(q.UpdatedAt); !updatedAt.IsZero() {
+				am.ClearQuotaSyncAuthErrorIfFresh(acc.ID, updatedAt)
+			} else {
+				am.ClearQuotaSyncAuthError(acc.ID)
+			}
 			return
 		}
 		if errStr := strings.TrimSpace(q.Error); errStr != "" {
@@ -1239,19 +1243,44 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 	}
 
 	// Google account verification challenge (VALIDATION_REQUIRED / "Verify your account") ->
-	// first-class hard-blocked state with safe HTTPS verification URL, distinct from ToS ban and auth_error.
+	// explicit Google verification URL enters immediate hard-blocked verification_required state;
+	// a single URL-less transient notice on an otherwise healthy account gets a 30s grace cooldown
+	// + non-blocking async /usage re-probe before escalating to hard verification_required.
 	if isVerificationRequiredError(errType, errMsg) {
 		verifyURL := extractVerificationURL(errMsg)
+		prevConsec := st.consecutiveFails
+		wasGrace := st.authGraceActive
+		wasVerify := st.verificationRequired
 		st.totalFailures++
 		st.consecutiveFails++
+		st.lastErrorAt = now
+		st.lastError = cleanMsg
+		if verifyURL == "" && !wasVerify && !wasGrace && prevConsec == 0 {
+			graceDur := transientAuthGraceDuration
+			if graceDur <= 0 {
+				graceDur = 30 * time.Second
+			}
+			st.authErrorUntil = now.Add(graceDur)
+			st.authErrorReason = cleanMsg
+			st.authGraceActive = true
+			shouldReprobe := now.Sub(st.lastAuthReprobeAt) >= transientAuthReprobeMinGap
+			if shouldReprobe {
+				st.lastAuthReprobeAt = now
+			}
+			am.healthMu.Unlock()
+			if shouldReprobe {
+				am.triggerAsyncAuthReprobe(id)
+			}
+			return
+		}
 		st.verificationRequired = true
 		st.verificationReason = cleanMsg
 		if verifyURL != "" {
 			st.verificationURL = verifyURL
 		}
+		st.authErrorUntil = time.Time{}
+		st.authErrorReason = ""
 		st.authGraceActive = false
-		st.lastErrorAt = now
-		st.lastError = cleanMsg
 		am.healthMu.Unlock()
 		return
 	}
@@ -1450,6 +1479,8 @@ func (am *AccountManager) RecordQuotaSyncOutcome(accountID, errMsg string) {
 		if verifyURL != "" {
 			st.verificationURL = verifyURL
 		}
+		st.authErrorUntil = time.Time{}
+		st.authErrorReason = ""
 		st.authGraceActive = false
 	} else if isBan {
 		st.tosTripped = true
@@ -1469,6 +1500,26 @@ func (am *AccountManager) RecordQuotaSyncOutcome(accountID, errMsg string) {
 	am.healthMu.Unlock()
 }
 
+func (am *AccountManager) clearQuotaSyncAuthErrorLocked(st *accountHealthRuntime) bool {
+	cleared := false
+	if !st.authErrorUntil.IsZero() || st.authGraceActive {
+		st.authErrorUntil = time.Time{}
+		st.authErrorReason = ""
+		st.authGraceActive = false
+		cleared = true
+	}
+	if st.verificationRequired {
+		st.verificationRequired = false
+		st.verificationURL = ""
+		st.verificationReason = ""
+		cleared = true
+	}
+	if cleared {
+		st.consecutiveFails = 0
+	}
+	return cleared
+}
+
 // ClearQuotaSyncAuthError clears transient auth_error and verification_required when /usage succeeds cleanly.
 func (am *AccountManager) ClearQuotaSyncAuthError(accountID string) {
 	id := strings.ToLower(strings.TrimSpace(accountID))
@@ -1477,24 +1528,29 @@ func (am *AccountManager) ClearQuotaSyncAuthError(accountID string) {
 	}
 	am.healthMu.Lock()
 	if st := am.healthStates[id]; st != nil {
-		cleared := false
-		if !st.authErrorUntil.IsZero() || st.authGraceActive {
-			st.authErrorUntil = time.Time{}
-			st.authErrorReason = ""
-			st.authGraceActive = false
-			cleared = true
-		}
-		if st.verificationRequired {
-			st.verificationRequired = false
-			st.verificationURL = ""
-			st.verificationReason = ""
-			cleared = true
-		}
-		if cleared {
-			st.consecutiveFails = 0
-		}
+		am.clearQuotaSyncAuthErrorLocked(st)
 	}
 	am.healthMu.Unlock()
+}
+
+// ClearQuotaSyncAuthErrorIfFresh clears transient auth_error and verification_required only when
+// evidenceAt is non-zero and strictly after st.lastErrorAt (or st.lastErrorAt is zero), preventing
+// stale cached /api/dashboard or /usage Status="ok" snapshots from wiping fresh real-time lockouts.
+func (am *AccountManager) ClearQuotaSyncAuthErrorIfFresh(accountID string, evidenceAt time.Time) bool {
+	id := strings.ToLower(strings.TrimSpace(accountID))
+	if id == "" || isChildAccountWorker() || evidenceAt.IsZero() {
+		return false
+	}
+	am.healthMu.Lock()
+	defer am.healthMu.Unlock()
+	st := am.healthStates[id]
+	if st == nil {
+		return false
+	}
+	if !st.lastErrorAt.IsZero() && !evidenceAt.After(st.lastErrorAt) {
+		return false
+	}
+	return am.clearQuotaSyncAuthErrorLocked(st)
 }
 
 // ClearAccountCooldown resets transient rate-limit, overload, monitor-trip, verification, and auth error states for one or all ("*") accounts.

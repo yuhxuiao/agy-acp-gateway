@@ -203,6 +203,13 @@ type GatewayServer struct {
 	evictCloseClosed            bool
 	evictCloseWg                sync.WaitGroup
 	evictCloseTimeoutOverride   time.Duration
+	closingSidsMu               sync.Mutex
+	closingSids                 map[string]*closingSidEntry
+}
+
+type closingSidEntry struct {
+	done chan struct{}
+	refs int
 }
 
 const (
@@ -212,10 +219,123 @@ const (
 )
 
 type evictCloseTask struct {
-	sess     *AcpProjectSession
-	eng      acp.Engine
-	sid      string
-	runClose func()
+	sess           *AcpProjectSession
+	eng            acp.Engine
+	sid            string
+	runClose       func()
+	releaseClosing func()
+}
+
+// registerClosingSid records an in-flight async CloseSession barrier for sid and returns a
+// sync.Once-guarded release callback. closingSidsMu is strictly a leaf lock.
+func (gs *GatewayServer) registerClosingSid(sid string) func() {
+	if gs == nil || sid == "" {
+		return func() {}
+	}
+	gs.closingSidsMu.Lock()
+	if gs.closingSids == nil {
+		gs.closingSids = make(map[string]*closingSidEntry)
+	}
+	entry := gs.closingSids[sid]
+	if entry == nil {
+		entry = &closingSidEntry{done: make(chan struct{}), refs: 1}
+		gs.closingSids[sid] = entry
+	} else {
+		entry.refs++
+	}
+	gs.closingSidsMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			gs.closingSidsMu.Lock()
+			if cur, ok := gs.closingSids[sid]; ok && cur == entry {
+				cur.refs--
+				if cur.refs <= 0 {
+					delete(gs.closingSids, sid)
+					close(cur.done)
+				}
+			}
+			gs.closingSidsMu.Unlock()
+		})
+	}
+}
+
+func (gs *GatewayServer) hasClosingSids() bool {
+	if gs == nil {
+		return false
+	}
+	gs.closingSidsMu.Lock()
+	n := len(gs.closingSids)
+	gs.closingSidsMu.Unlock()
+	return n > 0
+}
+
+// waitClosingSid waits for any in-flight async CloseSession(sid) to finish, bounded by both
+// ctx.Done() and maxWait so it can never deadlock.
+func (gs *GatewayServer) waitClosingSid(ctx context.Context, sid string, maxWait time.Duration) error {
+	if gs == nil || sid == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	gs.closingSidsMu.Lock()
+	var ch chan struct{}
+	if entry := gs.closingSids[sid]; entry != nil {
+		ch = entry.done
+	}
+	gs.closingSidsMu.Unlock()
+	if ch == nil || maxWait <= 0 {
+		return nil
+	}
+	t := time.NewTimer(maxWait)
+	defer t.Stop()
+	for ch != nil {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+			return nil
+		}
+		gs.closingSidsMu.Lock()
+		var next chan struct{}
+		if entry := gs.closingSids[sid]; entry != nil {
+			next = entry.done
+		}
+		gs.closingSidsMu.Unlock()
+		if next == ch {
+			return nil
+		}
+		ch = next
+	}
+	return nil
+}
+
+// isSessionIDActive reports whether any live or actively resuming session in gs.sessions owns sid.
+// Lock order: gs.mu.RLock() -> s.mu.Lock() (standard order, never inverted).
+func (gs *GatewayServer) isSessionIDActive(sid string) bool {
+	if gs == nil || sid == "" {
+		return false
+	}
+	gs.mu.RLock()
+	defer gs.mu.RUnlock()
+	for _, s := range gs.sessions {
+		if s == nil {
+			continue
+		}
+		s.mu.Lock()
+		active := s.SessionID == sid || s.resumingSid == sid
+		s.mu.Unlock()
+		if active {
+			return true
+		}
+	}
+	return false
 }
 
 func (gs *GatewayServer) startEvictCloseWorkers() {
@@ -239,7 +359,7 @@ func (gs *GatewayServer) startEvictCloseWorkers() {
 		go func() {
 			defer gs.evictCloseWg.Done()
 			for task := range ch {
-				gs.runEvictCloseWithTimeout(task.sess, task.eng, task.sid, task.runClose)
+				gs.runEvictCloseWithTimeout(task.sess, task.eng, task.sid, task.runClose, task.releaseClosing)
 			}
 		}()
 	}
@@ -267,7 +387,10 @@ func (gs *GatewayServer) evictCloseTimeout() time.Duration {
 	return evictCloseTaskTimeout
 }
 
-func (gs *GatewayServer) runEvictCloseWithTimeout(sess *AcpProjectSession, eng acp.Engine, sid string, runClose func()) {
+func (gs *GatewayServer) runEvictCloseWithTimeout(sess *AcpProjectSession, eng acp.Engine, sid string, runClose func(), releaseClosing func()) {
+	if releaseClosing != nil {
+		defer releaseClosing()
+	}
 	if runClose == nil {
 		return
 	}
@@ -290,7 +413,7 @@ func (gs *GatewayServer) runEvictCloseWithTimeout(sess *AcpProjectSession, eng a
 		liveNow := false
 		if sess != nil && sid != "" {
 			sess.mu.Lock()
-			if sess.SessionID == sid {
+			if sess.SessionID == sid || sess.resumingSid == sid {
 				liveNow = true
 			}
 			if sess.asyncClosingSid == sid && sess.asyncClosingFinish != nil {
@@ -309,7 +432,7 @@ func (gs *GatewayServer) runEvictCloseWithTimeout(sess *AcpProjectSession, eng a
 			gs.mu.RUnlock()
 			for _, s := range cands {
 				s.mu.Lock()
-				if s.SessionID == sid {
+				if s.SessionID == sid || s.resumingSid == sid {
 					liveNow = true
 				}
 				if finishAsync == nil && s.asyncClosingSid == sid && s.asyncClosingFinish != nil {
@@ -320,6 +443,9 @@ func (gs *GatewayServer) runEvictCloseWithTimeout(sess *AcpProjectSession, eng a
 		}
 		if eng != nil && sid != "" && !liveNow {
 			eng.UnregisterSession(sid)
+		}
+		if releaseClosing != nil {
+			releaseClosing()
 		}
 		if finishAsync != nil {
 			finishAsync()
@@ -346,8 +472,12 @@ func (gs *GatewayServer) enqueueEvictCloseTask(sess *AcpProjectSession, eng acp.
 	if runClose == nil {
 		return
 	}
+	if sess != nil && gs != nil {
+		sess.setGatewayPoolIfNil(gs)
+	}
+	releaseClosing := gs.registerClosingSid(sid)
 	if gs == nil || gs.IsShuttingDown() {
-		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose)
+		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose, releaseClosing)
 		return
 	}
 	gs.evictCloseMu.Lock()
@@ -356,17 +486,17 @@ func (gs *GatewayServer) enqueueEvictCloseTask(sess *AcpProjectSession, eng acp.
 	started := gs.evictCloseStarted
 	if ch == nil || closed || !started {
 		gs.evictCloseMu.Unlock()
-		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose)
+		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose, releaseClosing)
 		return
 	}
 	select {
-	case ch <- evictCloseTask{sess: sess, eng: eng, sid: sid, runClose: runClose}:
+	case ch <- evictCloseTask{sess: sess, eng: eng, sid: sid, runClose: runClose, releaseClosing: releaseClosing}:
 		gs.evictCloseMu.Unlock()
 		return
 	default:
 		// Backpressure safety: queue is full, fall back to synchronous close so sessions never leak unboundedly.
 		gs.evictCloseMu.Unlock()
-		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose)
+		gs.runEvictCloseWithTimeout(sess, eng, sid, runClose, releaseClosing)
 		return
 	}
 }
@@ -760,6 +890,7 @@ func (gs *GatewayServer) bindSessionDeps(s *AcpProjectSession) {
 		return
 	}
 	s.mu.Lock()
+	s.pool = gs
 	s.onBeforeSpawn = gs.reserveWorkerSlot
 	s.onGaugeChange = gs.applySessionGaugeContrib
 	s.hasLastGaugeContrib = false
@@ -805,6 +936,7 @@ func NewGatewayServerWithDeps(eng acp.Engine, st gwstore.SessionStore) *GatewayS
 		tenants:      make(map[string]*AcpProjectSession),
 		cleaningSids: make(map[string]bool),
 		evictCloseCh: make(chan evictCloseTask, evictCloseQueueCap),
+		closingSids:  make(map[string]*closingSidEntry),
 	}
 	gs.startEvictCloseWorkers()
 	activeGatewayPool.Store(gs)
@@ -889,14 +1021,14 @@ func (gs *GatewayServer) hasBusyOrSpawningSessions() bool {
 	if gs == nil {
 		return false
 	}
-	if gs.activeProbeWorkers.Load() > 0 {
+	if gs.activeProbeWorkers.Load() > 0 || gs.hasClosingSids() {
 		return true
 	}
 	gs.mu.RLock()
 	defer gs.mu.RUnlock()
 	for _, s := range gs.sessions {
 		s.mu.Lock()
-		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight
+		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight || s.isClosingOrAsyncLocked()
 		s.mu.Unlock()
 		if busy {
 			return true
@@ -1952,7 +2084,7 @@ func (gs *GatewayServer) reapIdleWorkers() {
 	gs.preparePoisonedEngineRecycle(nil)
 	now := time.Now()
 	eng := gs.engine()
-	anyBusy := eng.IsBooting()
+	anyBusy := eng.IsBooting() || gs.hasClosingSids()
 	mem := readCgroupMemoryStatus()
 	monSnap := currentProcessMonitorBudget(now)
 
@@ -1986,10 +2118,11 @@ func (gs *GatewayServer) reapIdleWorkers() {
 	for k, s := range gs.sessions {
 		s.mu.Lock()
 		isActive := s.isActivelyWorkingLocked()
-		if isActive {
+		isClosing := s.isClosingOrAsyncLocked()
+		if isActive || isClosing {
 			anyBusy = true
 		}
-		if !isActive && !s.turnClaimed && s.lastCompletedReqFp != "" && (s.lastCompletedAt.IsZero() || now.Sub(s.lastCompletedAt) >= 15*time.Second) {
+		if !isActive && !isClosing && !s.turnClaimed && s.lastCompletedReqFp != "" && (s.lastCompletedAt.IsZero() || now.Sub(s.lastCompletedAt) >= 15*time.Second) {
 			if s.lastCompletedCompactionTarget != nil {
 				expiredCompRefs = append(expiredCompRefs, s.lastCompletedCompactionTarget)
 				s.lastCompletedCompactionTarget = nil
@@ -2030,9 +2163,9 @@ func (gs *GatewayServer) reapIdleWorkers() {
 					evictTTL = 15 * time.Minute
 				}
 			}
-			if !busy && !turnClaimed && parkedCnt == 0 && idleDur >= evictTTL {
+			if !busy && !isClosing && !turnClaimed && parkedCnt == 0 && idleDur >= evictTTL {
 				toDelete = append(toDelete, evictCandidate{key: k, sess: s})
-			} else if !busy && !turnClaimed && idleDur >= idleReadOnlyDBCloseMin {
+			} else if !busy && !isClosing && !turnClaimed && idleDur >= idleReadOnlyDBCloseMin {
 				idleRoDBClose = append(idleRoDBClose, s)
 			}
 			continue
@@ -2086,6 +2219,7 @@ func (gs *GatewayServer) reapIdleWorkers() {
 			}
 			cur.mu.Lock()
 			busy := cur.isActivelyWorkingLocked()
+			isClosing := cur.isClosingOrAsyncLocked()
 			turnClaimed := cur.turnClaimed
 			sid := cur.SessionID
 			parkedCnt := len(cur.ParkedCalls)
@@ -2100,7 +2234,7 @@ func (gs *GatewayServer) reapIdleWorkers() {
 					evictTTL = 15 * time.Minute
 				}
 			}
-			stillEligible := sid == "" && !busy && !turnClaimed && parkedCnt == 0 && idleDur >= evictTTL
+			stillEligible := sid == "" && !busy && !isClosing && !turnClaimed && parkedCnt == 0 && idleDur >= evictTTL
 			if stillEligible {
 				cur.evictedFromPool.Store(true)
 			}

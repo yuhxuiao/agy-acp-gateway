@@ -269,10 +269,40 @@ type AcpProjectSession struct {
 	asyncClosingSid               string
 	asyncClosingFinish            func()
 	closeWaitTimeoutOverride      time.Duration
+	pool                          *GatewayServer
+	resumingSid                   string
 	phase                         SessionPhase
 	phaseTransitions              uint64
 	Engine                        acp.Engine
 	Store                         gwstore.SessionStore
+}
+
+func (s *AcpProjectSession) setGatewayPoolIfNil(gs *GatewayServer) {
+	if s == nil || gs == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.pool == nil {
+		s.pool = gs
+	}
+	s.mu.Unlock()
+}
+
+func (s *AcpProjectSession) gatewayPool() *GatewayServer {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	p := s.pool
+	eng := s.Engine
+	s.mu.Unlock()
+	if p != nil {
+		return p
+	}
+	if gs := activeGatewayPool.Load(); gs != nil && (eng == nil || gs.engine() == eng) {
+		return gs
+	}
+	return nil
 }
 
 func (s *AcpProjectSession) setAdmitContext(ctx context.Context) {
@@ -2309,13 +2339,22 @@ func (s *AcpProjectSession) hibernateWorkerWithClose(reason string, force bool, 
 		runClose := func() {
 			closeOnce.Do(func() {
 				defer finishAsyncClose()
-				// Defense-in-depth: acquire s.mu BEFORE CancelSession/CloseSession and abort
-				// if sid has already been re-established as live on s so a resumed session can
-				// never be cancelled or closed mid-stream.
-				s.mu.Lock()
-				reusedLive := s.SessionID == sid
-				s.mu.Unlock()
-				if reusedLive {
+				// Defense-in-depth: check BOTH s and the entire pool (gs.mu.RLock -> cur.mu.Lock,
+				// never holding s.mu across gs.mu) BEFORE CancelSession/CloseSession/UnregisterSession
+				// so a delayed async close from an old session can never kill a newly resumed live session.
+				isSidActive := func() bool {
+					s.mu.Lock()
+					liveSelf := s.SessionID == sid || s.resumingSid == sid
+					s.mu.Unlock()
+					if liveSelf {
+						return true
+					}
+					if pool := s.gatewayPool(); pool != nil {
+						return pool.isSessionIDActive(sid)
+					}
+					return false
+				}
+				if isSidActive() {
 					LogEvent("ACP_CLOSE_ABORTED", "Skipped async close because session was already resumed as live", map[string]any{
 						"convKey":   s.ConvKey,
 						"reason":    reason,
@@ -2328,10 +2367,7 @@ func (s *AcpProjectSession) hibernateWorkerWithClose(reason string, force bool, 
 						eng.CancelSession(sid)
 					}
 					if closeErr := eng.CloseSession(sid); closeErr != nil {
-						s.mu.Lock()
-						liveNow := s.SessionID == sid
-						s.mu.Unlock()
-						if !liveNow {
+						if !isSidActive() {
 							eng.UnregisterSession(sid)
 							LogEvent("ACP_CLOSE_ERR", "Async close of hibernated worker failed; unregistered session", map[string]any{
 								"convKey":   s.ConvKey,
@@ -2342,10 +2378,7 @@ func (s *AcpProjectSession) hibernateWorkerWithClose(reason string, force bool, 
 						}
 					}
 				} else {
-					s.mu.Lock()
-					liveNow := s.SessionID == sid
-					s.mu.Unlock()
-					if !liveNow {
+					if !isSidActive() {
 						eng.UnregisterSession(sid)
 					}
 				}
@@ -3085,6 +3118,8 @@ func (s *AcpProjectSession) effectiveCloseWaitTimeout() time.Duration {
 	return defaultSessionCloseWaitTimeout
 }
 
+const defaultClosingSidWaitTimeout = 5 * time.Second
+
 func (s *AcpProjectSession) isClosingOrAsyncLocked() bool {
 	return s.closing || s.closingDone != nil || s.asyncClosingDone != nil
 }
@@ -3163,7 +3198,7 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 	oldAgentMode := s.SessionAgentMode
 	msgCnt := s.MessageCount
 	cb := s.onBeforeSpawn
-	closing := s.closing || s.asyncClosingDone != nil
+	closing := s.isClosingOrAsyncLocked()
 	s.mu.Unlock()
 	if demotedStaleGen {
 		s.closeReadOnlyDB()
@@ -3189,7 +3224,7 @@ func (s *AcpProjectSession) ensureBooted(toolsCatalog []ToolDef, thoughtLevel st
 			}
 			var msErr *ModelSwitchError
 			var emptyCacheErr *emptyModelCacheBootError
-			if (errors.As(err, &msErr) || errors.As(err, &emptyCacheErr)) && !isSessionNotFoundRPCError(err) {
+			if (errors.As(err, &msErr) || errors.As(err, &emptyCacheErr) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && !isSessionNotFoundRPCError(err) {
 				s.mu.Lock()
 				if s.SessionID == "" {
 					s.HibernatedSessionID = hibSid
@@ -3304,7 +3339,15 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 	if len(toolsCatalog) > 0 && !eng.Capabilities().McpHTTP {
 		return errors.New("upstream does not advertise required HTTP MCP transport")
 	}
+	// Serialize against any in-flight pool-level async CloseSession(hibSid) before marking
+	// resumingSid or issuing session/resume / session/load. Bounded by both ctx and 5s cap.
+	if pool := s.gatewayPool(); pool != nil {
+		if err := pool.waitClosingSid(s.getAdmitContext(), hibSid, defaultClosingSidWaitTimeout); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
+	s.resumingSid = hibSid
 	s.ParkedCalls = make(map[string]*ParkedMcpCall)
 	s.LastDeliveredCallIDs = nil
 	s.PendingSiblingCalls = nil
@@ -3347,6 +3390,13 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 	tenantURL := fmt.Sprintf("http://127.0.0.1:%d/mcp/%s", GatewayPort, s.TenantKey)
 	modelID := s.ModelID
 	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		if s.resumingSid == hibSid {
+			s.resumingSid = ""
+		}
+		s.mu.Unlock()
+	}()
 
 	mcpServers := make([]map[string]any, 0)
 	if len(initCat) > 0 {
@@ -3552,7 +3602,7 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 	prevGen := s.engineGen
 	wasSpawning := s.spawning
 	cb := s.onBeforeSpawn
-	closing := s.closing || s.asyncClosingDone != nil
+	closing := s.isClosingOrAsyncLocked()
 	s.mu.Unlock()
 	if closing {
 		return &SoftError{StatusCode: 529, ErrorType: "overloaded_error", Message: "Session is closing; retry shortly"}

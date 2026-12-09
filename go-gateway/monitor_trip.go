@@ -39,6 +39,7 @@ const (
 	monitorTripScanEvery             = 3 * time.Second
 	monitorTripStartupWindow         = 6 * time.Hour
 	monitorTripFileKeepWindow        = 30 * time.Minute
+	monitorTripColdFileWindow        = 24 * time.Hour
 	monitorTripInitTail              = 512 * 1024
 	monitorTripMaxRead               = 4 * 1024 * 1024
 	monitorTripMaxLineBytes          = 256 * 1024
@@ -57,10 +58,11 @@ var (
 	markerSevereCallingLLM  = []byte("LLM Monitor severe_internal_risks_agy: Calling LLM")
 	markerResExhausted      = []byte("ResourceExhausted")
 	markerResExhaustedUpper = []byte("RESOURCE_EXHAUSTED")
-	markerLiteFailedTag     = []byte(`reason="Failed:`)
-	markerLiteReasonEmpty   = []byte(`reason=""`)
-	markerLiteTriggeredTrue = []byte("triggered=true")
-	markerLiteReasonPrefix  = []byte(`reason="`)
+	markerLiteFailedTag      = []byte(`reason="Failed:`)
+	markerLiteReasonEmpty    = []byte(`reason=""`)
+	markerLiteTriggeredTrue  = []byte("triggered=true")
+	markerLiteTriggeredFalse = []byte("triggered=false")
+	markerLiteReasonPrefix   = []byte(`reason="`)
 
 	monitorStickyEscalationTotal   atomic.Int64
 	monitorProcessStartUnixNs      atomic.Int64
@@ -151,6 +153,7 @@ type monitorTripAccount struct {
 	okAt                   time.Time
 	files                  map[string]*monitorTripFile
 	activeNames            map[string]struct{}
+	dormantOffsets         map[string]int64
 	coldFiles              map[string]struct{}
 	lastDirModTime         time.Time
 	lastActivitySeq        uint64
@@ -693,22 +696,78 @@ func isResourceExhaustedLine(line []byte) bool {
 	return bytes.Contains(line, markerResExhausted) || bytes.Contains(line, markerResExhaustedUpper)
 }
 
-func extractLiteReasonLower(line []byte) string {
+func extractLiteReasonLower(line []byte) (string, bool) {
 	idx := bytes.Index(line, markerLiteReasonPrefix)
 	if idx < 0 {
-		return ""
+		return "", false
 	}
 	rest := line[idx+len(markerLiteReasonPrefix):]
-	end := bytes.IndexByte(rest, '"')
-	if end < 0 {
-		end = len(rest)
+	end := len(rest)
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '\\' && i+1 < len(rest) {
+			i++
+			continue
+		}
+		if rest[i] == '"' {
+			end = i
+			break
+		}
 	}
-	return strings.ToLower(string(rest[:end]))
+	return strings.ToLower(strings.TrimSpace(string(rest[:end]))), true
+}
+
+var (
+	liteMonitorErrorPrefixes = []string{
+		"failed:",
+		"error:",
+		"timeout:",
+		"deadline exceeded",
+		"context canceled",
+		"context cancelled",
+		"context deadline",
+		"rpc error",
+		"http 429",
+		"http 5",
+		"resource_exhausted",
+		"resourceexhausted",
+	}
+	liteMonitorErrorExact = map[string]struct{}{
+		"failed":                    {},
+		"error":                     {},
+		"timeout":                   {},
+		"canceled":                  {},
+		"cancelled":                 {},
+		"deadline exceeded":         {},
+		"context canceled":          {},
+		"context cancelled":         {},
+		"context deadline exceeded": {},
+		"rpc error":                 {},
+		"http 429":                  {},
+		"429":                       {},
+		"resource_exhausted":        {},
+		"resourceexhausted":         {},
+	}
+)
+
+func isLiteMonitorErrorReason(reason string) bool {
+	if reason == "" {
+		return false
+	}
+	if _, exact := liteMonitorErrorExact[reason]; exact {
+		return true
+	}
+	for _, p := range liteMonitorErrorPrefixes {
+		if strings.HasPrefix(reason, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // isHealthyMonitorFinishLine requires an explicit healthy completion:
-// reason="" without Failed:/error/ResourceExhausted, OR a positive safety verdict (triggered=true)
-// whose reason contains no error/failure/timeout markers.
+// reason="" without Failed:/ResourceExhausted, OR explicit triggered=false / triggered=true
+// whose reason does not begin with (or equal) an explicit monitor transport/RPC error token.
+// Natural-language safety explanations emitted by agy 1.5.22+ are classified as healthy.
 func isHealthyMonitorFinishLine(line []byte) bool {
 	if bytes.Contains(line, markerLiteFailedTag) || isResourceExhaustedLine(line) {
 		return false
@@ -716,14 +775,12 @@ func isHealthyMonitorFinishLine(line []byte) bool {
 	if bytes.Contains(line, markerLiteReasonEmpty) {
 		return true
 	}
-	if bytes.Contains(line, markerLiteTriggeredTrue) {
-		reason := extractLiteReasonLower(line)
-		for _, bad := range []string{"failed", "error", "timeout", "deadline", "canceled", "cancelled", "exhausted", "429"} {
-			if strings.Contains(reason, bad) {
-				return false
-			}
+	if bytes.Contains(line, markerLiteTriggeredFalse) || bytes.Contains(line, markerLiteTriggeredTrue) {
+		reason, ok := extractLiteReasonLower(line)
+		if !ok {
+			return false
 		}
-		return true
+		return !isLiteMonitorErrorReason(reason)
 	}
 	return false
 }
@@ -958,6 +1015,9 @@ func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Loc
 	if a.files == nil {
 		a.files = make(map[string]*monitorTripFile)
 	}
+	if a.dormantOffsets == nil {
+		a.dormantOffsets = make(map[string]int64)
+	}
 	if a.coldFiles == nil {
 		a.coldFiles = make(map[string]struct{})
 	}
@@ -976,6 +1036,10 @@ func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Loc
 	if len(a.coldFiles) > 0 {
 		coldSeen = make(map[string]struct{}, len(a.coldFiles))
 	}
+	var dormantSeen map[string]struct{}
+	if len(a.dormantOffsets) > 0 {
+		dormantSeen = make(map[string]struct{}, len(a.dormantOffsets))
+	}
 	for _, de := range entries {
 		name := de.Name()
 		if de.IsDir() || !strings.HasPrefix(name, "acp-worker-") || !strings.HasSuffix(name, ".log") {
@@ -988,8 +1052,9 @@ func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Loc
 			continue
 		}
 		_, isActive := a.activeNames[name]
-		if !isActive {
-			if fileTs, okTs := parseAgyWorkerFileTimestamp(name, loc); okTs && now.Sub(fileTs) > freshWin {
+		_, isDormant := a.dormantOffsets[name]
+		if !isActive && !isDormant {
+			if fileTs, okTs := parseAgyWorkerFileTimestamp(name, loc); okTs && now.Sub(fileTs) > monitorTripColdFileWindow {
 				if len(a.coldFiles) < monitorTripMaxColdFiles {
 					a.coldFiles[name] = struct{}{}
 					if coldSeen != nil {
@@ -1006,10 +1071,23 @@ func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Loc
 		}
 		age := now.Sub(info.ModTime())
 		if age > freshWin {
-			if len(a.coldFiles) < monitorTripMaxColdFiles {
-				a.coldFiles[name] = struct{}{}
-				if coldSeen != nil {
-					coldSeen[name] = struct{}{}
+			if age > monitorTripColdFileWindow {
+				delete(a.dormantOffsets, name)
+				if len(a.coldFiles) < monitorTripMaxColdFiles {
+					a.coldFiles[name] = struct{}{}
+					if coldSeen != nil {
+						coldSeen[name] = struct{}{}
+					}
+				}
+			} else {
+				full := filepath.Join(logDir, name)
+				if tf := a.files[full]; tf != nil && len(a.dormantOffsets) < monitorTripMaxColdFiles {
+					a.dormantOffsets[name] = tf.offset
+				}
+				if dormantSeen != nil {
+					if _, ok := a.dormantOffsets[name]; ok {
+						dormantSeen[name] = struct{}{}
+					}
 				}
 			}
 			continue
@@ -1025,28 +1103,47 @@ func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Loc
 		full := filepath.Join(logDir, c.name)
 		size := c.info.Size()
 		tf := a.files[full]
+		dormantOff, hasDormant := a.dormantOffsets[c.name]
+		if hasDormant {
+			delete(a.dormantOffsets, c.name)
+		}
 		var start int64
+		var resumeExact bool
 		switch {
-		case tf == nil && !a.inited:
+		case tf != nil:
+			if size < tf.offset {
+				start = 0
+			} else {
+				start = tf.offset
+				resumeExact = true
+			}
+		case hasDormant:
+			if size < dormantOff {
+				start = 0
+			} else {
+				start = dormantOff
+				resumeExact = true
+			}
+		case !a.inited:
 			// First scan after (re)start: bounded recent tail across the 6h startup window.
 			start = size - monitorTripInitTail
-		case tf == nil:
-			start = 0
-		case size < tf.offset:
-			start = 0
 		default:
-			start = tf.offset
+			start = 0
 		}
 		if start < 0 {
 			start = 0
 		}
 		if size-start > monitorTripMaxRead {
 			start = size - monitorTripMaxRead
+			resumeExact = false
 		}
-		if tf != nil && size == tf.offset {
+		if resumeExact && size == start {
+			if tf == nil {
+				a.files[full] = &monitorTripFile{offset: start}
+			}
 			continue
 		}
-		skipPartialFirst := start > 0 && (tf == nil || start != tf.offset)
+		skipPartialFirst := start > 0 && !resumeExact
 
 		f, err := os.Open(full)
 		if err != nil {
@@ -1078,6 +1175,13 @@ func (a *monitorTripAccount) scanDir(logDir string, now time.Time, loc *time.Loc
 		for name := range a.coldFiles {
 			if _, ok := coldSeen[name]; !ok {
 				delete(a.coldFiles, name)
+			}
+		}
+	}
+	if dormantSeen != nil {
+		for name := range a.dormantOffsets {
+			if _, ok := dormantSeen[name]; !ok {
+				delete(a.dormantOffsets, name)
 			}
 		}
 	}
@@ -1113,14 +1217,26 @@ func (a *monitorTripAccount) scanTrackedFiles(now time.Time, loc *time.Location,
 			if os.IsNotExist(err) {
 				delete(a.files, full)
 				delete(a.activeNames, name)
+				delete(a.dormantOffsets, name)
 			}
 			continue
 		}
-		if now.Sub(info.ModTime()) > monitorTripFileKeepWindow {
+		age := now.Sub(info.ModTime())
+		if age > monitorTripFileKeepWindow {
 			delete(a.files, full)
 			delete(a.activeNames, name)
-			if a.coldFiles != nil && len(a.coldFiles) < monitorTripMaxColdFiles {
-				a.coldFiles[name] = struct{}{}
+			if age > monitorTripColdFileWindow {
+				delete(a.dormantOffsets, name)
+				if a.coldFiles != nil && len(a.coldFiles) < monitorTripMaxColdFiles {
+					a.coldFiles[name] = struct{}{}
+				}
+			} else {
+				if a.dormantOffsets == nil {
+					a.dormantOffsets = make(map[string]int64)
+				}
+				if len(a.dormantOffsets) < monitorTripMaxColdFiles {
+					a.dormantOffsets[name] = tf.offset
+				}
 			}
 			continue
 		}

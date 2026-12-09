@@ -80,6 +80,7 @@ type SessionSnapshot struct {
 	ConvKey              string
 	SessionID            string
 	TenantKey            string
+	CodecKey             string
 	Cwd                  string
 	ModelID              string
 	ThoughtLevel         string

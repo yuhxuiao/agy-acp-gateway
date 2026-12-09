@@ -469,7 +469,7 @@ func gatewayHasBusyOrSpawningSessionsExcluding(gs *GatewayServer, exclude *AcpPr
 	if exclude == nil {
 		return gs.hasBusyOrSpawningSessions()
 	}
-	if gs.activeProbeWorkers.Load() > 0 {
+	if gs.activeProbeWorkers.Load() > 0 || gs.hasClosingSids() {
 		return true
 	}
 	gs.mu.RLock()
@@ -477,7 +477,7 @@ func gatewayHasBusyOrSpawningSessionsExcluding(gs *GatewayServer, exclude *AcpPr
 	for _, s := range gs.sessions {
 		if s == exclude {
 			s.mu.Lock()
-			busy := s.SessionID != "" || s.spawning || s.PromptInFlight
+			busy := s.SessionID != "" || s.spawning || s.PromptInFlight || s.isClosingOrAsyncLocked()
 			s.mu.Unlock()
 			if busy {
 				return true
@@ -485,7 +485,7 @@ func gatewayHasBusyOrSpawningSessionsExcluding(gs *GatewayServer, exclude *AcpPr
 			continue
 		}
 		s.mu.Lock()
-		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight
+		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight || s.isClosingOrAsyncLocked()
 		s.mu.Unlock()
 		if busy {
 			return true
@@ -587,7 +587,7 @@ func gatewayHasOtherActiveSessionsForRecycle(gs *GatewayServer, exclude *AcpProj
 	if gs == nil {
 		return false
 	}
-	if gs.activeProbeWorkers.Load() > 0 {
+	if gs.activeProbeWorkers.Load() > 0 || gs.hasClosingSids() {
 		return true
 	}
 	gs.mu.RLock()
@@ -598,7 +598,7 @@ func gatewayHasOtherActiveSessionsForRecycle(gs *GatewayServer, exclude *AcpProj
 			// error; ignore its transient spawning/IsBusy/turnClaimed flags so an otherwise idle
 			// poisoned engine recycles immediately.
 			s.mu.Lock()
-			busy := s.SessionID != "" || s.PromptInFlight
+			busy := s.SessionID != "" || s.PromptInFlight || s.isClosingOrAsyncLocked()
 			s.mu.Unlock()
 			if busy {
 				return true
@@ -606,7 +606,7 @@ func gatewayHasOtherActiveSessionsForRecycle(gs *GatewayServer, exclude *AcpProj
 			continue
 		}
 		s.mu.Lock()
-		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight
+		busy := s.SessionID != "" || s.spawning || s.IsBusy || s.turnClaimed || s.PromptInFlight || s.isClosingOrAsyncLocked()
 		s.mu.Unlock()
 		if busy {
 			return true

@@ -1452,6 +1452,16 @@ func buildGeminiResponseObject(respID, modelVersion string, parts []map[string]a
 	return out
 }
 
+func geminiFunctionCallArgs(tc ToolCallItem, raw json.RawMessage) any {
+	if rawArgs := bytes.TrimSpace(raw); len(rawArgs) > 0 && rawArgs[0] == '{' && json.Valid(rawArgs) {
+		return json.RawMessage(rawArgs)
+	}
+	if tc.Input != nil {
+		return tc.Input
+	}
+	return map[string]any{}
+}
+
 func geminiWantsSSE(r *http.Request) bool {
 	alt := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("alt")))
 	if alt == "" {
@@ -1570,17 +1580,11 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 		}
 		toolArgsJSON := gs.resolveToolCallArgsJSON(res.ConvKey, res.ToolCalls)
 		for i, tc := range res.ToolCalls {
-			var args any = tc.Input
-			if rawArgs := bytes.TrimSpace(toolArgsJSON[i]); len(rawArgs) > 0 && rawArgs[0] == '{' {
-				args = rawArgs
-			} else if tc.Input == nil {
-				args = map[string]any{}
-			}
 			parts = append(parts, map[string]any{
 				"functionCall": map[string]any{
 					"id":   tc.ID,
 					"name": tc.Name,
-					"args": args,
+					"args": geminiFunctionCallArgs(tc, toolArgsJSON[i]),
 				},
 			})
 		}
@@ -1780,17 +1784,11 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 	}
 	toolArgsJSON := gs.resolveToolCallArgsJSON(res.ConvKey, res.ToolCalls)
 	for i, tc := range res.ToolCalls {
-		var args any = tc.Input
-		if rawArgs := bytes.TrimSpace(toolArgsJSON[i]); len(rawArgs) > 0 && rawArgs[0] == '{' {
-			args = rawArgs
-		} else if tc.Input == nil {
-			args = map[string]any{}
-		}
 		finalParts = append(finalParts, map[string]any{
 			"functionCall": map[string]any{
 				"id":   tc.ID,
 				"name": tc.Name,
-				"args": args,
+				"args": geminiFunctionCallArgs(tc, toolArgsJSON[i]),
 			},
 		})
 	}

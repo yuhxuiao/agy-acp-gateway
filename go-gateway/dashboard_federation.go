@@ -154,6 +154,20 @@ func shouldRecordPeerQuotaError(peerID string, q QuotaSnapshot) bool {
 	return true
 }
 
+func parseQuotaUpdatedAt(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
 func clearPeerQuotaErrorSeen(peerID string) {
 	if peerID == "" {
 		return
@@ -500,15 +514,29 @@ func fetchPeerQuotaLite(peer gwcfg.DashboardPeerConfig, forceQuota bool, fallbac
 						peerQuotaLiteCache[cacheKey] = cachedPeerQuotaLite{fetchedAt: stamp, quota: q}
 					}
 					peerDashCacheMu.Unlock()
+					if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() &&
+						strings.EqualFold(strings.TrimSpace(q.Status), "ok") && strings.TrimSpace(q.Error) == "" {
+						if updatedAt := parseQuotaUpdatedAt(q.UpdatedAt); !updatedAt.IsZero() {
+							clearPeerQuotaErrorSeen(peer.ID)
+							GlobalAccountManager.ClearQuotaSyncAuthErrorIfFresh(peer.ID, updatedAt)
+						}
+					}
 					return &q, true, ""
 				}
 			}
 		}
 	}
 	if needFallback {
-		dec, reach, _, _, em := fetchPeerDashboard(peer, forceQuota, fallbackKey)
+		dec, reach, stale, _, em := fetchPeerDashboard(peer, forceQuota, fallbackKey)
 		if dec != nil {
 			qCopy := dec.Quota
+			if reach && !stale && !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() &&
+				strings.EqualFold(strings.TrimSpace(qCopy.Status), "ok") && strings.TrimSpace(qCopy.Error) == "" {
+				if updatedAt := parseQuotaUpdatedAt(qCopy.UpdatedAt); !updatedAt.IsZero() {
+					clearPeerQuotaErrorSeen(peer.ID)
+					GlobalAccountManager.ClearQuotaSyncAuthErrorIfFresh(peer.ID, updatedAt)
+				}
+			}
 			return &qCopy, reach, em
 		}
 		return nil, reach, em
@@ -1152,9 +1180,11 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 		}
 
 		if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
-			if strings.EqualFold(strings.TrimSpace(peerQuota.Status), "ok") && strings.TrimSpace(peerQuota.Error) == "" {
+			if res.reachable && !res.stale && strings.EqualFold(strings.TrimSpace(peerQuota.Status), "ok") && strings.TrimSpace(peerQuota.Error) == "" {
 				clearPeerQuotaErrorSeen(pID)
-				GlobalAccountManager.ClearQuotaSyncAuthError(pID)
+				if updatedAt := parseQuotaUpdatedAt(peerQuota.UpdatedAt); !updatedAt.IsZero() {
+					GlobalAccountManager.ClearQuotaSyncAuthErrorIfFresh(pID, updatedAt)
+				}
 			} else if peerQuota.Error != "" && shouldRecordPeerQuotaError(pID, peerQuota) {
 				GlobalAccountManager.RecordQuotaSyncOutcome(pID, peerQuota.Error)
 			}

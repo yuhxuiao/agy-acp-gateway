@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -488,6 +489,13 @@ func TestGeminiEndToEndGenerateStreamAndToolRoundtrip(t *testing.T) {
 	if fcMap == nil || fcMap["name"] != "Bash" || fcMap["id"] == "" {
 		t.Fatalf("expected Bash functionCall with id in turn 1, got %+v", d1)
 	}
+	fcArgs, okArgs := fcMap["args"].(map[string]any)
+	if !okArgs {
+		t.Fatalf("expected turn 1 functionCall.args to be JSON object (map[string]any), got %T (%#v)", fcMap["args"], fcMap["args"])
+	}
+	if !reflect.DeepEqual(fcArgs, map[string]any{"command": "echo FAKE_TOOL_OK"}) {
+		t.Fatalf("unexpected turn 1 functionCall.args: got %#v", fcArgs)
+	}
 
 	// Strip "id" from BOTH model functionCall and user functionResponse + pass toolConfig.mode=NONE!
 	turn2Req, _ := json.Marshal(map[string]any{
@@ -503,7 +511,7 @@ func TestGeminiEndToEndGenerateStreamAndToolRoundtrip(t *testing.T) {
 					map[string]any{
 						"functionCall": map[string]any{
 							"name": "Bash",
-							"args": fcMap["args"],
+							"args": fcArgs,
 						},
 					},
 				},
@@ -625,4 +633,245 @@ func TestGeminiRebindRejectsForeignOrAmbiguousSession(t *testing.T) {
 	if len(trsMixed) != 2 || trsMixed[0].ToolCallID != "real_call_1" || trsMixed[1].ToolCallID != "real_call_2" {
 		t.Fatalf("expected [real_call_1, real_call_2] after stale FIFO reset + explicit reservation, got %+v", trsMixed)
 	}
+}
+
+func TestV252_GeminiFunctionCallArgsSerializedAsObject(t *testing.T) {
+	baseURL, cleanup := startTestGateway(t)
+	defer cleanup()
+
+	geminiTools := []any{
+		map[string]any{
+			"functionDeclarations": []any{
+				map[string]any{
+					"name":        "Bash",
+					"description": "Run a shell command",
+					"parameters": map[string]any{
+						"type": "OBJECT",
+						"properties": map[string]any{
+							"command": map[string]any{"type": "STRING"},
+						},
+						"required": []any{"command"},
+					},
+				},
+			},
+		},
+	}
+	wantArgs := map[string]any{"command": "echo FAKE_TOOL_OK"}
+
+	extractFunctionCalls := func(chunks []map[string]any) []map[string]any {
+		var out []map[string]any
+		for _, ch := range chunks {
+			cands, _ := ch["candidates"].([]any)
+			for _, rc := range cands {
+				cm, _ := rc.(map[string]any)
+				cnt, _ := cm["content"].(map[string]any)
+				ps, _ := cnt["parts"].([]any)
+				for _, rp := range ps {
+					pm, _ := rp.(map[string]any)
+					if fc, ok := pm["functionCall"].(map[string]any); ok {
+						out = append(out, fc)
+					}
+				}
+			}
+		}
+		return out
+	}
+
+	t.Run("non_streaming_generateContent", func(t *testing.T) {
+		reqBody, _ := json.Marshal(map[string]any{
+			"tools": geminiTools,
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "[FAKE_TOOL_CALL] p02-nonstream-args-object"}}},
+			},
+		})
+		resp, err := http.Post(baseURL+"/v1beta/models/gemini-4-carbon:generateContent", "application/json", bytes.NewReader(reqBody))
+		if err != nil {
+			t.Fatalf("POST generateContent failed: %v", err)
+		}
+		rawBytes, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read generateContent body failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(rawBytes))
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rawBytes, &payload); err != nil {
+			t.Fatalf("unmarshal generateContent JSON failed: %v (raw=%s)", err, string(rawBytes))
+		}
+		fcs := extractFunctionCalls([]map[string]any{payload})
+		if len(fcs) != 1 {
+			t.Fatalf("expected 1 functionCall, got %d (raw=%s)", len(fcs), string(rawBytes))
+		}
+		argsMap, ok := fcs[0]["args"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected functionCall.args to be JSON object (map[string]any), got %T (%#v) in raw=%s", fcs[0]["args"], fcs[0]["args"], string(rawBytes))
+		}
+		if !reflect.DeepEqual(argsMap, wantArgs) {
+			t.Fatalf("functionCall.args mismatch: got %#v, want %#v", argsMap, wantArgs)
+		}
+	})
+
+	t.Run("streaming_streamGenerateContent_sse", func(t *testing.T) {
+		reqBody, _ := json.Marshal(map[string]any{
+			"tools": geminiTools,
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "[FAKE_TOOL_CALL] p02-stream-sse-args-object"}}},
+			},
+		})
+		resp, err := http.Post(baseURL+"/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse", "application/json", bytes.NewReader(reqBody))
+		if err != nil {
+			t.Fatalf("POST streamGenerateContent?alt=sse failed: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			b, _ := io.ReadAll(resp.Body)
+			t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(b))
+		}
+		var chunks []map[string]any
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			ln := sc.Text()
+			if !strings.HasPrefix(ln, "data:") {
+				continue
+			}
+			rawFrame := strings.TrimSpace(strings.TrimPrefix(ln, "data:"))
+			var ch map[string]any
+			if err := json.Unmarshal([]byte(rawFrame), &ch); err != nil {
+				t.Fatalf("invalid SSE JSON frame %q: %v", rawFrame, err)
+			}
+			chunks = append(chunks, ch)
+		}
+		if err := sc.Err(); err != nil {
+			t.Fatalf("SSE scanner error: %v", err)
+		}
+		fcs := extractFunctionCalls(chunks)
+		if len(fcs) != 1 {
+			t.Fatalf("expected 1 functionCall in SSE stream, got %d (chunks=%+v)", len(fcs), chunks)
+		}
+		argsMap, ok := fcs[0]["args"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected SSE functionCall.args to be JSON object (map[string]any), got %T (%#v)", fcs[0]["args"], fcs[0]["args"])
+		}
+		if !reflect.DeepEqual(argsMap, wantArgs) {
+			t.Fatalf("SSE functionCall.args mismatch: got %#v, want %#v", argsMap, wantArgs)
+		}
+	})
+
+	t.Run("streaming_streamGenerateContent_json_array", func(t *testing.T) {
+		reqBody, _ := json.Marshal(map[string]any{
+			"tools": geminiTools,
+			"contents": []any{
+				map[string]any{"role": "user", "parts": []any{map[string]any{"text": "[FAKE_TOOL_CALL] p02-stream-array-args-object"}}},
+			},
+		})
+		resp, err := http.Post(baseURL+"/v1beta/models/gemini-4-carbon:streamGenerateContent", "application/json", bytes.NewReader(reqBody))
+		if err != nil {
+			t.Fatalf("POST streamGenerateContent (array) failed: %v", err)
+		}
+		rawBytes, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read JSON array stream failed: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200, got %d: %s", resp.StatusCode, string(rawBytes))
+		}
+		var chunks []map[string]any
+		if err := json.Unmarshal(rawBytes, &chunks); err != nil {
+			t.Fatalf("unmarshal JSON array stream failed: %v (raw=%s)", err, string(rawBytes))
+		}
+		fcs := extractFunctionCalls(chunks)
+		if len(fcs) != 1 {
+			t.Fatalf("expected 1 functionCall in JSON array stream, got %d (raw=%s)", len(fcs), string(rawBytes))
+		}
+		argsMap, ok := fcs[0]["args"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected JSON-array functionCall.args to be JSON object (map[string]any), got %T (%#v) in raw=%s", fcs[0]["args"], fcs[0]["args"], string(rawBytes))
+		}
+		if !reflect.DeepEqual(argsMap, wantArgs) {
+			t.Fatalf("JSON-array functionCall.args mismatch: got %#v, want %#v", argsMap, wantArgs)
+		}
+	})
+
+	t.Run("raw_args_json_and_malformed_fallback", func(t *testing.T) {
+		gs := NewGatewayServer()
+		defer gs.Close()
+
+		sess := NewAcpProjectSession("conv:p02-rawargs", "/tmp", "")
+		sess.ParkedCalls["call_valid"] = &ParkedMcpCall{
+			Call:        ToolCallItem{ID: "call_valid", Name: "Read", Input: map[string]any{"fallback": true}},
+			RawArgsJSON: json.RawMessage(`  {"path":"/tmp/demo.txt","line":42,"nested":{"ok":true}}  `),
+		}
+		sess.ParkedCalls["call_malformed_with_input"] = &ParkedMcpCall{
+			Call:        ToolCallItem{ID: "call_malformed_with_input", Name: "Bash", Input: map[string]any{"command": "ls -la"}},
+			RawArgsJSON: json.RawMessage(`{"command": broken`),
+		}
+		sess.ParkedCalls["call_malformed_nil_input"] = &ParkedMcpCall{
+			Call:        ToolCallItem{ID: "call_malformed_nil_input", Name: "Noop", Input: nil},
+			RawArgsJSON: json.RawMessage(`{invalid`),
+		}
+		sess.ParkedCalls["call_trailing_garbage"] = &ParkedMcpCall{
+			Call:        ToolCallItem{ID: "call_trailing_garbage", Name: "Read", Input: map[string]any{"path": "/fallback"}},
+			RawArgsJSON: json.RawMessage(`{"path":"/ok"} trailing`),
+		}
+		sess.ParkedCalls["call_non_object"] = &ParkedMcpCall{
+			Call:        ToolCallItem{ID: "call_non_object", Name: "Noop", Input: nil},
+			RawArgsJSON: json.RawMessage(`["not","an","object"]`),
+		}
+		gs.mu.Lock()
+		gs.sessions[sess.ConvKey] = sess
+		gs.mu.Unlock()
+
+		calls := []ToolCallItem{
+			{ID: "call_valid", Name: "Read", Input: map[string]any{"fallback": true}},
+			{ID: "call_malformed_with_input", Name: "Bash", Input: map[string]any{"command": "ls -la"}},
+			{ID: "call_malformed_nil_input", Name: "Noop", Input: nil},
+			{ID: "call_trailing_garbage", Name: "Read", Input: map[string]any{"path": "/fallback"}},
+			{ID: "call_non_object", Name: "Noop", Input: nil},
+		}
+		toolArgsJSON := gs.resolveToolCallArgsJSON(sess.ConvKey, calls)
+		var parts []map[string]any
+		for i, tc := range calls {
+			parts = append(parts, map[string]any{
+				"functionCall": map[string]any{
+					"id":   tc.ID,
+					"name": tc.Name,
+					"args": geminiFunctionCallArgs(tc, toolArgsJSON[i]),
+				},
+			})
+		}
+
+		payload := buildGeminiResponseObject("gem_test_p02", "gemini-4-carbon", parts, "STOP", nil)
+		encoded, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("json.Marshal(payload) must not fail even with malformed RawArgsJSON: %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(encoded, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal(encoded) failed: %v (raw=%s)", err, string(encoded))
+		}
+		fcs := extractFunctionCalls([]map[string]any{decoded})
+		if len(fcs) != len(calls) {
+			t.Fatalf("expected %d functionCalls, got %d (raw=%s)", len(calls), len(fcs), string(encoded))
+		}
+
+		wantByIdx := []map[string]any{
+			{"path": "/tmp/demo.txt", "line": float64(42), "nested": map[string]any{"ok": true}},
+			{"command": "ls -la"},
+			{},
+			{"path": "/fallback"},
+			{},
+		}
+		for i, want := range wantByIdx {
+			gotArgs, ok := fcs[i]["args"].(map[string]any)
+			if !ok {
+				t.Fatalf("call[%d] (%s): expected functionCall.args to be JSON object (map[string]any), got %T (%#v)", i, calls[i].ID, fcs[i]["args"], fcs[i]["args"])
+			}
+			if !reflect.DeepEqual(gotArgs, want) {
+				t.Fatalf("call[%d] (%s): args mismatch:\n got=%#v\nwant=%#v", i, calls[i].ID, gotArgs, want)
+			}
+		}
+	})
 }

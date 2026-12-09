@@ -212,15 +212,7 @@ func (c *blobCASCache) Clear() {
 var (
 	sessionCodecKeyFieldOnce sync.Once
 	sessionCodecKeyFieldIdx  = -1
-
-	recordedSnapCodecKeysMu sync.Mutex
-	recordedSnapCodecKeys   = make(map[string]recordedSnapCodecKey)
 )
-
-type recordedSnapCodecKey struct {
-	snapSeq  uint64
-	codecKey string
-}
 
 func resolveSessionCodecKeyFieldIdx() int {
 	sessionCodecKeyFieldOnce.Do(func() {
@@ -252,37 +244,6 @@ func setSessionCodecKeyLocked(s *AcpProjectSession, key string) {
 			f.SetString(key)
 		}
 	}
-}
-
-func recordSnapshotCodecKey(convKey string, snapSeq uint64, codecKey string) {
-	if convKey == "" || codecKey == "" {
-		return
-	}
-	recordedSnapCodecKeysMu.Lock()
-	prev, exists := recordedSnapCodecKeys[convKey]
-	if !exists || snapSeq == 0 || snapSeq >= prev.snapSeq {
-		recordedSnapCodecKeys[convKey] = recordedSnapCodecKey{snapSeq: snapSeq, codecKey: codecKey}
-	}
-	recordedSnapCodecKeysMu.Unlock()
-}
-
-func lookupRecordedSnapshotCodecKey(convKey string) string {
-	if convKey == "" {
-		return ""
-	}
-	recordedSnapCodecKeysMu.Lock()
-	rec := recordedSnapCodecKeys[convKey]
-	recordedSnapCodecKeysMu.Unlock()
-	return rec.codecKey
-}
-
-func deleteRecordedSnapshotCodecKey(convKey string) {
-	if convKey == "" {
-		return
-	}
-	recordedSnapCodecKeysMu.Lock()
-	delete(recordedSnapCodecKeys, convKey)
-	recordedSnapCodecKeysMu.Unlock()
 }
 
 type cursorMeta struct {
@@ -384,7 +345,7 @@ type StateStore struct {
 	coldRollupExApp      bool
 	coldRollupValid      bool
 	coldRollupAgg        WindowAggregate
-	coldRollupTail       map[string]ParsedModelStep
+	coldRollupTail       map[string]ParsedModelStep // Immutable once published (CoW on prune); readers iterate lock-free.
 	promHydrated         bool
 	promDBQueries        atomic.Int64
 	promTurns            map[string]int
@@ -1211,22 +1172,19 @@ func (st *StateStore) PruneCommittedSessionKey(convKey string) {
 	delete(st.committedBaseSysHash, convKey)
 	delete(st.sessionCodecKeys, convKey)
 	st.committedMu.Unlock()
-	deleteRecordedSnapshotCodecKey(convKey)
 }
 
 func (st *StateStore) resolveSnapshotCodecKey(snap SessionSnapshot) string {
-	if snap.ConvKey == "" {
+	if ck := strings.TrimSpace(snap.CodecKey); ck != "" {
+		return ck
+	}
+	if snap.ConvKey == "" || st == nil {
 		return ""
 	}
-	if st != nil {
-		st.committedMu.RLock()
-		ck := st.sessionCodecKeys[snap.ConvKey]
-		st.committedMu.RUnlock()
-		if ck != "" {
-			return ck
-		}
-	}
-	return lookupRecordedSnapshotCodecKey(snap.ConvKey)
+	st.committedMu.RLock()
+	ck := st.sessionCodecKeys[snap.ConvKey]
+	st.committedMu.RUnlock()
+	return strings.TrimSpace(ck)
 }
 
 func (st *StateStore) DBPath() string {
@@ -1453,13 +1411,11 @@ func captureSessionSnapshotForStore(s *AcpProjectSession, st *StateStore) (Sessi
 	createdMs := s.CreatedAt.UnixMilli()
 	updatedMs := s.LastUsedAt.UnixMilli()
 	s.mu.Unlock()
-	if codecKey != "" {
-		recordSnapshotCodecKey(convKey, snapSeq, codecKey)
-	}
 	return SessionSnapshot{
 		ConvKey:              convKey,
 		SessionID:            sid,
 		TenantKey:            tenantKey,
+		CodecKey:             codecKey,
 		Cwd:                  cwd,
 		ModelID:              modelID,
 		ThoughtLevel:         tier,
@@ -2181,6 +2137,9 @@ func (st *StateStore) UpsertSessionSnapshot(snap SessionSnapshot) {
 		return
 	}
 	snap = normalizeSnapshotSessionID(snap)
+	if st.isStaleSnapshotLocked(snap) {
+		return
+	}
 	finishSync := st.beginSyncSnapshotFlush(snap)
 	defer finishSync()
 	st.writeSnapshotBatch([]SessionSnapshot{snap})
@@ -2199,6 +2158,9 @@ func (st *StateStore) UpsertSessionAsync(s *AcpProjectSession) {
 
 func (st *StateStore) UpsertSessionSnapshotAsync(snap SessionSnapshot) {
 	if !st.ready.Load() || snap.ConvKey == "" || strings.HasPrefix(snap.ConvKey, "util:") {
+		return
+	}
+	if st.isStaleSnapshotLocked(snap) {
 		return
 	}
 	for {
@@ -2930,9 +2892,9 @@ func mergeInMemorySnap(dst map[string]SessionSnapshot, k string, raw SessionSnap
 
 func (st *StateStore) snapshotInMemoryPendingSnaps() map[string]SessionSnapshot {
 	st.snapMu.Lock()
-	defer st.snapMu.Unlock()
 	n := len(st.pendingSnaps) + len(st.flushingSnaps) + len(st.syncFlushingSnaps)
 	if n == 0 {
+		st.snapMu.Unlock()
 		return nil
 	}
 	out := make(map[string]SessionSnapshot, n)
@@ -2944,6 +2906,15 @@ func (st *StateStore) snapshotInMemoryPendingSnaps() map[string]SessionSnapshot 
 	}
 	for k, v := range st.pendingSnaps {
 		mergeInMemorySnap(out, k, v)
+	}
+	st.snapMu.Unlock()
+	for k, v := range out {
+		if st.isStaleSnapshotLocked(v) {
+			delete(out, k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
@@ -3577,17 +3548,22 @@ WHERE agy_session_id = ?
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	tombstoneSeq := globalSnapSeq.Add(1)
 	st.committedMu.Lock()
+	if len(affectedConvKeys) > 0 && st.committedSnapSeq == nil {
+		st.committedSnapSeq = make(map[string]uint64, len(affectedConvKeys))
+	}
 	for ck := range affectedConvKeys {
 		delete(st.committedBlobGen, ck)
-		delete(st.committedSnapSeq, ck)
+		if tombstoneSeq > st.committedSnapSeq[ck] {
+			st.committedSnapSeq[ck] = tombstoneSeq
+		} else {
+			st.committedSnapSeq[ck]++
+		}
 		delete(st.committedBaseSysHash, ck)
 		delete(st.sessionCodecKeys, ck)
 	}
 	st.committedMu.Unlock()
-	for ck := range affectedConvKeys {
-		deleteRecordedSnapshotCodecKey(ck)
-	}
 	st.walWriteSeq.Add(1)
 	st.convVersion.Add(1)
 	if insertedNewSid {
@@ -4661,6 +4637,21 @@ WHERE last_ref_ms < ?
 	rollingFloorSec := now.Unix() - activeUsageStepsWindowSec
 	st.pruneColdRollupTailLocked(st.db, rollingFloorSec)
 
+	// P1-10 hardening: bound historical ClearCleanedConversationSids tombstones in committedSnapSeq.
+	const maxCommittedSnapSeqEntries = 16384
+	const committedSnapSeqKeepRecent uint64 = 4096
+	curSeq := globalSnapSeq.Load()
+	st.committedMu.Lock()
+	if len(st.committedSnapSeq) > maxCommittedSnapSeqEntries && curSeq > committedSnapSeqKeepRecent {
+		cutoffSeq := curSeq - committedSnapSeqKeepRecent
+		for ck, seq := range st.committedSnapSeq {
+			if _, hasActiveGen := st.committedBlobGen[ck]; !hasActiveGen && seq < cutoffSeq {
+				delete(st.committedSnapSeq, ck)
+			}
+		}
+	}
+	st.committedMu.Unlock()
+
 	affected, _ := res.RowsAffected()
 	_, _ = st.db.Exec(fmt.Sprintf(`PRAGMA incremental_vacuum(%d);`, incrementalVacuumPages))
 	_, _ = st.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE);`)
@@ -4703,9 +4694,30 @@ func (st *StateStore) pruneColdRollupTailLocked(qDB *sql.DB, rollingFloorSec int
 		}
 	}
 	st.coldMu.Lock()
-	for sid, step := range st.coldRollupTail {
-		if !activeSids[sid] && step.TsSec < rollingFloorSec {
-			delete(st.coldRollupTail, sid)
+	cur := st.coldRollupTail
+	if len(cur) > 0 {
+		retainCount := 0
+		for sid, step := range cur {
+			if !activeSids[sid] && step.TsSec < rollingFloorSec {
+				continue
+			}
+			retainCount++
+		}
+		if retainCount < len(cur) {
+			// Copy-on-Write: never mutate a published coldRollupTail map in-place because
+			// QueryColdWindowRollup callers iterate the returned snapshot without holding coldMu.
+			if retainCount == 0 {
+				st.coldRollupTail = nil
+			} else {
+				next := make(map[string]ParsedModelStep, retainCount)
+				for sid, step := range cur {
+					if !activeSids[sid] && step.TsSec < rollingFloorSec {
+						continue
+					}
+					next[sid] = step
+				}
+				st.coldRollupTail = next
+			}
 		}
 	}
 	st.coldMu.Unlock()

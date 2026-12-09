@@ -18,13 +18,15 @@ import (
 // These calls deduct directly from the account's Gemini quota pool but are not
 // written into conversation SQLite `steps` / `gen_metadata`.
 type agyMonitorEvent struct {
-	TsSec     int64
-	Monitor   string
-	Model     string
-	Escalated bool
-	TrajChars int64
-	RespChars int64
-	CostUsd   float64
+	TsSec         int64
+	Monitor       string
+	Model         string
+	Escalated     bool
+	LiteTriggered bool
+	LiteFailed    bool
+	TrajChars     int64
+	RespChars     int64
+	CostUsd       float64
 }
 
 type agyMonitorWindowSummary struct {
@@ -281,6 +283,69 @@ var (
 )
 
 func parseAgyMonitorLogLine(raw []byte, fileYear int, fileMonth time.Month, loc *time.Location, entry *agyMonitorFileCache) {
+	if bytes.Contains(raw, markerLiteFinished) {
+		ts, tid, ok := parseGlogHeader(raw, fileYear, fileMonth, loc)
+		if !ok {
+			return
+		}
+		healthy := isHealthyMonitorFinishLine(raw)
+		isTriggered := healthy && bytes.Contains(raw, markerLiteTriggeredTrue)
+		isFailed := !healthy
+		if !isTriggered && !isFailed {
+			return
+		}
+		key := tid + "|sir_flash_lite"
+		if isFailed {
+			if q := entry.pending[key]; len(q) > 0 {
+				for j, cur := range q {
+					if cur != nil && !cur.LiteTriggered && !cur.LiteFailed {
+						cur.LiteFailed = true
+						cur.Escalated = isEscalatedMonitor(cur.Monitor, cur.Model)
+						cur.CostUsd = estimateAgyMonitorCallUsd(cur.Monitor, cur.Model, cur.TrajChars, cur.RespChars)
+						entry.events = append(entry.events, *cur)
+						if len(q) == 1 {
+							delete(entry.pending, key)
+						} else {
+							entry.pending[key] = append(q[:j], q[j+1:]...)
+						}
+						return
+					}
+				}
+			}
+			for i := len(entry.events) - 1; i >= 0; i-- {
+				ev := &entry.events[i]
+				if strings.EqualFold(ev.Monitor, "sir_flash_lite") && !ev.LiteTriggered && !ev.LiteFailed {
+					diff := ts - ev.TsSec
+					if diff < -5 || diff > 120 {
+						break
+					}
+					ev.LiteFailed = true
+					return
+				}
+			}
+			return
+		}
+		for i := len(entry.events) - 1; i >= 0; i-- {
+			ev := &entry.events[i]
+			if strings.EqualFold(ev.Monitor, "sir_flash_lite") && !ev.LiteTriggered && !ev.LiteFailed {
+				diff := ts - ev.TsSec
+				if diff < -5 || diff > 120 {
+					break
+				}
+				ev.LiteTriggered = true
+				return
+			}
+		}
+		if q := entry.pending[key]; len(q) > 0 {
+			for _, cur := range q {
+				if cur != nil && !cur.LiteTriggered && !cur.LiteFailed {
+					cur.LiteTriggered = true
+					return
+				}
+			}
+		}
+		return
+	}
 	pos := bytes.Index(raw, markerLLMMonitor)
 	if pos < 0 {
 		return
@@ -699,12 +764,15 @@ func evaluateStickyEscalationFromEvents(accountID string, events []agyMonitorEve
 	maxSec := now.Add(time.Minute).Unix()
 	count := 0
 	postBootCount := 0
+	liteRiskTriggered := 0
+	liteFailed := 0
 	var lastSec int64
 	for _, ev := range events {
 		if ev.TsSec < minSec || ev.TsSec > maxSec {
 			continue
 		}
-		if strings.Contains(strings.ToLower(strings.TrimSpace(ev.Monitor)), "severe_internal_risks") {
+		monLower := strings.ToLower(strings.TrimSpace(ev.Monitor))
+		if strings.Contains(monLower, "severe_internal_risks") {
 			count++
 			if bootAt.IsZero() || ev.TsSec >= bootSec {
 				postBootCount++
@@ -712,11 +780,29 @@ func evaluateStickyEscalationFromEvents(accountID string, events []agyMonitorEve
 			if ev.TsSec > lastSec {
 				lastSec = ev.TsSec
 			}
+		} else if strings.Contains(monLower, "sir_flash_lite") {
+			if ev.LiteTriggered {
+				liteRiskTriggered++
+			} else if ev.LiteFailed {
+				liteFailed++
+			}
 		}
 	}
 	if count > 0 {
+		unbackedSevere := count - liteRiskTriggered
+		if unbackedSevere < 0 {
+			unbackedSevere = 0
+		}
+		failedBacked := count
+		if liteFailed < failedBacked {
+			failedBacked = liteFailed
+		}
+		effectiveSevere := unbackedSevere
+		if failedBacked > effectiveSevere {
+			effectiveSevere = failedBacked
+		}
 		tripped := !MonitorTripUntil(accountID, now).IsZero()
-		recordMonitorStickyEscalationWithContext(accountID, count, count, postBootCount, time.Unix(lastSec, 0), now, tripped)
+		recordMonitorStickyEscalationWithContext(accountID, count, effectiveSevere, postBootCount, time.Unix(lastSec, 0), now, tripped)
 	}
 	return count
 }
