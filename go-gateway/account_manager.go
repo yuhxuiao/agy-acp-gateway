@@ -29,6 +29,7 @@ import (
 	"time"
 
 	gwcfg "agy-acp-gateway-go/internal/config"
+	"agy-acp-gateway-go/internal/protocol"
 )
 
 // ProxyPresetOption describes a zero-secret selectable proxy egress option in the web UI.
@@ -288,9 +289,7 @@ func (a AccountProfile) AllowsAllCanonicalModels() bool {
 }
 
 func isImageGenCanonicalModel(raw string) bool {
-	low := strings.ToLower(strings.TrimSpace(raw))
-	low = strings.TrimPrefix(low, "models/")
-	return low == imageGenServedModel || low == imageGenServedModel+"-preview"
+	return protocol.IsImageGenModelID(raw)
 }
 
 var allowlistTierSuffixRe = regexp.MustCompile(`(?i)[-_](minimal|low|medium|high|xhigh|max|ultra)$`)
@@ -7323,7 +7322,11 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 			release()
 			sc := int(ow.statusCode.Load())
 			if !skipHealth && !ow.wafPrompt429.Load() && (meta == nil || !meta.outcomeRecorded.Load()) && !meta.skipHealth.Load() && sc > 0 {
-				am.RecordAccountOutcome(primaryID, modelID, sc, "", ow.Header().Get("Retry-After"), "")
+				effModel := modelID
+				if meta != nil && meta.modelID != "" {
+					effModel = meta.modelID
+				}
+				am.RecordAccountOutcome(primaryID, effModel, sc, "", ow.Header().Get("Retry-After"), "")
 			}
 		}
 		return req, ow, finish, false

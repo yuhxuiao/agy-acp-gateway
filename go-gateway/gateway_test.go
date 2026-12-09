@@ -204,6 +204,7 @@ func TestListModelsForAPICanonicalOnly(t *testing.T) {
 		"gemini-pro-orchestrator",
 		"gemini-pro-orchestrator-neon",
 		"gemini-pro-orchestrator-argon",
+		"gemini-nano-banana-3",
 		"gemini-3.1-flash-image",
 	}
 	got := ListModelsForAPI()

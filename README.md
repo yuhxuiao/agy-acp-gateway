@@ -212,7 +212,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 | **`gemini-pro-orchestrator`** | Gemini | `1M` (`<=900K` recommended) | Fixed `high` | `gemini-pro-orchestrator*` |
 | **`gemini-pro-orchestrator-neon`** | Gemini | `1M` (`<=900K` recommended) | Fixed `high` | `gemini-pro-orchestrator-neon*` |
 | **`gemini-pro-orchestrator-argon`** | Gemini | `1M` (`<=900K` recommended) | Fixed `high` | `gemini-pro-orchestrator-g1-pro` |
-| **`gemini-3.1-flash-image`** | Gemini | Image gen / edit | None | `gemini-3.1-flash-image-preview` |
+| **`gemini-3.1-flash-image`** | Gemini | Image gen / edit | None | `gemini-3.1-flash-image-preview`, `gemini-nano-banana-3` |
 
 - **Retired model aliases**: Upstream-retired `gemini-3.8-flash`, `gemini-4-argon`, and `gpt-oss-120b-medium` are hidden from `/v1/models` and `/v1beta/models` but remain cleanly aliased to active models so existing client configs keep working.
 - **Thinking levels**: Defaults to `medium`. Set via request fields (`reasoning_effort`, `thinking.budget_tokens`, `output_config.effort`, `thinkingLevel`) or append `-low`, `-medium`, `-high`, `-xhigh` to the model name.
@@ -443,6 +443,7 @@ Text PDFs work out of the box on all models. Scanned PDFs, audio, and video requ
 
 ## Recent Releases
 
+- **`v2.5.3` (2026-12-09)**: Added Nano Banana 3 (`gemini-nano-banana-3`) image-generation alias support alongside `gemini-3.1-flash-image`, transient HTTP `503` capacity retry for image generation, x86-64 alignment NOP support in Gate 4B for `agy 1.5.27+`, and `_meta.antigravity.eagerMcpServers` opt-in on `session/new` and `session/resume` for `agy 1.5.26+` eager MCP tool loading.
 - **`v2.5.0` (2026-12-08)**: Comprehensive 3-wave performance, storage, memory-density, and stability release across the entire gateway stack (zero new external dependencies):
   - **Storage & Disk Write Amplification**: Added `_pragma=temp_store(MEMORY)`, tuned SQLite page caches (`8 MiB` primary / `4 MiB` child), covering indexes (`0 USE TEMP B-TREE`), `conversation_hot` volatile-field separation + content-keyed `sessionBlobSig` (eliminating per-turn overflow rewrites), content-addressed gzip-compressed `blob_cas` deduplication with 7-day retention + `incremental_vacuum`, 2-phase covering-index session restore (`idx_conv_hot_lookup`) without blocking `Flush()`, pure-Go zero-`.db-shm` `OpenSQLiteImage` cold session sync with `backfillEmptyServedModels` watermarks, and suspended idle cleanup/dashboard scans on disabled primaries.
   - **Control-Plane Latency & Bandwidth**: O(1) lock-free in-memory `/metrics` with pooled Gzip and `/api/internal/metrics-lite`; non-blocking `/api/dashboard?refresh=1` with 15s debounce, plan-tier hint fast-path, and host-wide `<=2` vCPU auxiliary CLI semaphore; partitioned `StateStore` version counters, pre-compressed `/dashboard` & `/api/dashboard` ETag/`304 Not Modified` + Gzip caching, `3.5s` `peerFetchFreshTTL`, OpenResty `keepalive`/Gzip tuning, and SPA `domCache` stabilization with O(N) memoized `renderLog()` and deferred modal fetches.

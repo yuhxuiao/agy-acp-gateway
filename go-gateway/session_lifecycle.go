@@ -3334,6 +3334,24 @@ func (s *AcpProjectSession) buildAppendSystemPromptWithText(toolsCatalog []ToolD
 	return appendPrompt
 }
 
+func buildSessionMetaAntigravity(appendPrompt string, mcpServers []map[string]any) map[string]any {
+	ag := map[string]any{
+		"systemPrompt": map[string]any{"append": appendPrompt},
+	}
+	if len(mcpServers) > 0 {
+		eager := make([]string, 0, len(mcpServers))
+		for _, srv := range mcpServers {
+			if name, _ := srv["name"].(string); name != "" {
+				eager = append(eager, name)
+			}
+		}
+		if len(eager) > 0 {
+			ag["eagerMcpServers"] = eager
+		}
+	}
+	return ag
+}
+
 func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog []ToolDef, thoughtLevel string) error {
 	eng := s.engine()
 	if len(toolsCatalog) > 0 && !eng.Capabilities().McpHTTP {
@@ -3433,9 +3451,7 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 		"cwd":        acpCwd,
 		"mcpServers": mcpServers,
 		"_meta": map[string]any{
-			"antigravity": map[string]any{
-				"systemPrompt": map[string]any{"append": appendPrompt},
-			},
+			"antigravity": buildSessionMetaAntigravity(appendPrompt, mcpServers),
 		},
 	}
 	maxWakeAttempts := 1
@@ -3697,9 +3713,7 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 		"cwd":        acpCwd,
 		"mcpServers": mcpServers,
 		"_meta": map[string]any{
-			"antigravity": map[string]any{
-				"systemPrompt": map[string]any{"append": appendPrompt},
-			},
+			"antigravity": buildSessionMetaAntigravity(appendPrompt, mcpServers),
 		},
 	}
 	maxSpawnAttempts := 1

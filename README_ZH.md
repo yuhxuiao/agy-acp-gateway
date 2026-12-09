@@ -212,7 +212,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 | **`gemini-pro-orchestrator`** | Gemini 池 | `1M`（建议 `<=900K`） | 固定 `high` | `gemini-pro-orchestrator*` |
 | **`gemini-pro-orchestrator-neon`** | Gemini 池 | `1M`（建议 `<=900K`） | 固定 `high` | `gemini-pro-orchestrator-neon*` |
 | **`gemini-pro-orchestrator-argon`** | Gemini 池 | `1M`（建议 `<=900K`） | 固定 `high` | `gemini-pro-orchestrator-g1-pro` |
-| **`gemini-3.1-flash-image`** | Gemini 池 | 生图 / 参考图编辑 | 无 | `gemini-3.1-flash-image-preview` |
+| **`gemini-3.1-flash-image`** | Gemini 池 | 生图 / 参考图编辑 | 无 | `gemini-3.1-flash-image-preview`, `gemini-nano-banana-3` |
 
 - **已退役模型平滑兼容**：官方下线的 `gemini-3.8-flash`、`gemini-4-argon` 与 `gpt-oss-120b-medium` 已从 `/v1/models` 和 `/v1beta/models` 列表中隐藏，但网关仍平滑别名映射到活跃模型，旧客户端配置可无缝继续使用。
 - **思考档位**：默认 `medium`。可在请求体传 `reasoning_effort`（OpenAI）、`thinking.budget_tokens` / `output_config.effort`（Anthropic）、`thinkingLevel`（Gemini），也可直接在模型名后加 `-low`、`-medium`、`-high`、`-xhigh`。
@@ -443,6 +443,7 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.5.3` (2026-12-09)**：新增 Nano Banana 3（`gemini-nano-banana-3`）生图别名支持（与 `gemini-3.1-flash-image` 协同工作）及生图瞬时 `503` 容量重试；扩展 Gate 4B 补丁以支持 `agy 1.5.27+` 的 x86-64 对齐 NOP 指令，并在 `session/new` 与 `session/resume` 的 `_meta.antigravity` 中注入 `eagerMcpServers`，保障 `agy 1.5.26+` 下 MCP 工具保持即刻加载。
 - **`v2.5.0` (2026-12-08)**：全栈三波次性能、存储密度与稳定性系统升级（零新增外部依赖）：
   - **存储与磁盘写放大治理**：读写 DSN 增加 `_pragma=temp_store(MEMORY)`、主/子进程页缓存与 4 个覆盖索引（核心查询 0 `USE TEMP B-TREE`）；将易变字段迁入 `conversation_hot` 并以内容指纹替代切片指针；新增 `blob_cas` 内容寻址 Gzip 去重压缩表、7 天保留对齐与 `incremental_vacuum`；实现免阻塞 `Flush()` 的 2 阶段覆盖索引会话恢复、零 `.db-shm` 纯 Go `OpenSQLiteImage` 冷会话同步与 `backfillEmptyServedModels` 水位线，并彻底停用禁用主节点的空转读写。
   - **控制面与控制台延迟/带宽优化**：O(1) 无锁内存 `/metrics`（支持 Gzip 与 `/api/internal/metrics-lite`）；`/api/dashboard?refresh=1` 非阻塞异步刷新 + 套餐提示快路径 + `<=2` vCPU 全局辅助 CLI 信号量；拆分 `StateStore` 细粒度版本号、预压缩 `/dashboard` 与 `/api/dashboard` ETag/`304` + Gzip 缓存、`3.5s` 节点缓存 TTL、OpenResty `keepalive`/Gzip，以及前端 `domCache` 倒计时稳定化、O(N) 滚动指纹记忆化 `renderLog()` 与弹窗懒加载。

@@ -52,27 +52,30 @@ type sessionInfo struct {
 }
 
 var (
-	pendingMu        sync.Mutex
-	pendingReplies   = map[string]chan json.RawMessage{}
-	outMu            sync.Mutex
-	sessions         = map[string]*sessionInfo{}
-	sessMu           sync.Mutex
-	seq              int
-	initMu           sync.Mutex
-	initClientName   string
-	initClientVer    string
-	rpc32603Mu       sync.Mutex
-	rpc32603Counts   = map[string]int{}
-	fake32603OnceRe  = regexp.MustCompile(`\[FAKE_RPC_32603_ONCE(?::([A-Za-z0-9_.-]+))?\]`)
-	fake32603TwiceRe = regexp.MustCompile(`\[FAKE_RPC_32603_TWICE(?::([A-Za-z0-9_.-]+))?\]`)
-	fake401OnceRe    = regexp.MustCompile(`\[FAKE_RPC_401_ONCE(?::([A-Za-z0-9_.-]+))?\]`)
-	fake401NoticeRe  = regexp.MustCompile(`\[FAKE_NOTICE_401_ONCE(?::([A-Za-z0-9_.-]+))?\]`)
-	fakeImagePathsRe = regexp.MustCompile(`(?m)^-\s*ImagePaths:\s*(\[[^\r\n]+\])`)
-	fakeImageNameRe  = regexp.MustCompile(`(?m)^-\s*ImageName:\s*"([^"]+)"`)
-	fakeAspectRe     = regexp.MustCompile(`(?m)^-\s*AspectRatio:\s*"([^"]+)"`)
-	fakeImageConcCur atomic.Int32
-	fakeImageConcMax atomic.Int32
-	fakeMinimalPNG   = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 10, 'I', 'D', 'A', 'T', 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
+	pendingMu               sync.Mutex
+	pendingReplies          = map[string]chan json.RawMessage{}
+	outMu                   sync.Mutex
+	sessions                = map[string]*sessionInfo{}
+	sessMu                  sync.Mutex
+	seq                     int
+	initMu                  sync.Mutex
+	initClientName          string
+	initClientVer           string
+	rpc32603Mu              sync.Mutex
+	rpc32603Counts          = map[string]int{}
+	fake32603OnceRe         = regexp.MustCompile(`\[FAKE_RPC_32603_ONCE(?::([A-Za-z0-9_.-]+))?\]`)
+	fake32603TwiceRe        = regexp.MustCompile(`\[FAKE_RPC_32603_TWICE(?::([A-Za-z0-9_.-]+))?\]`)
+	fake401OnceRe           = regexp.MustCompile(`\[FAKE_RPC_401_ONCE(?::([A-Za-z0-9_.-]+))?\]`)
+	fake401NoticeRe         = regexp.MustCompile(`\[FAKE_NOTICE_401_ONCE(?::([A-Za-z0-9_.-]+))?\]`)
+	fakeImagePathsRe        = regexp.MustCompile(`(?m)^-\s*ImagePaths:\s*(\[[^\r\n]+\])`)
+	fakeImageNameRe         = regexp.MustCompile(`(?m)^-\s*ImageName:\s*"([^"]+)"`)
+	fakeAspectRe            = regexp.MustCompile(`(?m)^-\s*AspectRatio:\s*"([^"]+)"`)
+	fakeImageGen503OnceRe   = regexp.MustCompile(`\[FAKE_IMAGEGEN_503_ONCE(?::([A-Za-z0-9_.-]+))?\]`)
+	fakeImageGen503TwiceRe  = regexp.MustCompile(`\[FAKE_IMAGEGEN_503_TWICE(?::([A-Za-z0-9_.-]+))?\]`)
+	fakeImageGen503AlwaysRe = regexp.MustCompile(`\[FAKE_IMAGEGEN_503_ALWAYS(?::([A-Za-z0-9_.-]+))?\]`)
+	fakeImageConcCur        atomic.Int32
+	fakeImageConcMax        atomic.Int32
+	fakeMinimalPNG          = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 10, 'I', 'D', 'A', 'T', 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d, 0xb4, 0, 0, 0, 0, 'I', 'E', 'N', 'D', 0xae, 0x42, 0x60, 0x82}
 )
 
 func fakeSolidJPEG(r, g, b uint8) []byte {
@@ -126,6 +129,23 @@ func parseSpawnAppDataDir(args []string) string {
 	return ""
 }
 
+func recordFakeImageGenAttempt(sessID, imageName, outcome string) {
+	attFile := strings.TrimSpace(os.Getenv("FAKE_IMAGEGEN_ATTEMPT_FILE"))
+	if attFile == "" || isUnsafeFakePath(attFile) {
+		return
+	}
+	rec, _ := json.Marshal(map[string]any{
+		"pid":       os.Getpid(),
+		"sessionId": sessID,
+		"imageName": imageName,
+		"outcome":   outcome,
+	})
+	if f, err := os.OpenFile(attFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); err == nil {
+		_, _ = f.Write(append(rec, '\n'))
+		_ = f.Close()
+	}
+}
+
 func handleFakeImageGen(reqID any, sess *sessionInfo, txt string, tNum int, cCh <-chan struct{}) {
 	curConc := fakeImageConcCur.Add(1)
 	for {
@@ -171,7 +191,73 @@ func handleFakeImageGen(reqID any, sess *sessionInfo, txt string, tNum int, cCh 
 		}
 	}
 
+	if m := fakeImageGen503AlwaysRe.FindStringSubmatch(txt); len(m) > 0 {
+		recordFakeImageGenAttempt(sess.ID, imageName, "503_capacity")
+		sendUpdate(sess.ID, map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    tcID,
+			"status":        "failed",
+			"content": []map[string]any{
+				{"type": "content", "content": map[string]any{"type": "text", "text": "MODEL_CAPACITY_EXHAUSTED (code 503): No capacity available for model gemini-3.1-flash-image"}},
+			},
+		})
+		send(rpcMsg{JSONRPC: "2.0", ID: reqID, Result: map[string]any{"stopReason": "end_turn"}})
+		return
+	}
+	if m := fakeImageGen503TwiceRe.FindStringSubmatch(txt); len(m) > 0 {
+		key := "imggen503twice:" + imageName
+		if m[1] != "" {
+			key = "imggen503twice:" + m[1]
+		}
+		rpc32603Mu.Lock()
+		seen := rpc32603Counts[key]
+		shouldFail := seen < 2
+		if shouldFail {
+			rpc32603Counts[key] = seen + 1
+		}
+		rpc32603Mu.Unlock()
+		if shouldFail {
+			recordFakeImageGenAttempt(sess.ID, imageName, "503_capacity")
+			sendUpdate(sess.ID, map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    tcID,
+				"status":        "failed",
+				"content": []map[string]any{
+					{"type": "content", "content": map[string]any{"type": "text", "text": "MODEL_CAPACITY_EXHAUSTED (code 503): No capacity available for model gemini-3.1-flash-image"}},
+				},
+			})
+			send(rpcMsg{JSONRPC: "2.0", ID: reqID, Result: map[string]any{"stopReason": "end_turn"}})
+			return
+		}
+	}
+	if m := fakeImageGen503OnceRe.FindStringSubmatch(txt); len(m) > 0 {
+		key := "imggen503once:" + imageName
+		if m[1] != "" {
+			key = "imggen503once:" + m[1]
+		}
+		rpc32603Mu.Lock()
+		seen := rpc32603Counts[key]
+		shouldFail := seen < 1
+		if shouldFail {
+			rpc32603Counts[key] = seen + 1
+		}
+		rpc32603Mu.Unlock()
+		if shouldFail {
+			recordFakeImageGenAttempt(sess.ID, imageName, "503_capacity")
+			sendUpdate(sess.ID, map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    tcID,
+				"status":        "failed",
+				"content": []map[string]any{
+					{"type": "content", "content": map[string]any{"type": "text", "text": "MODEL_CAPACITY_EXHAUSTED (code 503): No capacity available for model gemini-3.1-flash-image"}},
+				},
+			})
+			send(rpcMsg{JSONRPC: "2.0", ID: reqID, Result: map[string]any{"stopReason": "end_turn"}})
+			return
+		}
+	}
 	if strings.Contains(txt, "[FAKE_IMAGEGEN_QUOTA]") {
+		recordFakeImageGenAttempt(sess.ID, imageName, "quota_429")
 		sendUpdate(sess.ID, map[string]any{
 			"sessionUpdate": "tool_call_update",
 			"toolCallId":    tcID,
@@ -184,6 +270,7 @@ func handleFakeImageGen(reqID any, sess *sessionInfo, txt string, tNum int, cCh 
 		return
 	}
 	if strings.Contains(txt, "[FAKE_IMAGEGEN_SAFETY]") {
+		recordFakeImageGenAttempt(sess.ID, imageName, "safety_400")
 		sendUpdate(sess.ID, map[string]any{
 			"sessionUpdate": "tool_call_update",
 			"toolCallId":    tcID,
@@ -349,6 +436,7 @@ func handleFakeImageGen(reqID any, sess *sessionInfo, txt string, tNum int, cCh 
 		"sessionUpdate": "agent_message_chunk",
 		"content":       map[string]any{"type": "text", "text": "Done."},
 	})
+	recordFakeImageGenAttempt(sess.ID, imageName, "ok")
 	send(rpcMsg{
 		JSONRPC: "2.0",
 		ID:      reqID,

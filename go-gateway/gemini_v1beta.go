@@ -2065,10 +2065,12 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 		}()
 	}
 
+	servedModel := protocol.ResolveImageGenResponseModel(reqModel)
+
 	cleanPath, _ := extractGeminiPathKey(r.URL.Path)
 	LogEvent("HTTP_REQ", fmt.Sprintf("REQ #%d %s %s (image-gen)", reqID, r.Method, cleanPath), map[string]any{
 		"requestedModel": reqModel,
-		"servedModel":    imageGenServedModel,
+		"servedModel":    servedModel,
 		"stream":         isStream,
 		"n":              params.N,
 		"aspectRatio":    params.AspectRatio,
@@ -2093,9 +2095,9 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 			return
 		}
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("X-Agy-Served-Model", imageGenServedModel)
+		w.Header().Set("X-Agy-Served-Model", servedModel)
 		bw := bufio.NewWriterSize(w, 32*1024)
-		if err := writeGeminiImageResponseJSONToBuf(bw, respID, imageGenServedModel, results, promptTok); err == nil {
+		if err := writeGeminiImageResponseJSONToBuf(bw, respID, servedModel, results, promptTok); err == nil {
 			_ = bw.WriteByte('\n')
 			_ = bw.Flush()
 		}
@@ -2117,7 +2119,7 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 		WriteTimeout:      sseWriteTimeout,
 	})
 	defer stream.ClearDeadline()
-	stream.SetPreHeader("X-Agy-Served-Model", imageGenServedModel)
+	stream.SetPreHeader("X-Agy-Served-Model", servedModel)
 	stream.StartHeartbeat(func(sw *protocol.StreamWriter) {
 		if useSSE {
 			sw.WriteRaw(": ping\n\n")
@@ -2163,7 +2165,7 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 					return err
 				}
 			}
-			if err := writeGeminiImageResponseJSONToBuf(bw, respID, imageGenServedModel, results, promptTok); err != nil {
+			if err := writeGeminiImageResponseJSONToBuf(bw, respID, servedModel, results, promptTok); err != nil {
 				return err
 			}
 			if useSSE {

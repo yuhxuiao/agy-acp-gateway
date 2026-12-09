@@ -40,15 +40,17 @@ const (
 )
 
 var (
-	imageGenIdleTTL         = 45 * time.Second
-	imageGenWarnIdleTTL     = 10 * time.Second
-	imageGenMaxGenerations  = 40
-	imageGenMaxEngineAge    = 20 * time.Minute
-	imageGenMaxConsecErrors = 2
-	imageGenMaxConcurrency  = 2
-	imageGenIdleTimeout     = 180 * time.Second
-	imageGenMaxDuration     = 300 * time.Second
-	imageTranscodeMu        sync.Mutex
+	imageGenIdleTTL               = 45 * time.Second
+	imageGenWarnIdleTTL           = 10 * time.Second
+	imageGenMaxGenerations        = 40
+	imageGenMaxEngineAge          = 20 * time.Minute
+	imageGenMaxConsecErrors       = 2
+	imageGenMaxConcurrency        = 2
+	imageGenIdleTimeout           = 180 * time.Second
+	imageGenMaxDuration           = 300 * time.Second
+	imageGenCapacityMaxRetries    = 2
+	imageGenCapacityRetryBackoffs = []time.Duration{1500 * time.Millisecond, 3 * time.Second}
+	imageTranscodeMu              sync.Mutex
 )
 
 type aspectRatioSpec struct {
@@ -380,6 +382,14 @@ func (m *imageGenManager) IsWarm() bool {
 }
 
 func (m *imageGenManager) acquire(ctx context.Context) (*SharedAcpEngine, func(bool), error) {
+	eng, relEx, err := m.acquireEx(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return eng, func(succeeded bool) { relEx(succeeded, !succeeded) }, nil
+}
+
+func (m *imageGenManager) acquireEx(ctx context.Context) (*SharedAcpEngine, func(bool, bool), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -465,11 +475,11 @@ func (m *imageGenManager) acquire(ctx context.Context) (*SharedAcpEngine, func(b
 		m.mu.Unlock()
 
 		if err := eng.EnsureStarted(); err != nil {
-			m.release(false, false)
+			m.release(false, false, false)
 			return nil, nil, err
 		}
 		if err := ctx.Err(); err != nil {
-			m.release(false, false)
+			m.release(false, false, false)
 			return nil, nil, err
 		}
 
@@ -484,11 +494,13 @@ func (m *imageGenManager) acquire(ctx context.Context) (*SharedAcpEngine, func(b
 		m.mu.Unlock()
 
 		var once sync.Once
-		return eng, func(succeeded bool) { once.Do(func() { m.release(succeeded, true) }) }, nil
+		return eng, func(succeeded bool, countAsEngineErr bool) {
+			once.Do(func() { m.release(succeeded, true, countAsEngineErr) })
+		}, nil
 	}
 }
 
-func (m *imageGenManager) release(succeeded bool, ranAttempt bool) {
+func (m *imageGenManager) release(succeeded bool, ranAttempt bool, countAsEngineErr bool) {
 	resolvedBin := currentResolvedAgyBin()
 	ttl := effectiveImageGenIdleTTL()
 	m.mu.Lock()
@@ -499,7 +511,7 @@ func (m *imageGenManager) release(succeeded bool, ranAttempt bool) {
 		m.genCount++
 		if succeeded {
 			m.consecutiveErrors = 0
-		} else {
+		} else if countAsEngineErr {
 			m.consecutiveErrors++
 		}
 	}
@@ -732,6 +744,22 @@ type imageGenError struct {
 func (e *imageGenError) Error() string { return e.Message }
 
 func classifyImageGenError(rpcErr error, toolErrors []string, agentText string) *imageGenError {
+	if errors.Is(rpcErr, context.Canceled) {
+		return &imageGenError{
+			StatusCode: 499,
+			ErrType:    "request_cancelled",
+			ErrCode:    "request_cancelled",
+			Message:    "request cancelled by client",
+		}
+	}
+	if errors.Is(rpcErr, context.DeadlineExceeded) {
+		return &imageGenError{
+			StatusCode: http.StatusGatewayTimeout,
+			ErrType:    "timeout_error",
+			ErrCode:    "timeout_error",
+			Message:    "image generation timed out",
+		}
+	}
 	var emptyCacheErr *emptyModelCacheBootError
 	if rpcErr != nil && errors.As(rpcErr, &emptyCacheErr) && emptyCacheErr != nil {
 		return &imageGenError{
@@ -782,6 +810,46 @@ func classifyImageGenError(rpcErr error, toolErrors []string, agentText string) 
 			Message:    "Antigravity ToS circuit breaker tripped: " + combined,
 		}
 	}
+	if strings.Contains(low, "timed out") || strings.Contains(low, "deadline exceeded") {
+		return &imageGenError{
+			StatusCode: http.StatusGatewayTimeout,
+			ErrType:    "timeout_error",
+			ErrCode:    "timeout_error",
+			Message:    combined,
+		}
+	}
+	if strings.Contains(low, "verification_required") || strings.Contains(low, "verification required") {
+		return &imageGenError{
+			StatusCode: http.StatusServiceUnavailable,
+			ErrType:    "verification_required",
+			ErrCode:    "verification_required",
+			Message:    combined,
+		}
+	}
+	if strings.Contains(low, "not_authenticated") ||
+		strings.Contains(low, "unauthenticated") ||
+		strings.Contains(low, "invalid_grant") ||
+		strings.Contains(low, "oauth") ||
+		strings.Contains(low, "unauthorized") ||
+		strings.Contains(low, "http 401") ||
+		strings.Contains(low, "code 401") {
+		return &imageGenError{
+			StatusCode: http.StatusUnauthorized,
+			ErrType:    "authentication_error",
+			ErrCode:    "authentication_error",
+			Message:    combined,
+		}
+	}
+	if strings.Contains(low, "permission_denied") ||
+		strings.Contains(low, "http 403") ||
+		strings.Contains(low, "code 403") {
+		return &imageGenError{
+			StatusCode: http.StatusForbidden,
+			ErrType:    "permission_error",
+			ErrCode:    "permission_error",
+			Message:    combined,
+		}
+	}
 	if strings.Contains(low, "image generation quota exceeded") ||
 		strings.Contains(low, "resource_exhausted") ||
 		strings.Contains(low, "resourceexhausted") ||
@@ -815,8 +883,7 @@ func classifyImageGenError(rpcErr error, toolErrors []string, agentText string) 
 	}
 	if strings.Contains(low, "model_capacity_exhausted") ||
 		strings.Contains(low, "no capacity") ||
-		strings.Contains(low, "overloaded") ||
-		strings.Contains(low, "503") {
+		strings.Contains(low, "overloaded") {
 		return &imageGenError{
 			StatusCode: http.StatusServiceUnavailable,
 			ErrType:    "overloaded_error",
@@ -824,20 +891,16 @@ func classifyImageGenError(rpcErr error, toolErrors []string, agentText string) 
 			Message:    combined,
 		}
 	}
-	if errors.Is(rpcErr, context.Canceled) {
+	if strings.Contains(low, "http 503") ||
+		strings.Contains(low, "code 503") ||
+		strings.Contains(low, "status 503") ||
+		strings.Contains(low, "503 service unavailable") ||
+		strings.Contains(low, "503 unavailable") {
 		return &imageGenError{
-			StatusCode: 499,
-			ErrType:    "request_cancelled",
-			ErrCode:    "request_cancelled",
-			Message:    "request cancelled by client",
-		}
-	}
-	if errors.Is(rpcErr, context.DeadlineExceeded) {
-		return &imageGenError{
-			StatusCode: http.StatusGatewayTimeout,
-			ErrType:    "timeout_error",
-			ErrCode:    "timeout_error",
-			Message:    "image generation timed out",
+			StatusCode: http.StatusServiceUnavailable,
+			ErrType:    "api_error",
+			ErrCode:    "service_unavailable",
+			Message:    combined,
 		}
 	}
 	return &imageGenError{
@@ -1184,14 +1247,115 @@ func transcodeToPNGSerial(raw []byte, sniffedMime string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func isRetryableImageGenCapacityError(err *imageGenError) bool {
+	if err == nil || err.StatusCode != http.StatusServiceUnavailable {
+		return false
+	}
+	if err.ErrCode == "tos_circuit_breaker" || err.ErrType == "tos_circuit_breaker" ||
+		err.ErrCode == "engine_empty_model_cache_recycle" {
+		return false
+	}
+	if strings.Contains(strings.ToUpper(err.Message), "ENGINE_EMPTY_MODEL_CACHE_RECYCLE") {
+		return false
+	}
+	lowMsg := strings.ToLower(err.Message)
+	return err.ErrCode == "overloaded" ||
+		err.ErrCode == "overloaded_error" ||
+		strings.Contains(lowMsg, "no capacity") ||
+		strings.Contains(lowMsg, "model_capacity_exhausted")
+}
+
+func imageGenCapacityRetryDelay(attempt int) time.Duration {
+	if len(imageGenCapacityRetryBackoffs) == 0 {
+		return 1500 * time.Millisecond
+	}
+	if attempt < 0 {
+		attempt = 0
+	}
+	if attempt >= len(imageGenCapacityRetryBackoffs) {
+		return imageGenCapacityRetryBackoffs[len(imageGenCapacityRetryBackoffs)-1]
+	}
+	return imageGenCapacityRetryBackoffs[attempt]
+}
+
+func waitImageGenRetryBackoff(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (m *imageGenManager) generateOne(ctx context.Context, prompt, imageName, aspectRatio string, inputPaths []string, outputFormat string) (generatedImageResult, *imageGenError) {
-	eng, release, err := m.acquire(ctx)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	maxRetries := imageGenCapacityMaxRetries
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	var lastErr *imageGenError
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		res, imgErr := m.generateOneAttempt(ctx, prompt, imageName, aspectRatio, inputPaths, outputFormat)
+		if imgErr == nil {
+			return res, nil
+		}
+		lastErr = imgErr
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return generatedImageResult{}, &imageGenError{
+					StatusCode: http.StatusGatewayTimeout,
+					ErrType:    "timeout_error",
+					ErrCode:    "timeout_error",
+					Message:    "image generation timed out",
+				}
+			}
+			return generatedImageResult{}, &imageGenError{
+				StatusCode: 499,
+				ErrType:    "request_cancelled",
+				ErrCode:    "request_cancelled",
+				Message:    "request cancelled by client",
+			}
+		}
+		if attempt >= maxRetries || !isRetryableImageGenCapacityError(imgErr) {
+			return generatedImageResult{}, lastErr
+		}
+		backoff := imageGenCapacityRetryDelay(attempt)
+		LogEvent("IMAGEGEN_CAPACITY_RETRY", fmt.Sprintf("Transient upstream capacity 503 during image generation (attempt %d/%d); retrying in %s", attempt+1, maxRetries+1, backoff), map[string]any{
+			"attempt":     attempt + 1,
+			"maxAttempts": maxRetries + 1,
+			"backoffMs":   backoff.Milliseconds(),
+			"imageName":   imageName,
+			"errCode":     imgErr.ErrCode,
+			"error":       imgErr.Message,
+		})
+		if waitErr := waitImageGenRetryBackoff(ctx, backoff); waitErr != nil {
+			return generatedImageResult{}, &imageGenError{
+				StatusCode: 499,
+				ErrType:    "request_cancelled",
+				ErrCode:    "request_cancelled",
+				Message:    "request cancelled during image generation retry backoff",
+			}
+		}
+	}
+	return generatedImageResult{}, lastErr
+}
+
+func (m *imageGenManager) generateOneAttempt(ctx context.Context, prompt, imageName, aspectRatio string, inputPaths []string, outputFormat string) (res generatedImageResult, imgErr *imageGenError) {
+	eng, release, err := m.acquireEx(ctx)
 	if err != nil {
 		return generatedImageResult{}, classifyImageGenError(err, nil, "")
 	}
 	genOK := false
 	defer func() {
-		release(genOK)
+		countAsEngineErr := !genOK && !isRetryableImageGenCapacityError(imgErr) && (imgErr == nil || imgErr.StatusCode != 499)
+		release(genOK, countAsEngineErr)
 	}()
 	engGen := eng.CurrentGen()
 
@@ -1589,8 +1753,15 @@ func generateImageBatch(ctx context.Context, reqID int64, params validatedImageG
 }
 
 func writeOpenAIImagesJSONResponse(w http.ResponseWriter, outputFormat string, results []generatedImageResult) {
+	writeOpenAIImagesJSONResponseWithModel(w, imageGenServedModel, outputFormat, results)
+}
+
+func writeOpenAIImagesJSONResponseWithModel(w http.ResponseWriter, servedModel, outputFormat string, results []generatedImageResult) {
+	if strings.TrimSpace(servedModel) == "" {
+		servedModel = imageGenServedModel
+	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Agy-Served-Model", imageGenServedModel)
+	w.Header().Set("X-Agy-Served-Model", servedModel)
 	bw := bufio.NewWriterSize(w, 32*1024)
 	outFmtJSON, _ := json.Marshal(outputFormat)
 	_, _ = fmt.Fprintf(bw, `{"created":%d,"output_format":%s,"data":[`, time.Now().Unix(), outFmtJSON)
@@ -1610,13 +1781,26 @@ func writeOpenAIImagesJSONResponse(w http.ResponseWriter, outputFormat string, r
 }
 
 func (gs *GatewayServer) executeImageGenerationRequest(w http.ResponseWriter, r *http.Request, reqID int64, params validatedImageGenParams, inputPaths []string) {
+	servedModel := protocol.ResolveImageGenResponseModel(params.Model)
+	reqPath := "/v1/images/generations"
+	if r != nil && r.URL != nil && r.URL.Path != "" {
+		reqPath = r.URL.Path
+	}
+	LogEvent("HTTP_REQ", fmt.Sprintf("REQ #%d %s %s (image-gen)", reqID, r.Method, reqPath), map[string]any{
+		"requestedModel": params.Model,
+		"servedModel":    servedModel,
+		"n":              params.N,
+		"aspectRatio":    params.AspectRatio,
+		"outputFormat":   params.OutputFormat,
+		"refImages":      len(inputPaths),
+	})
 	results, imgErr := generateImageBatch(r.Context(), reqID, params, inputPaths)
 	if imgErr != nil {
 		writeImageAPIError(w, r, imgErr.StatusCode, imgErr.ErrType, imgErr.ErrCode, imgErr.Message)
 		return
 	}
 
-	writeOpenAIImagesJSONResponse(w, params.OutputFormat, results)
+	writeOpenAIImagesJSONResponseWithModel(w, servedModel, params.OutputFormat, results)
 	results = nil
 }
 
@@ -2405,6 +2589,13 @@ func writeChatImageErrorSSE(sw *protocol.StreamWriter, imgErr *imageGenError) {
 }
 
 func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r *http.Request, reqID int64, reqModel string, body map[string]any) {
+	if meta, ok := routedAccountMetaFromRequest(r); ok && meta.modelID != imageGenServedModel {
+		meta.modelID = imageGenServedModel
+		if !meta.skipHealth.Load() && GlobalAccountManager != nil {
+			imgRel := GlobalAccountManager.AcquireAccountImageGenInFlight(meta.accountID)
+			defer imgRel()
+		}
+	}
 	isStream, _ := body["stream"].(bool)
 	size, errSz := parseOptionalJSONString(body, "size")
 	if errSz != nil {
@@ -2561,9 +2752,11 @@ func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r 
 	createdTs := time.Now().Unix()
 	cmplID := "chatcmpl-img_" + randomHex(12)
 
+	servedModel := protocol.ResolveImageGenResponseModel(reqModel)
+
 	LogEvent("HTTP_REQ", fmt.Sprintf("REQ #%d POST /v1/chat/completions (image-gen)", reqID), map[string]any{
 		"requestedModel": reqModel,
-		"servedModel":    imageGenServedModel,
+		"servedModel":    servedModel,
 		"stream":         isStream,
 		"n":              params.N,
 		"aspectRatio":    params.AspectRatio,
@@ -2577,7 +2770,7 @@ func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r 
 			writeImageAPIError(w, r, imgErr.StatusCode, imgErr.ErrType, imgErr.ErrCode, imgErr.Message)
 			return
 		}
-		writeChatImageJSONResponse(w, cmplID, createdTs, imageGenServedModel, results, promptTok)
+		writeChatImageJSONResponse(w, cmplID, createdTs, servedModel, results, promptTok)
 		results = nil
 		return
 	}
@@ -2587,7 +2780,7 @@ func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r 
 		WriteTimeout:      sseWriteTimeout,
 	})
 	defer stream.ClearDeadline()
-	stream.SetPreHeader("X-Agy-Served-Model", imageGenServedModel)
+	stream.SetPreHeader("X-Agy-Served-Model", servedModel)
 	stream.StartHeartbeat(func(sw *protocol.StreamWriter) {
 		sw.WriteRaw(": ping\n\n")
 	})
@@ -2607,7 +2800,7 @@ func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r 
 	}
 
 	stream.DoLocked(func(sw *protocol.StreamWriter) {
-		writeChatImageSSEChunks(sw, cmplID, createdTs, imageGenServedModel, results, promptTok)
+		writeChatImageSSEChunks(sw, cmplID, createdTs, servedModel, results, promptTok)
 	})
 	results = nil
 }

@@ -1826,7 +1826,7 @@ const MODEL_CATALOG = [
   { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Pro Orchestrator Argon', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5', family: 'claude', quotaGroup: '3p' },
   { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', family: 'claude', quotaGroup: '3p' },
-  { id: 'gemini-3.1-flash-image', label: 'Gemini 3.1 Flash Image', family: 'gemini', quotaGroup: 'gemini', kind: 'image' },
+  { id: 'gemini-3.1-flash-image', label: 'Nano Banana 3 / Gemini 3.1 Flash Image', family: 'gemini', quotaGroup: 'gemini', kind: 'image' },
 ];
 const RETIRED_MODEL_IDS = new Set(['gemini-3.8-flash', 'gemini-4-argon', 'gpt-oss-120b-medium', 'gemini-flash-worker-agy']);
 const HISTORICAL_MODEL_META = {
@@ -1839,6 +1839,9 @@ const famOf = (id) => {
   const s = String(id || '').trim().toLowerCase().replace(/^models\//, '');
   if (Object.hasOwn(HISTORICAL_MODEL_META, s) && HISTORICAL_MODEL_META[s].family) {
     return HISTORICAL_MODEL_META[s].family;
+  }
+  if (s === 'gemini-nano-banana-3' || s === 'gemini-nano-banana-3-preview' || s === 'nano-banana-3' || s === 'nano-banana-3-preview' || s === 'nano-banana') {
+    return 'gemini';
   }
   return /^claude/.test(s) ? 'claude' : /^gpt/.test(s) ? 'gpt' : /^gemini/.test(s) ? 'gemini' : 'other';
 };
@@ -1860,6 +1863,9 @@ function modelLabelOf(label, id) {
   if (lbl && (!mid || lbl.toLowerCase() !== mid.toLowerCase())) return lbl;
   if (!mid) return lbl || '--';
   const low = mid.toLowerCase().replace(/^models\//, '');
+  if (low === 'gemini-nano-banana-3' || low === 'gemini-nano-banana-3-preview' || low === 'nano-banana-3' || low === 'nano-banana-3-preview' || low === 'nano-banana') {
+    return 'Nano Banana 3';
+  }
   const gwModels = (state.data && state.data.gateway && Array.isArray(state.data.gateway.models)) ? state.data.gateway.models : [];
   const fromGw = gwModels.find(m => m && String(m.id || '').toLowerCase() === low);
   if (fromGw && fromGw.label) return String(fromGw.label);
@@ -6430,7 +6436,8 @@ function renderModelCheckboxes(avail, selectedSet) {
     if (!id) return '';
     const famKey = modelFamilyOf(m.family, id);
     const f = FAM[famKey] || FAM.other;
-    const isImg = m.kind === 'image' || id === 'gemini-3.1-flash-image';
+    const lowId = id.toLowerCase();
+    const isImg = m.kind === 'image' || lowId === 'gemini-3.1-flash-image' || lowId === 'gemini-nano-banana-3' || lowId === 'nano-banana-3' || lowId === 'nano-banana';
     const lbl = modelLabelOf(m.label, id);
     const qg = m.quotaGroup || (famKey === 'gemini' ? 'gemini' : (famKey === 'claude' || famKey === 'gpt') ? '3p' : '');
     const tip = lbl + ' (' + (isImg ? '生图接口 /v1/images/*, /v1/chat/completions, /v1beta' : f.label) + (qg === '3p' ? ' · 3P 池' : qg === 'gemini' ? ' · Gemini 池' : '') + ')';

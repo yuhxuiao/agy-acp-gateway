@@ -34,7 +34,7 @@ func TestGeminiModelsListGetAndPagination(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&listPayload); err != nil {
 		t.Fatalf("decode models failed: %v", err)
 	}
-	wantModels := len(AgyModels) + 1 // 11 chat models + gemini-3.1-flash-image
+	wantModels := len(AgyModels) + 2 // chat models + gemini-nano-banana-3 + gemini-3.1-flash-image
 	if len(listPayload.Models) != wantModels {
 		t.Fatalf("expected %d canonical models (chat + image), got %d", wantModels, len(listPayload.Models))
 	}

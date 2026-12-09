@@ -1408,7 +1408,7 @@ func HandleAccountsAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		availModels = append(availModels, map[string]any{
 			"id":     imageGenServedModel,
-			"label":  "Gemini 3.1 Flash Image",
+			"label":  "Nano Banana 3 / Gemini 3.1 Flash Image",
 			"family": "gemini",
 			"kind":   "image",
 		})

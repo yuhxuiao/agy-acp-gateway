@@ -659,10 +659,49 @@ func PriceUsageAt(m *ModelInfo, tsSec int64, inTok, crTok, outTok, thTok, cwTok 
 }
 
 // ImageGenModelID is the OpenAI-compatible served model ID exposed via `/v1/models` and `/v1/images/*`.
+// ImageGenNanoBanana3ModelID is the public Nano Banana 3 alias sharing the same backend image generator and ACL key.
 const (
-	ImageGenModelID    = "gemini-3.1-flash-image"
-	ImageGenModelLabel = "Gemini 3.1 Flash Image"
+	ImageGenModelID            = "gemini-3.1-flash-image"
+	ImageGenModelLabel         = "Gemini 3.1 Flash Image"
+	ImageGenNanoBanana3ModelID = "gemini-nano-banana-3"
+	ImageGenNanoBanana3Label   = "Gemini Nano Banana 3"
 )
+
+func normalizeImageGenModelAlias(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	return strings.TrimPrefix(low, "models/")
+}
+
+func isNanoBanana3Alias(clean string) bool {
+	switch clean {
+	case ImageGenNanoBanana3ModelID,
+		ImageGenNanoBanana3ModelID + "-preview",
+		"nano-banana-3",
+		"nano-banana-3-preview",
+		"nano-banana":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsImageGenModelID reports whether raw identifies any supported image-generation model ID or alias.
+func IsImageGenModelID(raw string) bool {
+	clean := normalizeImageGenModelAlias(raw)
+	if isNanoBanana3Alias(clean) {
+		return true
+	}
+	return clean == ImageGenModelID || clean == ImageGenModelID+"-preview"
+}
+
+// ResolveImageGenResponseModel maps a requested image-generation model/alias to the public served model ID.
+func ResolveImageGenResponseModel(raw string) string {
+	clean := normalizeImageGenModelAlias(raw)
+	if isNanoBanana3Alias(clean) {
+		return ImageGenNanoBanana3ModelID
+	}
+	return ImageGenModelID
+}
 
 // ListModelsForAPI renders `/v1/models` items.
 func ListModelsForAPI() []map[string]any {
@@ -699,16 +738,28 @@ func ListModelsForAPI() []map[string]any {
 			}
 		}
 	}
-	out = append(out, map[string]any{
-		"id":               ImageGenModelID,
-		"object":           "model",
-		"display_name":     ImageGenModelLabel,
-		"context_window":   32768,
-		"max_input_tokens": 32768,
-		"max_tokens":       65536,
-		"owned_by":         "gemini",
-		"kind":             "image",
-	})
+	out = append(out,
+		map[string]any{
+			"id":               ImageGenNanoBanana3ModelID,
+			"object":           "model",
+			"display_name":     ImageGenNanoBanana3Label,
+			"context_window":   32768,
+			"max_input_tokens": 32768,
+			"max_tokens":       65536,
+			"owned_by":         "gemini",
+			"kind":             "image",
+		},
+		map[string]any{
+			"id":               ImageGenModelID,
+			"object":           "model",
+			"display_name":     ImageGenModelLabel,
+			"context_window":   32768,
+			"max_input_tokens": 32768,
+			"max_tokens":       65536,
+			"owned_by":         "gemini",
+			"kind":             "image",
+		},
+	)
 	return out
 }
 
@@ -733,16 +784,22 @@ func BuildGeminiModelResource(id, label string, m *ModelInfo) map[string]any {
 
 // BuildGeminiImageModelResource formats a `/v1beta/models/*` discovery object for the image generation model.
 func BuildGeminiImageModelResource(id string) map[string]any {
-	cleanID := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(id)), "models/")
+	cleanID := normalizeImageGenModelAlias(id)
+	baseID := ImageGenModelID
+	label := ImageGenModelLabel
+	if ResolveImageGenResponseModel(id) == ImageGenNanoBanana3ModelID {
+		baseID = ImageGenNanoBanana3ModelID
+		label = ImageGenNanoBanana3Label
+	}
 	if cleanID == "" {
-		cleanID = ImageGenModelID
+		cleanID = baseID
 	}
 	return map[string]any{
 		"name":                       "models/" + cleanID,
-		"baseModelId":                ImageGenModelID,
+		"baseModelId":                baseID,
 		"version":                    "001",
-		"displayName":                ImageGenModelLabel,
-		"description":                ImageGenModelLabel + " via Antigravity ACP Gateway",
+		"displayName":                label,
+		"description":                label + " via Antigravity ACP Gateway",
 		"inputTokenLimit":            32768,
 		"outputTokenLimit":           65536,
 		"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"},
@@ -769,6 +826,9 @@ func ListGeminiModelsForAPI() []map[string]any {
 			}
 		}
 	}
-	out = append(out, BuildGeminiImageModelResource(ImageGenModelID))
+	out = append(out,
+		BuildGeminiImageModelResource(ImageGenNanoBanana3ModelID),
+		BuildGeminiImageModelResource(ImageGenModelID),
+	)
 	return out
 }
