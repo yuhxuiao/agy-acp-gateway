@@ -52,12 +52,12 @@ const (
 )
 
 var (
-	monitorTripResetRe      = regexp.MustCompile(`reset after (?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
-	markerLiteFinished      = []byte("Monitor sir_flash_lite FINISHED")
-	markerSevereFinished    = []byte("Monitor severe_internal_risks_agy FINISHED")
-	markerSevereCallingLLM  = []byte("LLM Monitor severe_internal_risks_agy: Calling LLM")
-	markerResExhausted      = []byte("ResourceExhausted")
-	markerResExhaustedUpper = []byte("RESOURCE_EXHAUSTED")
+	monitorTripResetRe       = regexp.MustCompile(`reset after (?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?(?:(\d+(?:\.\d+)?)s)?`)
+	markerLiteFinished       = []byte("Monitor sir_flash_lite FINISHED")
+	markerSevereFinished     = []byte("Monitor severe_internal_risks_agy FINISHED")
+	markerSevereCallingLLM   = []byte("LLM Monitor severe_internal_risks_agy: Calling LLM")
+	markerResExhausted       = []byte("ResourceExhausted")
+	markerResExhaustedUpper  = []byte("RESOURCE_EXHAUSTED")
 	markerLiteFailedTag      = []byte(`reason="Failed:`)
 	markerLiteReasonEmpty    = []byte(`reason=""`)
 	markerLiteTriggeredTrue  = []byte("triggered=true")
