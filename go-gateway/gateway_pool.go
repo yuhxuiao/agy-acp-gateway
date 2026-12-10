@@ -4607,6 +4607,35 @@ func precomputedToolsCatalogMatchesBody(tc PrecomputedToolsCatalog, rawTools any
 	return true
 }
 
+func (gs *GatewayServer) tryDrainAndStopEngineForBinarySwitch(eng acp.Engine) bool {
+	if gs == nil || eng == nil || !acpBinarySwitchPendingOn(eng) {
+		return false
+	}
+	gs.prepareBinarySwitch()
+	gs.workerAdmitMu.Lock()
+	canStop := acpBinarySwitchPendingOn(eng) &&
+		promptsInFlightCount() == 0 &&
+		eng.IsAlive() &&
+		!eng.IsBooting() &&
+		gs.countTotalLiveWorkers() == 0 &&
+		!gs.hasBusyOrSpawningSessions()
+	if canStop {
+		if se, ok := eng.(*SharedAcpEngine); ok && se != nil {
+			canStop = !se.hasPendingRPCs() && !se.hasSessionListeners()
+		}
+	}
+	if canStop {
+		gs.engineIdleSinceNs.Store(0)
+		eng.StopEngine()
+	}
+	gs.workerAdmitMu.Unlock()
+	if canStop {
+		LogEvent("ACP_BINARY_SWITCHED", "Stopped the engine for a new agy binary; the next request starts it", eng.BinaryInfo())
+		publishEngineInfo()
+	}
+	return canStop
+}
+
 func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]any, messages []map[string]any, onDelta func(DeltaChunk)) (outRes TurnResult, outErr error) {
 	recordMonitorTripActivity("")
 	defer recordMonitorTripActivity("")
@@ -4661,8 +4690,138 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 			}
 		}
 	}()
-	if mediaAttachments := collectCanonicalMediaRelayAttachments(messages); len(mediaAttachments) > 0 {
-		return gs.RunMediaRelayTurn(ctx, r, body, messages, sysText, sel, mediaAttachments, onDelta)
+	if allAttachments := collectCanonicalMediaRelayAttachments(messages); len(allAttachments) > 0 {
+		latestAttachments := collectLatestTurnMediaRelayAttachments(messages)
+		latestMediaBytes := 0
+		latestExceedsSingle20MiB := false
+		maxSingleLatestMediaBytes := 0
+		for _, att := range latestAttachments {
+			n := att.decodedBytes
+			if n <= 0 && len(att.rawBytes) > 0 {
+				n = len(att.rawBytes)
+			}
+			if n > maxSingleLatestMediaBytes {
+				maxSingleLatestMediaBytes = n
+			}
+			if n > nativeAcpMaxSingleMediaBytes {
+				latestExceedsSingle20MiB = true
+			}
+			latestMediaBytes += n
+		}
+		latestImgBytes := 0
+		startIdx := latestTurnStartIndex(messages)
+		for i := startIdx; i < len(messages); i++ {
+			_, b := countMessageImagesAndBytes(messages[i])
+			latestImgBytes += b
+		}
+		latestCombinedBytes := latestImgBytes + latestMediaBytes
+		latestCombinedOver30MiB := len(latestAttachments) > 0 && latestCombinedBytes > nativeAcpMaxPromptMediaBytes
+		latestFitsNative := !latestExceedsSingle20MiB && !latestCombinedOver30MiB
+
+		hasTools := len(toolsCatalog) > 0 || requestHasClientToolsForMediaWithContext(ctx, body, messages)
+		isGemini := isGeminiModelInfo(sel.Model)
+		nativeEnabled := isGemini && effectiveNativeAcpMultimodalEnabled()
+
+		probeNativeSupported := func() (bool, error) {
+			eng := gs.engine()
+			if eng == nil {
+				return false, nil
+			}
+			gs.tryDrainAndStopEngineForBinarySwitch(eng)
+			if bootErr := eng.EnsureStarted(); bootErr != nil {
+				return false, bootErr
+			}
+			return eng.Capabilities().SupportsNativeMultimodal(), nil
+		}
+
+		totalAllBytes := 0
+		allPDF := true
+		for _, att := range allAttachments {
+			n := att.decodedBytes
+			if n <= 0 && len(att.rawBytes) > 0 {
+				n = len(att.rawBytes)
+			}
+			totalAllBytes += n
+			if normalizeMimeBase(att.mimeType) != "application/pdf" {
+				allPDF = false
+			}
+		}
+
+		if latestCombinedOver30MiB && !latestExceedsSingle20MiB {
+			nativeSupported := false
+			if nativeEnabled {
+				var bootErr error
+				nativeSupported, bootErr = probeNativeSupported()
+				if bootErr != nil {
+					return TurnResult{}, bootErr
+				}
+			}
+			wsMediaCanAccept := !hasTools && effectiveMediaRelayEnabled() && isGemini &&
+				(effectiveMediaRelayMaxBytes() <= 0 || totalAllBytes <= effectiveMediaRelayMaxBytes())
+			if nativeSupported || !wsMediaCanAccept {
+				return TurnResult{}, newMMError(http.StatusRequestEntityTooLarge, "messages",
+					fmt.Sprintf("latest turn combined media and images (%d bytes) exceed %d byte prompt limit", latestCombinedBytes, nativeAcpMaxPromptMediaBytes))
+			}
+		}
+		if latestExceedsSingle20MiB && (!effectiveMediaRelayEnabled() || hasTools || !isGemini) {
+			return TurnResult{}, newMMError(http.StatusRequestEntityTooLarge, "messages",
+				fmt.Sprintf("media attachment (%d bytes) exceeds %d byte native single-item limit", maxSingleLatestMediaBytes, nativeAcpMaxSingleMediaBytes))
+		}
+
+		canUseNative := false
+		if nativeEnabled && latestFitsNative {
+			var bootErr error
+			canUseNative, bootErr = probeNativeSupported()
+			if bootErr != nil {
+				return TurnResult{}, bootErr
+			}
+		}
+
+		if canUseNative {
+			mimes := make([]string, 0, len(latestAttachments))
+			for _, att := range latestAttachments {
+				mimes = append(mimes, att.mimeType)
+			}
+			LogEvent("NATIVE_MULTIMODAL_USED", "Dispatching Gemini multimodal request via native ACP prompt blocks", map[string]any{
+				"count":      len(latestAttachments),
+				"totalBytes": latestMediaBytes,
+				"mimes":      mimes,
+				"hasTools":   hasTools,
+				"model":      modelID,
+			})
+		} else {
+			if !hasTools && effectiveMediaRelayEnabled() && isGemini {
+				if maxFiles := effectiveMediaRelayMaxFiles(); maxFiles > 0 && len(allAttachments) > maxFiles {
+					return TurnResult{}, newMMError(http.StatusBadRequest, "messages",
+						fmt.Sprintf("media attachment count (%d) exceeds limit of %d files", len(allAttachments), maxFiles))
+				}
+				if maxBytes := effectiveMediaRelayMaxBytes(); maxBytes > 0 && totalAllBytes > maxBytes {
+					return TurnResult{}, newMMError(http.StatusRequestEntityTooLarge, "messages",
+						fmt.Sprintf("total media attachments size (%d bytes) exceeds %d byte limit", totalAllBytes, maxBytes))
+				}
+				return gs.RunMediaRelayTurn(ctx, r, body, messages, sysText, sel, allAttachments, onDelta)
+			}
+			if allPDF {
+				if maxBytes := effectiveMediaRelayMaxBytes(); maxBytes > 0 && totalAllBytes > maxBytes {
+					return TurnResult{}, newMMError(http.StatusRequestEntityTooLarge, "messages",
+						fmt.Sprintf("total PDF attachment size (%d bytes) exceeds %d byte limit", totalAllBytes, maxBytes))
+				}
+				if effectivePdfTextFastpathEnabled() {
+					replacedMsgs, repErr := replaceCanonicalMediaRelayPDFsWithText(messages)
+					if repErr != nil {
+						return TurnResult{}, repErr
+					}
+					messages = replacedMsgs
+					cwd = extractCwdFromSystem(sysText, messages)
+				} else {
+					return TurnResult{}, newMMError(http.StatusBadRequest, "messages",
+						"native multimodal PDF requires agy 1.5.27+ with promptCapabilities.audio & embeddedContext (or AGY_MEDIA_RELAY=1 without client tools)")
+				}
+			} else {
+				return TurnResult{}, newMMError(http.StatusBadRequest, "messages",
+					"native multimodal audio/video/PDF requires agy 1.5.27+ with promptCapabilities.audio & embeddedContext (or AGY_MEDIA_RELAY=1 without client tools)")
+			}
+		}
 	}
 	compactionHdr := ""
 	compactedHdr := ""

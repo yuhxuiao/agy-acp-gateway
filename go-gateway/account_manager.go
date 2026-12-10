@@ -7405,7 +7405,10 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 	}
 
 	var releaseMediaSlot func()
-	if !isNonUpstream && !isImageGen && modelID != imageGenServedModel && !hasTools && hints.needsMediaRelay && effectiveMediaRelayEnabled() && isGeminiModelID(modelID) {
+	skipRelayLimiterForNative := isObservedNativeMultimodalConfirmed() &&
+		effectiveNativeAcpMultimodalEnabled() &&
+		(effectiveMediaRelayMaxBytes() <= nativeAcpMaxSingleMediaBytes || len(rawBody) <= 27*1024*1024)
+	if !isNonUpstream && !isImageGen && modelID != imageGenServedModel && !hasTools && hints.needsMediaRelay && effectiveMediaRelayEnabled() && isGeminiModelID(modelID) && !skipRelayLimiterForNative {
 		rel, semErr := acquireGlobalMediaRelaySlot(r.Context())
 		if semErr != nil {
 			w.Header().Set("Retry-After", "5")
@@ -7686,6 +7689,7 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 			return r, w, noop, true
 		}
 
+		preProxyBin := currentResolvedAgyBin()
 		resp, rtErr := tr.RoundTrip(outReq)
 		if rtErr != nil {
 			redacted := gwcfg.RedactSecretsInString(rtErr.Error())
@@ -7718,6 +7722,11 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 
 		if occ, okOcc := parseSlotUsageHeader(resp.Header.Get(internalSlotUsageHeader)); okOcc {
 			am.RecordLocalSlotHint(acc.ID, occ, false, time.Now())
+		}
+		if mmHdr := strings.TrimSpace(resp.Header.Get(internalNativeMultimodalHeader)); mmHdr == "1" || mmHdr == "0" {
+			if preProxyBin != "" && preProxyBin == currentResolvedAgyBin() {
+				recordObservedNativeMultimodal(preProxyBin, mmHdr == "1")
+			}
 		}
 
 		if resp.StatusCode >= 400 {

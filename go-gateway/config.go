@@ -97,6 +97,8 @@ var (
 	MaxPromptImageBytes            = bootSnap.MaxPromptImageBytes
 	MaxTextFileBytes               = bootSnap.MaxTextFileBytes
 	FetchRemoteImages              = bootSnap.FetchRemoteImages
+	NativeAcpMultimodalEnabled     = bootSnap.NativeAcpMultimodalEnabled
+	nativeAcpMultimodalEnabledBoot = bootSnap.NativeAcpMultimodalEnabled
 	MediaRelayEnabled              = bootSnap.MediaRelayEnabled
 	mediaRelayEnabledBoot          = bootSnap.MediaRelayEnabled
 	MediaRelayMaxBytes             = bootSnap.MediaRelayMaxBytes
@@ -610,6 +612,8 @@ func initConfig() {
 	MaxPromptImageBytes = s.MaxPromptImageBytes
 	MaxTextFileBytes = s.MaxTextFileBytes
 	FetchRemoteImages = s.FetchRemoteImages
+	NativeAcpMultimodalEnabled = s.NativeAcpMultimodalEnabled
+	nativeAcpMultimodalEnabledBoot = s.NativeAcpMultimodalEnabled
 	MediaRelayEnabled = s.MediaRelayEnabled
 	mediaRelayEnabledBoot = s.MediaRelayEnabled
 	MediaRelayMaxBytes = s.MediaRelayMaxBytes
@@ -654,6 +658,14 @@ func recordAcpLine(direction string, raw []byte) {
 					if bm, okM := b.(map[string]any); okM {
 						if t, okT := bm["text"].(string); okT && len(t) > 200 {
 							bm["text"] = truncateRunes(t, 200) + "...[truncated]"
+						}
+						if d, okD := bm["data"].(string); okD && len(d) > 200 {
+							bm["data"] = truncateRunes(d, 200) + "...[truncated]"
+						}
+						if res, okR := bm["resource"].(map[string]any); okR {
+							if blob, okB := res["blob"].(string); okB && len(blob) > 200 {
+								res["blob"] = truncateRunes(blob, 200) + "...[truncated]"
+							}
 						}
 					}
 				}

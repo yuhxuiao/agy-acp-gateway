@@ -13,9 +13,22 @@ func parseAcpCapabilities(raw []byte) (acpCapabilities, error) {
 }
 
 func (e *SharedAcpEngine) capabilities() acpCapabilities {
+	if e == nil {
+		return acpCapabilities{}
+	}
 	e.capsMu.RLock()
 	defer e.capsMu.RUnlock()
 	return e.caps
+}
+
+// CapabilitiesReady returns the initialized engine capabilities and whether initialize has completed.
+func (e *SharedAcpEngine) CapabilitiesReady() (acp.Capabilities, bool) {
+	if e == nil {
+		return acp.Capabilities{}, false
+	}
+	e.capsMu.RLock()
+	defer e.capsMu.RUnlock()
+	return e.caps, e.capsReady
 }
 
 // Capabilities implements acp.Engine.

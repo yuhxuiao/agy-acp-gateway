@@ -114,6 +114,12 @@ func classifyUpstreamError(err error) (statusCode int, errType string, retryAfte
 	if isUpstreamPolicyOrSafetyBlock(safeMsg, true) {
 		return http.StatusBadRequest, "invalid_request_error", false, safeMsg
 	}
+	if rpcCode, rpcMsg, isRPC := parseAcpRPCError(err); isRPC && rpcCode == -32602 {
+		if isMediaOrPayloadSizeErrorText(strings.ToLower(rpcMsg)) {
+			return http.StatusRequestEntityTooLarge, "invalid_request_error", false, safeMsg
+		}
+		return http.StatusBadRequest, "invalid_request_error", false, safeMsg
+	}
 	low := strings.ToLower(safeMsg)
 	hasRateLimitMarker := strings.Contains(low, "429") || strings.Contains(low, "rate limit") ||
 		strings.Contains(low, "rate_limit") || strings.Contains(low, "quota") || strings.Contains(low, "resource_exhausted")
@@ -137,6 +143,21 @@ func classifyUpstreamError(err error) (statusCode int, errType string, retryAfte
 		return http.StatusServiceUnavailable, "api_error", true, safeMsg
 	}
 	return http.StatusInternalServerError, "api_error", false, safeMsg
+}
+
+func isMediaOrPayloadSizeErrorText(low string) bool {
+	return strings.Contains(low, "too large") ||
+		strings.Contains(low, "payload size") ||
+		strings.Contains(low, "exceeds maximum") ||
+		strings.Contains(low, "exceeds limit") ||
+		strings.Contains(low, "max size") ||
+		strings.Contains(low, "size limit") ||
+		strings.Contains(low, "file size") ||
+		strings.Contains(low, "media size") ||
+		strings.Contains(low, "entity too large") ||
+		strings.Contains(low, "request_too_large") ||
+		strings.Contains(low, "status 413") ||
+		strings.Contains(low, "code 413")
 }
 
 func toInt(v any) (int, bool) {
@@ -1803,6 +1824,12 @@ func formatSingleMessageTextWithHibernatedMeta(m map[string]any, notes []string,
 				continue
 			case "media_relay":
 				if isCanonicalMediaRelayBlock(b) {
+					if notes != nil {
+						if note := nextHistoryNote(b); note != "" {
+							parts = append(parts, note)
+						}
+						continue
+					}
 					fname, _ := b["filename"].(string)
 					mimeStr, _ := b["mimeType"].(string)
 					if fname == "" {
@@ -1990,6 +2017,10 @@ func extractToolResultsFromMessages(messages []map[string]any) []ToolResultInput
 			})
 		case "thinking", "redacted_thinking", "tool_use":
 			return
+		case "media_relay":
+			if isCanonicalMediaRelayBlock(b) {
+				return
+			}
 		case "text", "input_text", "output_text":
 			if t, _ := b["text"].(string); strings.TrimSpace(stripRedundantSystemReminders(t)) != "" {
 				extraTexts = append(extraTexts, t)

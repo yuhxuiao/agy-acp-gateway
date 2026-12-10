@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -942,6 +943,7 @@ func main() {
 				continue
 			}
 
+			nativeMM := os.Getenv("FAKE_ACP_NATIVE_MULTIMODAL") == "1"
 			send(rpcMsg{
 				JSONRPC: "2.0",
 				ID:      msg.ID,
@@ -956,6 +958,11 @@ func main() {
 							"list":   map[string]any{},
 						},
 						"mcpCapabilities": map[string]any{"http": true},
+						"promptCapabilities": map[string]any{
+							"image":           true,
+							"audio":           nativeMM,
+							"embeddedContext": nativeMM,
+						},
 					},
 				},
 			})
@@ -1111,6 +1118,20 @@ func main() {
 			var promptImages int
 			var promptImageMimes []string
 			var promptResourceLinks []fakeResourceLink
+			var promptNativeMarkers []string
+			decodeFakeB64Len := func(raw string) int {
+				if raw == "" {
+					return 0
+				}
+				dec, err := base64.StdEncoding.DecodeString(raw)
+				if err != nil && !strings.ContainsRune(raw, '=') {
+					dec, err = base64.RawStdEncoding.DecodeString(raw)
+				}
+				if err != nil {
+					return -1
+				}
+				return len(dec)
+			}
 			if blocks, ok := params["prompt"].([]any); ok {
 				for _, b := range blocks {
 					if bm, ok := b.(map[string]any); ok {
@@ -1124,6 +1145,19 @@ func main() {
 								mm, _ := bm["mimeType"].(string)
 								promptImageMimes = append(promptImageMimes, mm)
 							}
+						} else if bt == "audio" {
+							if d, _ := bm["data"].(string); d != "" {
+								mm, _ := bm["mimeType"].(string)
+								promptNativeMarkers = append(promptNativeMarkers, fmt.Sprintf("NATIVE_AUDIO:%s:%d", mm, decodeFakeB64Len(d)))
+							}
+						} else if bt == "resource" {
+							if res, okR := bm["resource"].(map[string]any); okR {
+								if blob, _ := res["blob"].(string); blob != "" {
+									u, _ := res["uri"].(string)
+									mm, _ := res["mimeType"].(string)
+									promptNativeMarkers = append(promptNativeMarkers, fmt.Sprintf("NATIVE_RESOURCE:%s:%s:%d", u, mm, decodeFakeB64Len(blob)))
+								}
+							}
 						} else if bt == "resource_link" {
 							u, _ := bm["uri"].(string)
 							n, _ := bm["name"].(string)
@@ -1136,13 +1170,29 @@ func main() {
 				}
 			}
 
-			go func(reqID any, sess *sessionInfo, txt string, tNum int, cCh chan struct{}, pImgCnt int, pImgMimes []string, pLinks []fakeResourceLink) {
+			go func(reqID any, sess *sessionInfo, txt string, tNum int, cCh chan struct{}, pImgCnt int, pImgMimes []string, pLinks []fakeResourceLink, pNativeMarkers []string) {
 				if parseSpawnAgentName(os.Args[1:]) == "ws-imagegen" || strings.Contains(txt, "[FAKE_IMAGEGEN") {
 					handleFakeImageGen(reqID, sess, txt, tNum, cCh)
 					return
 				}
 				if parseSpawnAgentName(os.Args[1:]) == "ws-media" || parseSpawnAppDataDir(os.Args[1:]) == "antigravity-cli-media" {
 					handleFakeMediaRelay(reqID, sess, txt, pLinks, pImgCnt, tNum, cCh)
+					return
+				}
+				if strings.Contains(txt, "[FAKE_RPC_32602_LARGE]") {
+					send(rpcMsg{
+						JSONRPC: "2.0",
+						ID:      reqID,
+						Error:   map[string]any{"code": -32602, "message": "Invalid params: media payload too large exceeds size limit"},
+					})
+					return
+				}
+				if strings.Contains(txt, "[FAKE_RPC_32602]") {
+					send(rpcMsg{
+						JSONRPC: "2.0",
+						ID:      reqID,
+						Error:   map[string]any{"code": -32602, "message": "Invalid params: unsupported media parameter"},
+					})
 					return
 				}
 				if strings.Contains(txt, "[FAKE_RPC_ERROR]") {
@@ -1294,8 +1344,11 @@ func main() {
 					return
 				}
 				if strings.Contains(txt, "[FAKE_TOOL_CALL_IMAGE_VERIFY]") {
-					if pImgCnt > 0 {
+					if pImgCnt > 0 || len(pNativeMarkers) > 0 {
 						reply := fmt.Sprintf("ACP_PROMPT_IMAGES=%d mimes=%s sid=%s", pImgCnt, strings.Join(pImgMimes, ","), sess.ID)
+						if len(pNativeMarkers) > 0 {
+							reply += " " + strings.Join(pNativeMarkers, " ") + fmt.Sprintf(" native_media=%d", len(pNativeMarkers))
+						}
 						sendUpdate(sess.ID, map[string]any{
 							"sessionUpdate": "agent_message_chunk",
 							"content":       map[string]any{"type": "text", "text": reply},
@@ -2046,6 +2099,12 @@ func main() {
 				if strings.Contains(txt, "[ECHO_PROMPT_IMAGES]") {
 					reply += fmt.Sprintf(" prompt_images=%d mimes=%s", pImgCnt, strings.Join(pImgMimes, ","))
 				}
+				if len(pNativeMarkers) > 0 {
+					reply += " " + strings.Join(pNativeMarkers, " ")
+				}
+				if strings.Contains(txt, "[ECHO_NATIVE_MEDIA]") {
+					reply += fmt.Sprintf(" native_media=%d", len(pNativeMarkers))
+				}
 				if strings.Contains(txt, "[ECHO_RELAY_META]") {
 					sessMu.Lock()
 					rc, rf := sess.ResumeCount, sess.RelayFollows
@@ -2080,7 +2139,7 @@ func main() {
 						"usage":      usageMap,
 					},
 				})
-			}(msg.ID, s, promptText, turnNum, cancelCh, promptImages, promptImageMimes, promptResourceLinks)
+			}(msg.ID, s, promptText, turnNum, cancelCh, promptImages, promptImageMimes, promptResourceLinks, promptNativeMarkers)
 		}
 	}
 }

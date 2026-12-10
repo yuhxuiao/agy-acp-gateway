@@ -1169,10 +1169,11 @@ func (am *AccountManager) triggerAsyncAuthReprobe(accountID string) {
 		return
 	}
 	peer := gwcfg.DashboardPeerConfig{
-		ID:      acc.ID,
-		Label:   acc.Label,
-		BaseURL: fmt.Sprintf("http://127.0.0.1:%d", dashPort),
-		APIKey:  am.childLoopbackKey,
+		ID:         acc.ID,
+		Label:      acc.Label,
+		BaseURL:    fmt.Sprintf("http://127.0.0.1:%d", dashPort),
+		APIKey:     am.childLoopbackKey,
+		LocalChild: true,
 	}
 	fallbackKey := am.childLoopbackCredential()
 	go func() {
@@ -3638,12 +3639,13 @@ const (
 	internalSlotUsageHeader         = "X-Agy-Slot-Usage"
 	internalSlotUsageFinalHeader    = "X-Agy-Slot-Usage-Final"
 	internalWafPrompt429FinalHeader = "X-Agy-Waf-Prompt-429-Final"
+	internalNativeMultimodalHeader  = "X-Agy-Internal-Native-MM"
 	localSlotBusyHintTTL            = 3 * time.Second
 	localSlotUsageHintTTL           = 5 * time.Second
 )
 
 var staticSkipProxyHeaders = func() map[string]bool {
-	m := make(map[string]bool, len(hopByHopProxyHeaders)+6)
+	m := make(map[string]bool, len(hopByHopProxyHeaders)+7)
 	for _, h := range hopByHopProxyHeaders {
 		m[http.CanonicalHeaderKey(h)] = true
 	}
@@ -3653,6 +3655,7 @@ var staticSkipProxyHeaders = func() map[string]bool {
 	m[http.CanonicalHeaderKey(internalSlotUsageFinalHeader)] = true
 	m[http.CanonicalHeaderKey(internalWafPrompt429Header)] = true
 	m[http.CanonicalHeaderKey(internalWafPrompt429FinalHeader)] = true
+	m[http.CanonicalHeaderKey(internalNativeMultimodalHeader)] = true
 	return m
 }()
 

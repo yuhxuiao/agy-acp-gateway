@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"path"
 	"strings"
 	"sync"
 	"syscall"
@@ -325,15 +326,134 @@ type resolvedMediaSlot struct {
 func collectMessageMediaMeta(msgIdx int, m map[string]any) []mediaItemMeta {
 	var out []mediaItemMeta
 	seq := 0
-	walkMessageMediaBlocks(m, func(b map[string]any, _ bool) {
+	walkMessageMediaBlocks(m, func(b map[string]any, inTR bool) {
 		bType, _ := b["type"].(string)
 		switch bType {
 		case "image", "image_ref", "image_url", "input_image":
 			out = append(out, mediaItemMeta{msgIdx: msgIdx, seq: seq, block: b})
 			seq++
+		case "media_relay":
+			if !inTR && isCanonicalMediaRelayBlock(b) {
+				out = append(out, mediaItemMeta{msgIdx: msgIdx, seq: seq, block: b})
+				seq++
+			}
 		}
 	})
 	return out
+}
+
+func sanitizeNativeMediaFilename(fname, mime string) string {
+	ext := mediaExtForMime(mime)
+	base := strings.TrimSpace(fname)
+	base = strings.ReplaceAll(base, "\\", "/")
+	if base != "" {
+		base = path.Base(base)
+	}
+	if base == "" || base == "." || base == ".." || base == "/" {
+		base = "attachment"
+	}
+	var b strings.Builder
+	b.Grow(len(base))
+	for _, r := range base {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	safe := strings.TrimLeft(b.String(), "._-")
+	if safe == "" {
+		safe = "attachment"
+	}
+	lowerSafe := strings.ToLower(safe)
+	lowerExt := strings.ToLower(ext)
+	var stem string
+	if strings.HasSuffix(lowerSafe, lowerExt) {
+		stem = safe[:len(safe)-len(ext)]
+	} else {
+		stem = strings.TrimRight(safe, ".")
+	}
+	stem = strings.TrimRight(stem, "._-")
+	if stem == "" {
+		stem = "attachment"
+	}
+	maxStem := 64 - len(ext)
+	if maxStem < 1 {
+		maxStem = 1
+	}
+	if len(stem) > maxStem {
+		stem = stem[:maxStem]
+	}
+	return stem + ext
+}
+
+func resolveCanonicalMediaRelayToNativeACPBlock(b map[string]any, seq int, usedURIs map[string]bool) (acpBlock map[string]any, rawBytes int, err error) {
+	if !isCanonicalMediaRelayBlock(b) {
+		return nil, 0, newMMError(http.StatusBadRequest, "messages", "non-canonical media_relay block rejected")
+	}
+	mime := normalizeMimeBase(stringFromMap(b, "mimeType"))
+	dataStr, _ := b["data"].(string)
+	if dataStr == "" {
+		if raw, ok := b["rawBytes"].([]byte); ok && len(raw) > 0 {
+			dataStr = base64.StdEncoding.EncodeToString(raw)
+		}
+	}
+	if mime == "" || dataStr == "" {
+		return nil, 0, newMMError(http.StatusBadRequest, "messages", "canonical media_relay block missing mimeType or base64 data")
+	}
+	decBytes, okN := toInt(b["decodedBytes"])
+	if !okN || decBytes <= 0 {
+		_, decBytes = estimateBase64DecodedBytes(dataStr)
+	}
+	if decBytes > nativeAcpMaxSingleMediaBytes {
+		return nil, 0, newMMError(http.StatusRequestEntityTooLarge, "messages",
+			fmt.Sprintf("media attachment (%d bytes) exceeds %d byte native single-item limit", decBytes, nativeAcpMaxSingleMediaBytes))
+	}
+	if strings.HasPrefix(mime, "audio/") {
+		return map[string]any{
+			"type":     "audio",
+			"mimeType": mime,
+			"data":     dataStr,
+		}, decBytes, nil
+	}
+	if mime == "application/pdf" || strings.HasPrefix(mime, "video/") {
+		fname, _ := b["filename"].(string)
+		safeName := sanitizeNativeMediaFilename(fname, mime)
+		uri := fmt.Sprintf("file:///attachment-%d-%s", seq, safeName)
+		if usedURIs != nil {
+			if usedURIs[uri] {
+				for dup := 2; ; dup++ {
+					cand := fmt.Sprintf("file:///attachment-%d-%d-%s", seq, dup, safeName)
+					if !usedURIs[cand] {
+						uri = cand
+						break
+					}
+				}
+			}
+			usedURIs[uri] = true
+		}
+		return map[string]any{
+			"type": "resource",
+			"resource": map[string]any{
+				"uri":      uri,
+				"mimeType": mime,
+				"blob":     dataStr,
+			},
+		}, decBytes, nil
+	}
+	return nil, 0, newMMError(http.StatusBadRequest, "messages", fmt.Sprintf("unsupported native multimodal MIME type %q", mime))
+}
+
+func messageHasCanonicalMediaRelay(m map[string]any) bool {
+	found := false
+	walkMessageMediaBlocks(m, func(b map[string]any, inTR bool) {
+		if !inTR && isCanonicalMediaRelayBlock(b) {
+			if bt, _ := b["type"].(string); bt == "media_relay" {
+				found = true
+			}
+		}
+	})
+	return found
 }
 
 func resolveInlineOrRemoteBlock(ctx context.Context, fetcher *RemoteImageFetcher, b map[string]any, fieldPath string) (acpBlock map[string]any, rawBytes int, err error) {
@@ -478,6 +598,27 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 		notesByMsg = make(map[int][]string)
 		keptCount := 0
 		keptBytes := 0
+		effMaxBytes := maxBytes
+		hasNativeMedia := false
+		for _, m := range currentMsgs {
+			if messageHasCanonicalMediaRelay(m) {
+				hasNativeMedia = true
+				break
+			}
+		}
+		if !hasNativeMedia {
+			for _, m := range historyMsgs {
+				if messageHasCanonicalMediaRelay(m) {
+					hasNativeMedia = true
+					break
+				}
+			}
+		}
+		if hasNativeMedia && effMaxBytes > nativeAcpMaxPromptMediaBytes {
+			effMaxBytes = nativeAcpMaxPromptMediaBytes
+		}
+		mediaSeq := 0
+		usedURIs := make(map[string]bool)
 
 		// 1. Current turn is strictly enforced (no silent dropping; 400/413 on failure or overflow).
 		for mi, m := range currentMsgs {
@@ -486,12 +627,20 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 				if maxImgs > 0 && keptCount+1 > maxImgs {
 					return nil, nil, nil, newMMError(http.StatusBadRequest, "messages", fmt.Sprintf("current turn exceeds model limit of %d images", maxImgs))
 				}
-				acpBlk, bLen, rErr := resolveInlineOrRemoteBlock(ctx, fetcher, mm.block, "messages")
+				var acpBlk map[string]any
+				var bLen int
+				var rErr error
+				if isCanonicalMediaRelayBlock(mm.block) {
+					mediaSeq++
+					acpBlk, bLen, rErr = resolveCanonicalMediaRelayToNativeACPBlock(mm.block, mediaSeq, usedURIs)
+				} else {
+					acpBlk, bLen, rErr = resolveInlineOrRemoteBlock(ctx, fetcher, mm.block, "messages")
+				}
 				if rErr != nil {
 					return nil, nil, nil, rErr
 				}
-				if keptBytes+bLen > maxBytes {
-					return nil, nil, nil, newMMError(http.StatusRequestEntityTooLarge, "messages", fmt.Sprintf("current turn images (%d bytes) exceed %d byte prompt limit", keptBytes+bLen, maxBytes))
+				if keptBytes+bLen > effMaxBytes {
+					return nil, nil, nil, newMMError(http.StatusRequestEntityTooLarge, "messages", fmt.Sprintf("current turn media (%d bytes) exceeds %d byte prompt limit", keptBytes+bLen, effMaxBytes))
 				}
 				keptCount++
 				keptBytes += bLen
@@ -511,25 +660,42 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 			metas := collectMessageMediaMeta(i, historyMsgs[i])
 			slots := make([]resolvedMediaSlot, len(metas))
 			for j := len(metas) - 1; j >= 0; j-- {
-				if (maxImgs > 0 && keptCount >= maxImgs) || keptBytes >= maxBytes {
-					slots[j] = resolvedMediaSlot{historyMsg: "[Earlier image omitted due to prompt image budget]"}
+				isMediaRelay := isCanonicalMediaRelayBlock(metas[j].block)
+				omitMsg := "[Earlier image omitted due to prompt image budget]"
+				if isMediaRelay {
+					omitMsg = "[Earlier media omitted due to prompt media budget]"
+				}
+				if (maxImgs > 0 && keptCount >= maxImgs) || keptBytes >= effMaxBytes {
+					slots[j] = resolvedMediaSlot{historyMsg: omitMsg}
 					continue
 				}
-				acpBlk, bLen, rErr := resolveInlineOrRemoteBlock(ctx, fetcher, metas[j].block, fmt.Sprintf("messages[%d]", i))
+				var acpBlk map[string]any
+				var bLen int
+				var rErr error
+				if isMediaRelay {
+					mediaSeq++
+					acpBlk, bLen, rErr = resolveCanonicalMediaRelayToNativeACPBlock(metas[j].block, mediaSeq, usedURIs)
+				} else {
+					acpBlk, bLen, rErr = resolveInlineOrRemoteBlock(ctx, fetcher, metas[j].block, fmt.Sprintf("messages[%d]", i))
+				}
 				if rErr != nil {
 					if ctx.Err() != nil {
 						return nil, nil, nil, ctx.Err()
+					}
+					if isMediaRelay {
+						slots[j] = resolvedMediaSlot{historyMsg: omitMsg}
+						continue
 					}
 					// If an earlier remote image expired during rollover, keep the rollover alive with a note.
 					if metas[j].block["type"] == "image_ref" || metas[j].block["type"] == "image_url" || metas[j].block["type"] == "input_image" {
 						slots[j] = resolvedMediaSlot{historyMsg: "[Earlier remote image unavailable during rollover]"}
 						continue
 					}
-					slots[j] = resolvedMediaSlot{historyMsg: "[Earlier image omitted due to prompt image budget]"}
+					slots[j] = resolvedMediaSlot{historyMsg: omitMsg}
 					continue
 				}
-				if keptBytes+bLen > maxBytes {
-					slots[j] = resolvedMediaSlot{historyMsg: "[Earlier image omitted due to prompt image budget]"}
+				if keptBytes+bLen > effMaxBytes {
+					slots[j] = resolvedMediaSlot{historyMsg: omitMsg}
 					continue
 				}
 				keptCount++
@@ -539,7 +705,7 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 			msgSlots[i] = slots
 		}
 
-		// 3. Assign chronological [Image #k] anchors for kept historical images.
+		// 3. Assign chronological anchors for kept historical media.
 		anchorIdx := 0
 		for i := 0; i < len(historyMsgs); i++ {
 			for j := range msgSlots[i] {
@@ -551,11 +717,30 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 					if kb < 1 {
 						kb = 1
 					}
-					mimeStr, _ := sl.acpBlock["mimeType"].(string)
-					if mimeStr == "" {
-						mimeStr = "image"
+					blkType, _ := sl.acpBlock["type"].(string)
+					switch blkType {
+					case "audio":
+						mimeStr, _ := sl.acpBlock["mimeType"].(string)
+						if mimeStr == "" {
+							mimeStr = "audio"
+						}
+						sl.historyMsg = fmt.Sprintf("[Audio #%d (%s, ~%dKB)]", anchorIdx, mimeStr, kb)
+					case "resource":
+						mimeStr := ""
+						if res, ok := sl.acpBlock["resource"].(map[string]any); ok {
+							mimeStr, _ = res["mimeType"].(string)
+						}
+						if mimeStr == "" {
+							mimeStr = "media"
+						}
+						sl.historyMsg = fmt.Sprintf("[Media #%d (%s, ~%dKB)]", anchorIdx, mimeStr, kb)
+					default:
+						mimeStr, _ := sl.acpBlock["mimeType"].(string)
+						if mimeStr == "" {
+							mimeStr = "image"
+						}
+						sl.historyMsg = fmt.Sprintf("[Image #%d (%s, ~%dKB)]", anchorIdx, mimeStr, kb)
 					}
-					sl.historyMsg = fmt.Sprintf("[Image #%d (%s, ~%dKB)]", anchorIdx, mimeStr, kb)
 					histImgs = append(histImgs, sl.acpBlock)
 				}
 				if sl.historyMsg != "" {
@@ -755,7 +940,7 @@ func rolloverCurrentTurnStart(cleanAll []map[string]any) int {
 		}
 		prevIsTR := messageHasToolResult(prev)
 		prevImgs, _ := countMessageImagesAndBytes(prev)
-		if prevIsTR || prevImgs > 0 {
+		if prevIsTR || prevImgs > 0 || messageHasCanonicalMediaRelay(prev) {
 			curStart--
 			continue
 		}

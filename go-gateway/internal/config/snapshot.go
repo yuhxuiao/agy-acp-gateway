@@ -76,6 +76,7 @@ type Snapshot struct {
 	MaxPromptImageBytes          int
 	MaxTextFileBytes             int
 	FetchRemoteImages            bool
+	NativeAcpMultimodalEnabled   bool
 	MediaRelayEnabled            bool
 	MediaRelayMaxBytes           int
 	MediaRelayMaxFiles           int
@@ -151,10 +152,11 @@ type Snapshot struct {
 
 // DashboardPeerConfig describes a peer gateway instance aggregated into the primary dashboard.
 type DashboardPeerConfig struct {
-	ID      string
-	Label   string
-	BaseURL string
-	APIKey  string
+	ID         string
+	Label      string
+	BaseURL    string
+	APIKey     string
+	LocalChild bool
 }
 
 // ParseDashboardPeers parses AGY_DASHBOARD_PEERS entries formatted as
@@ -525,6 +527,7 @@ func LoadFromEnv() *Snapshot {
 		MaxPromptImageBytes:             EnvInt("AGY_MAX_PROMPT_IMAGE_BYTES", 32*1024*1024),
 		MaxTextFileBytes:                EnvInt("AGY_MAX_TEXT_FILE_BYTES", 2*1024*1024),
 		FetchRemoteImages:               EnvBool("AGY_FETCH_IMAGES", true),
+		NativeAcpMultimodalEnabled:      EnvBool("AGY_NATIVE_ACP_MULTIMODAL", true),
 		MediaRelayEnabled:               EnvBool("AGY_MEDIA_RELAY", false),
 		MediaRelayMaxBytes:              mediaRelayMaxBytes,
 		MediaRelayMaxFiles:              mediaRelayMaxFiles,

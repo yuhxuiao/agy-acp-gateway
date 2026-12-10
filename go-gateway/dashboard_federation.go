@@ -405,9 +405,10 @@ func getPeerQuotaFreshOrTrigger(accountID string, dashPort int, now time.Time) (
 	peerDashCacheMu.Unlock()
 	if shouldTrigger {
 		peer := gwcfg.DashboardPeerConfig{
-			ID:      accountID,
-			Label:   accountID,
-			BaseURL: baseURL,
+			ID:         accountID,
+			Label:      accountID,
+			BaseURL:    baseURL,
+			LocalChild: true,
 		}
 		fallbackKey := GlobalAccountManager.childLoopbackCredential()
 		go func(p gwcfg.DashboardPeerConfig, k string) {
@@ -514,6 +515,9 @@ func fetchPeerQuotaLite(peer gwcfg.DashboardPeerConfig, forceQuota bool, fallbac
 						peerQuotaLiteCache[cacheKey] = cachedPeerQuotaLite{fetchedAt: stamp, quota: q}
 					}
 					peerDashCacheMu.Unlock()
+					if !isChildAccountWorker() && peer.LocalChild && lite.RunningBin != "" && lite.NativeMultimodal != nil {
+						recordObservedNativeMultimodal(lite.RunningBin, *lite.NativeMultimodal)
+					}
 					if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() &&
 						strings.EqualFold(strings.TrimSpace(q.Status), "ok") && strings.TrimSpace(q.Error) == "" {
 						if updatedAt := parseQuotaUpdatedAt(q.UpdatedAt); !updatedAt.IsZero() {

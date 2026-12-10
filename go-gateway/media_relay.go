@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -26,10 +28,12 @@ import (
 )
 
 const (
-	mediaRelayDefaultMaxBytes = 20 * 1024 * 1024
-	mediaRelayCeilingMaxBytes = 25 * 1024 * 1024
-	mediaRelayDefaultMaxFiles = 3
-	mediaRelayCeilingMaxFiles = 5
+	mediaRelayDefaultMaxBytes    = 20 * 1024 * 1024
+	mediaRelayCeilingMaxBytes    = 25 * 1024 * 1024
+	mediaRelayDefaultMaxFiles    = 3
+	mediaRelayCeilingMaxFiles    = 5
+	nativeAcpMaxSingleMediaBytes = 20 * 1024 * 1024
+	nativeAcpMaxPromptMediaBytes = 30 * 1024 * 1024
 )
 
 var (
@@ -43,6 +47,72 @@ var (
 	mediaRelaySweepMu         sync.Mutex
 	mediaRelaySettingsJSON    = []byte("{\"toolPermission\":\"strict\"}\n")
 )
+
+func effectiveNativeAcpMultimodalEnabled() bool {
+	if NativeAcpMultimodalEnabled != nativeAcpMultimodalEnabledBoot {
+		return NativeAcpMultimodalEnabled
+	}
+	return gwcfg.Current().NativeAcpMultimodalEnabled
+}
+
+type observedNativeMMState struct {
+	resolvedBin string
+	supported   bool
+}
+
+var observedNativeMM atomic.Pointer[observedNativeMMState]
+
+func recordObservedNativeMultimodal(resolvedBin string, supported bool) {
+	cur := currentResolvedAgyBin()
+	bin := strings.TrimSpace(resolvedBin)
+	if cur == "" || bin == "" || bin != cur {
+		return
+	}
+	observedNativeMM.Store(&observedNativeMMState{
+		resolvedBin: bin,
+		supported:   supported,
+	})
+}
+
+func resetObservedNativeMultimodalForTest() {
+	observedNativeMM.Store(nil)
+}
+
+func isObservedNativeMultimodalConfirmed() bool {
+	cur := currentResolvedAgyBin()
+	if cur == "" {
+		return false
+	}
+	if GlobalEngine != nil {
+		if startedBin, _, alive := GlobalEngine.StartedBinaryAndHome(); alive && startedBin == cur {
+			if caps, ready := GlobalEngine.CapabilitiesReady(); ready {
+				return caps.SupportsNativeMultimodal()
+			}
+		}
+	}
+	if st := observedNativeMM.Load(); st != nil && st.resolvedBin == cur {
+		return st.supported
+	}
+	return false
+}
+
+func isObservedNativeMultimodalUnsupported() bool {
+	if !effectiveNativeAcpMultimodalEnabled() {
+		return true
+	}
+	cur := currentResolvedAgyBin()
+	if GlobalEngine != nil {
+		if startedBin, _, alive := GlobalEngine.StartedBinaryAndHome(); alive {
+			if caps, ready := GlobalEngine.CapabilitiesReady(); ready && (cur == "" || startedBin == cur) {
+				return !caps.SupportsNativeMultimodal()
+			}
+		}
+	}
+	if st := observedNativeMM.Load(); st != nil && cur != "" && st.resolvedBin == cur && !st.supported {
+		return true
+	}
+	return false
+}
 
 func effectiveMediaRelayEnabled() bool {
 	if MediaRelayEnabled != mediaRelayEnabledBoot {
@@ -338,18 +408,99 @@ func verifyMediaMagicBytes(mime string, raw []byte) bool {
 	}
 }
 
+type validatedMediaMeta struct {
+	mime         string
+	decodedBytes int
+	digest       string
+}
+
+type validatedMediaCacheEntry struct {
+	key  [32]byte
+	meta validatedMediaMeta
+	elem *list.Element
+}
+
+var (
+	validatedMediaCacheMu    sync.RWMutex
+	validatedMediaCache      = make(map[[32]byte]*validatedMediaCacheEntry)
+	validatedMediaCacheOrder = list.New()
+)
+
+const maxValidatedMediaCacheEntries = 512
+
+func mediaCacheKey(mime, cleanB64 string) [32]byte {
+	h := sha256.New()
+	_, _ = io.WriteString(h, mime)
+	_, _ = h.Write([]byte{0})
+	_, _ = io.WriteString(h, cleanB64)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func lookupValidatedHistoricalMedia(mime, cleanB64 string) (validatedMediaMeta, bool) {
+	if mime == "" || cleanB64 == "" {
+		return validatedMediaMeta{}, false
+	}
+	key := mediaCacheKey(mime, cleanB64)
+	validatedMediaCacheMu.RLock()
+	entry, ok := validatedMediaCache[key]
+	var meta validatedMediaMeta
+	if ok {
+		meta = entry.meta
+	}
+	validatedMediaCacheMu.RUnlock()
+	return meta, ok
+}
+
+func recordValidatedHistoricalMedia(mime, cleanB64 string, meta validatedMediaMeta) {
+	if mime == "" || cleanB64 == "" || meta.mime == "" || meta.decodedBytes <= 0 || meta.digest == "" {
+		return
+	}
+	key := mediaCacheKey(mime, cleanB64)
+	validatedMediaCacheMu.Lock()
+	defer validatedMediaCacheMu.Unlock()
+	if existing, ok := validatedMediaCache[key]; ok {
+		existing.meta = meta
+		if existing.elem != nil {
+			validatedMediaCacheOrder.MoveToBack(existing.elem)
+		}
+		return
+	}
+	entry := &validatedMediaCacheEntry{
+		key:  key,
+		meta: meta,
+	}
+	entry.elem = validatedMediaCacheOrder.PushBack(entry)
+	validatedMediaCache[key] = entry
+	for len(validatedMediaCache) > maxValidatedMediaCacheEntries {
+		front := validatedMediaCacheOrder.Front()
+		if front == nil {
+			break
+		}
+		ev := front.Value.(*validatedMediaCacheEntry)
+		validatedMediaCacheOrder.Remove(front)
+		ev.elem = nil
+		delete(validatedMediaCache, ev.key)
+	}
+}
+
 type mediaNormalizeContext struct {
-	modelSel            ModelSelection
-	isGemini            bool
-	hasClientTools      bool
-	mediaRelayEnabled   bool
-	pdfFastpathEnabled  bool
-	maxMediaBytes       int
-	maxMediaFiles       int
-	totalRelayFiles     int
-	totalRelayEstBytes  int
-	totalRelayRawBytes  int
-	totalPDFParsedBytes int
+	modelSel                ModelSelection
+	isGemini                bool
+	hasClientTools          bool
+	mediaRelayEnabled       bool
+	nativeMultimodalEnabled bool
+	pdfFastpathEnabled      bool
+	maxMediaBytes           int
+	maxMediaFiles           int
+	totalRelayFiles         int
+	totalRelayEstBytes      int
+	totalRelayRawBytes      int
+	latestTurnRelayFiles    int
+	latestTurnRelayEstBytes int
+	latestTurnRelayRawBytes int
+	totalPDFParsedBytes     int
 }
 
 // rawToolsHasClientTool reports whether rawTools contains at least one valid client tool
@@ -440,13 +591,14 @@ func newMediaNormalizeContextWithContext(ctx context.Context, body map[string]an
 	}
 	sel := ResolveRequestedModel(reqModel, body)
 	return &mediaNormalizeContext{
-		modelSel:           sel,
-		isGemini:           isGeminiModelInfo(sel.Model),
-		hasClientTools:     requestHasClientToolsForMediaWithContext(ctx, body, messages),
-		mediaRelayEnabled:  effectiveMediaRelayEnabled(),
-		pdfFastpathEnabled: effectivePdfTextFastpathEnabled(),
-		maxMediaBytes:      effectiveMediaRelayMaxBytes(),
-		maxMediaFiles:      effectiveMediaRelayMaxFiles(),
+		modelSel:                sel,
+		isGemini:                isGeminiModelInfo(sel.Model),
+		hasClientTools:          requestHasClientToolsForMediaWithContext(ctx, body, messages),
+		mediaRelayEnabled:       effectiveMediaRelayEnabled(),
+		nativeMultimodalEnabled: effectiveNativeAcpMultimodalEnabled(),
+		pdfFastpathEnabled:      effectivePdfTextFastpathEnabled(),
+		maxMediaBytes:           effectiveMediaRelayMaxBytes(),
+		maxMediaFiles:           effectiveMediaRelayMaxFiles(),
 	}
 }
 
@@ -457,8 +609,8 @@ func rejectExternalMediaURL(kind, fieldPath string) error {
 
 // normalizeMediaAttachmentWithCtx applies pre-decode size limits (413), file count caps (400),
 // strict Decision U8 Gemini-only enforcement for audio/video (400), magic-byte validation (400),
-// and the PDF routing matrix (ws-media native multimodal vs pure-Go PDF text fast-path).
-func normalizeMediaAttachmentWithCtx(mctx *mediaNormalizeContext, mime, rawB64, filename, fieldPath string, inToolResult bool) (map[string]any, error) {
+// and the PDF routing matrix (native ACP / ws-media multimodal vs pure-Go PDF text fast-path).
+func normalizeMediaAttachmentWithCtx(mctx *mediaNormalizeContext, mime, rawB64, filename, fieldPath string, inToolResult, isHistorical bool) (map[string]any, error) {
 	if mctx == nil {
 		mctx = newMediaNormalizeContext(nil, nil)
 	}
@@ -469,9 +621,13 @@ func normalizeMediaAttachmentWithCtx(mctx *mediaNormalizeContext, mime, rawB64, 
 		return nil, rejectUnsupportedMedia(m, fieldPath)
 	}
 
+	allowNativeMedia := mctx.nativeMultimodalEnabled && mctx.isGemini && !inToolResult
+	allowWsMedia := mctx.mediaRelayEnabled && mctx.isGemini && !mctx.hasClientTools && !inToolResult
+	allowCanonicalMedia := allowNativeMedia || allowWsMedia
+
 	// Audio/video policy gates before decoding.
 	if isAudioOrVideo {
-		if !mctx.mediaRelayEnabled {
+		if !mctx.nativeMultimodalEnabled && !mctx.mediaRelayEnabled {
 			return nil, rejectUnsupportedMedia(m, fieldPath)
 		}
 		if !mctx.isGemini {
@@ -480,17 +636,34 @@ func normalizeMediaAttachmentWithCtx(mctx *mediaNormalizeContext, mime, rawB64, 
 		if !isAllowedMediaRelayMIME(m) {
 			return nil, newMMError(http.StatusBadRequest, fieldPath, fmt.Sprintf("unsupported media MIME type %q for media relay", m))
 		}
-		if mctx.hasClientTools || inToolResult {
+		if inToolResult {
 			return nil, newMMError(http.StatusBadRequest, fieldPath, "video/audio media relay is not supported when client tools are present; omit tools or send raster images/text instead")
 		}
-		if mctx.totalRelayFiles+1 > mctx.maxMediaFiles {
+		if !mctx.nativeMultimodalEnabled && mctx.hasClientTools {
+			return nil, newMMError(http.StatusBadRequest, fieldPath, "video/audio media relay is not supported when client tools are present; omit tools or send raster images/text instead")
+		}
+	}
+
+	routePDFToCanonical := isPDF && allowCanonicalMedia
+	willBeCanonical := (isAudioOrVideo && allowCanonicalMedia) || routePDFToCanonical
+
+	if willBeCanonical {
+		if allowNativeMedia {
+			maxItems := effectiveModelMaxImages(mctx.modelSel.Model)
+			if !isHistorical && maxItems > 0 && mctx.latestTurnRelayFiles+1 > maxItems {
+				return nil, newMMError(http.StatusBadRequest, fieldPath, fmt.Sprintf("media attachment count exceeds limit of %d files", maxItems))
+			}
+		} else if mctx.maxMediaFiles > 0 && mctx.totalRelayFiles+1 > mctx.maxMediaFiles {
 			return nil, newMMError(http.StatusBadRequest, fieldPath, fmt.Sprintf("media attachment count exceeds limit of %d files", mctx.maxMediaFiles))
 		}
 	}
 
-	routePDFToMediaRelay := isPDF && mctx.mediaRelayEnabled && mctx.isGemini && !mctx.hasClientTools && !inToolResult
-	if routePDFToMediaRelay && mctx.totalRelayFiles+1 > mctx.maxMediaFiles {
-		return nil, newMMError(http.StatusBadRequest, fieldPath, fmt.Sprintf("media attachment count exceeds limit of %d files", mctx.maxMediaFiles))
+	perItemCap := mctx.maxMediaBytes
+	if willBeCanonical && allowNativeMedia {
+		perItemCap = nativeAcpMaxSingleMediaBytes
+		if allowWsMedia && mctx.maxMediaBytes > perItemCap {
+			perItemCap = mctx.maxMediaBytes
+		}
 	}
 
 	// Pre-decode size gate: estimate decoded bytes WITHOUT allocating a decoded slice.
@@ -498,24 +671,72 @@ func normalizeMediaAttachmentWithCtx(mctx *mediaNormalizeContext, mime, rawB64, 
 	if nonWS == 0 {
 		return nil, newMMError(http.StatusBadRequest, fieldPath, "media base64 payload is empty")
 	}
-	if mctx.maxMediaBytes > 0 {
-		if estBytes > mctx.maxMediaBytes {
-			return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
-				fmt.Sprintf("media attachment estimated decoded size (%d bytes) exceeds %d byte limit", estBytes, mctx.maxMediaBytes))
-		}
-		if routePDFToMediaRelay || isAudioOrVideo {
-			if mctx.totalRelayEstBytes+estBytes > mctx.maxMediaBytes {
+	if perItemCap > 0 && estBytes > perItemCap {
+		return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
+			fmt.Sprintf("media attachment estimated decoded size (%d bytes) exceeds %d byte limit", estBytes, perItemCap))
+	}
+	if willBeCanonical {
+		if allowNativeMedia {
+			if !isHistorical && mctx.latestTurnRelayEstBytes+estBytes > nativeAcpMaxPromptMediaBytes {
 				return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
-					fmt.Sprintf("total media attachments estimated decoded size (%d bytes) exceeds %d byte limit", mctx.totalRelayEstBytes+estBytes, mctx.maxMediaBytes))
+					fmt.Sprintf("total media attachments estimated decoded size (%d bytes) exceeds %d byte limit", mctx.latestTurnRelayEstBytes+estBytes, nativeAcpMaxPromptMediaBytes))
 			}
-		} else if isPDF && mctx.totalPDFParsedBytes+estBytes > mctx.maxMediaBytes {
+		} else if mctx.maxMediaBytes > 0 && mctx.totalRelayEstBytes+estBytes > mctx.maxMediaBytes {
 			return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
-				fmt.Sprintf("total PDF attachment size (%d bytes) exceeds %d byte limit", mctx.totalPDFParsedBytes+estBytes, mctx.maxMediaBytes))
+				fmt.Sprintf("total media attachments estimated decoded size (%d bytes) exceeds %d byte limit", mctx.totalRelayEstBytes+estBytes, mctx.maxMediaBytes))
+		}
+	} else if isPDF && mctx.maxMediaBytes > 0 && mctx.totalPDFParsedBytes+estBytes > mctx.maxMediaBytes {
+		return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
+			fmt.Sprintf("total PDF attachment size (%d bytes) exceeds %d byte limit", mctx.totalPDFParsedBytes+estBytes, mctx.maxMediaBytes))
+	}
+
+	clean := cleanBase64Whitespace(rawB64)
+	if rem := len(clean) % 4; rem != 0 && !strings.ContainsRune(clean, '=') {
+		if rem == 2 {
+			clean += "=="
+		} else if rem == 3 {
+			clean += "="
 		}
 	}
 
-	// Decode base64 (now guaranteed <= maxMediaBytes).
-	clean := cleanBase64Whitespace(rawB64)
+	// Turn 2+ historical canonical media_relay fast-path: skip base64 decode & magic-byte re-verification
+	// when metadata is already in the bounded zero-payload digest cache.
+	if isHistorical && willBeCanonical {
+		if cached, ok := lookupValidatedHistoricalMedia(m, clean); ok {
+			if perItemCap > 0 && cached.decodedBytes > perItemCap {
+				return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
+					fmt.Sprintf("media attachment decoded size (%d bytes) exceeds %d byte limit", cached.decodedBytes, perItemCap))
+			}
+			if !allowNativeMedia && mctx.maxMediaBytes > 0 && mctx.totalRelayRawBytes+cached.decodedBytes > mctx.maxMediaBytes {
+				return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
+					fmt.Sprintf("total media attachments decoded size (%d bytes) exceeds %d byte limit", mctx.totalRelayRawBytes+cached.decodedBytes, mctx.maxMediaBytes))
+			}
+			mctx.totalRelayFiles++
+			mctx.totalRelayEstBytes += estBytes
+			mctx.totalRelayRawBytes += cached.decodedBytes
+			displayName := strings.TrimSpace(filename)
+			syntheticName := false
+			if displayName == "" {
+				displayName = fmt.Sprintf("attachment-%d%s", mctx.totalRelayFiles, mediaExtForMime(m))
+				syntheticName = true
+			}
+			blk := map[string]any{
+				"type":                    "media_relay",
+				"mimeType":                m,
+				"filename":                displayName,
+				"data":                    clean,
+				"decodedBytes":            cached.decodedBytes,
+				"digest":                  cached.digest,
+				canonicalMediaSentinelKey: canonicalMediaStamp{},
+			}
+			if syntheticName {
+				blk["_syntheticFilename"] = true
+			}
+			return blk, nil
+		}
+	}
+
+	// Decode base64 (now guaranteed <= perItemCap).
 	decoded, err := base64.StdEncoding.DecodeString(clean)
 	if err != nil && !strings.ContainsRune(clean, '=') {
 		decoded, err = base64.RawStdEncoding.DecodeString(clean)
@@ -526,9 +747,9 @@ func normalizeMediaAttachmentWithCtx(mctx *mediaNormalizeContext, mime, rawB64, 
 	if len(decoded) == 0 {
 		return nil, newMMError(http.StatusBadRequest, fieldPath, "media payload decoded to 0 bytes")
 	}
-	if mctx.maxMediaBytes > 0 && len(decoded) > mctx.maxMediaBytes {
+	if perItemCap > 0 && len(decoded) > perItemCap {
 		return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
-			fmt.Sprintf("media attachment decoded size (%d bytes) exceeds %d byte limit", len(decoded), mctx.maxMediaBytes))
+			fmt.Sprintf("media attachment decoded size (%d bytes) exceeds %d byte limit", len(decoded), perItemCap))
 	}
 
 	// Magic-byte verification.
@@ -540,9 +761,9 @@ func normalizeMediaAttachmentWithCtx(mctx *mediaNormalizeContext, mime, rawB64, 
 	}
 
 	// PDF routing rule:
-	// - Gemini + AGY_MEDIA_RELAY=1 + no client tools -> ws-media native multimodal
+	// - Gemini + (native multimodal || (AGY_MEDIA_RELAY=1 + no client tools)) -> canonical media_relay block
 	// - Otherwise -> pure-Go PDF text fast-path (>= 20 non-whitespace runes -> inline text; else clear 400)
-	if isPDF && !routePDFToMediaRelay {
+	if isPDF && !routePDFToCanonical {
 		mctx.totalPDFParsedBytes += len(decoded)
 		if mctx.pdfFastpathEnabled {
 			extracted, nonWSRunes, pdfErr := ExtractPDFText(decoded)
@@ -569,38 +790,87 @@ func normalizeMediaAttachmentWithCtx(mctx *mediaNormalizeContext, mime, rawB64, 
 			"unable to extract readable text from PDF; visual/scanned PDFs require a Gemini model with AGY_MEDIA_RELAY=1 and no client tools")
 	}
 
-	if mctx.maxMediaBytes > 0 && mctx.totalRelayRawBytes+len(decoded) > mctx.maxMediaBytes {
+	decodedLen := len(decoded)
+	digest := inlineImageDigest(m, decoded)
+	decoded = nil // Drop raw byte slice immediately; cold fallback paths decode clean base64 on demand.
+
+	if allowNativeMedia {
+		if !isHistorical && mctx.latestTurnRelayRawBytes+decodedLen > nativeAcpMaxPromptMediaBytes {
+			return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
+				fmt.Sprintf("total media attachments decoded size (%d bytes) exceeds %d byte limit", mctx.latestTurnRelayRawBytes+decodedLen, nativeAcpMaxPromptMediaBytes))
+		}
+	} else if mctx.maxMediaBytes > 0 && mctx.totalRelayRawBytes+decodedLen > mctx.maxMediaBytes {
 		return nil, newMMError(http.StatusRequestEntityTooLarge, fieldPath,
-			fmt.Sprintf("total media attachments decoded size (%d bytes) exceeds %d byte limit", mctx.totalRelayRawBytes+len(decoded), mctx.maxMediaBytes))
+			fmt.Sprintf("total media attachments decoded size (%d bytes) exceeds %d byte limit", mctx.totalRelayRawBytes+decodedLen, mctx.maxMediaBytes))
 	}
+
+	recordValidatedHistoricalMedia(m, clean, validatedMediaMeta{
+		mime:         m,
+		decodedBytes: decodedLen,
+		digest:       digest,
+	})
+
 	mctx.totalRelayFiles++
 	mctx.totalRelayEstBytes += estBytes
-	mctx.totalRelayRawBytes += len(decoded)
+	mctx.totalRelayRawBytes += decodedLen
+	if !isHistorical {
+		mctx.latestTurnRelayFiles++
+		mctx.latestTurnRelayEstBytes += estBytes
+		mctx.latestTurnRelayRawBytes += decodedLen
+	}
 
 	displayName := strings.TrimSpace(filename)
+	syntheticName := false
 	if displayName == "" {
 		displayName = fmt.Sprintf("attachment-%d%s", mctx.totalRelayFiles, mediaExtForMime(m))
+		syntheticName = true
 	}
-	return map[string]any{
+	blk := map[string]any{
 		"type":                    "media_relay",
 		"mimeType":                m,
 		"filename":                displayName,
-		"rawBytes":                decoded,
-		"decodedBytes":            len(decoded),
-		"digest":                  inlineImageDigest(m, decoded),
+		"data":                    clean,
+		"decodedBytes":            decodedLen,
+		"digest":                  digest,
 		canonicalMediaSentinelKey: canonicalMediaStamp{},
-	}, nil
+	}
+	if syntheticName {
+		blk["_syntheticFilename"] = true
+	}
+	return blk, nil
 }
 
 type stagedMediaAttachment struct {
 	mimeType     string
 	filename     string
+	data         string
 	rawBytes     []byte
 	decodedBytes int
 	block        map[string]any
 }
 
-func collectCanonicalMediaRelayAttachments(messages []map[string]any) []stagedMediaAttachment {
+func (a *stagedMediaAttachment) decodeRawBytes() ([]byte, error) {
+	if a == nil {
+		return nil, errors.New("nil media attachment")
+	}
+	if len(a.rawBytes) > 0 {
+		return a.rawBytes, nil
+	}
+	if a.data == "" {
+		return nil, errors.New("media attachment missing base64 data")
+	}
+	clean := cleanBase64Whitespace(a.data)
+	decoded, err := base64.StdEncoding.DecodeString(clean)
+	if err != nil && !strings.ContainsRune(clean, '=') {
+		decoded, err = base64.RawStdEncoding.DecodeString(clean)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return decoded, nil
+}
+
+func collectCanonicalMediaRelayAttachmentsFromSlice(messages []map[string]any) []stagedMediaAttachment {
 	var out []stagedMediaAttachment
 	for _, m := range messages {
 		walkMessageMediaBlocks(m, func(b map[string]any, inTR bool) {
@@ -612,15 +882,20 @@ func collectCanonicalMediaRelayAttachments(messages []map[string]any) []stagedMe
 				return
 			}
 			raw, _ := b["rawBytes"].([]byte)
+			dataStr, _ := b["data"].(string)
 			mimeStr, _ := b["mimeType"].(string)
 			fname, _ := b["filename"].(string)
-			decBytes, _ := b["decodedBytes"].(int)
-			if len(raw) == 0 || mimeStr == "" {
+			decBytes, _ := toInt(b["decodedBytes"])
+			if (len(raw) == 0 && dataStr == "") || mimeStr == "" {
 				return
+			}
+			if decBytes <= 0 && len(raw) > 0 {
+				decBytes = len(raw)
 			}
 			out = append(out, stagedMediaAttachment{
 				mimeType:     mimeStr,
 				filename:     fname,
+				data:         dataStr,
 				rawBytes:     raw,
 				decodedBytes: decBytes,
 				block:        b,
@@ -628,6 +903,168 @@ func collectCanonicalMediaRelayAttachments(messages []map[string]any) []stagedMe
 		})
 	}
 	return out
+}
+
+func collectCanonicalMediaRelayAttachments(messages []map[string]any) []stagedMediaAttachment {
+	return collectCanonicalMediaRelayAttachmentsFromSlice(messages)
+}
+
+func collectLatestTurnMediaRelayAttachments(messages []map[string]any) []stagedMediaAttachment {
+	if len(messages) == 0 {
+		return nil
+	}
+	start := latestTurnStartIndex(messages)
+	if start >= len(messages) {
+		return nil
+	}
+	return collectCanonicalMediaRelayAttachmentsFromSlice(messages[start:])
+}
+
+// replaceCanonicalMediaRelayPDFsWithText clones messages/blocks cleanly and replaces every
+// canonical media_relay PDF block with extracted pure-Go PDF text. Returns 400 if any PDF
+// yields fewer than minPDFMeaningfulRunes readable runes.
+func replaceCanonicalMediaRelayPDFsWithText(messages []map[string]any) ([]map[string]any, error) {
+	out := make([]map[string]any, len(messages))
+	for mi, m := range messages {
+		if m == nil {
+			continue
+		}
+		content := m["content"]
+		switch arr := content.(type) {
+		case []any:
+			var clonedArr []any
+			for bi, item := range arr {
+				bm, ok := item.(map[string]any)
+				if !ok || !isCanonicalMediaRelayBlock(bm) {
+					if clonedArr != nil {
+						clonedArr[bi] = item
+					}
+					continue
+				}
+				if bt, _ := bm["type"].(string); bt != "media_relay" {
+					if clonedArr != nil {
+						clonedArr[bi] = item
+					}
+					continue
+				}
+				mimeStr := normalizeMimeBase(stringFromMap(bm, "mimeType"))
+				if mimeStr != "application/pdf" {
+					if clonedArr != nil {
+						clonedArr[bi] = item
+					}
+					continue
+				}
+				att := stagedMediaAttachment{
+					mimeType: mimeStr,
+					filename: stringFromMap(bm, "filename"),
+					data:     stringFromMap(bm, "data"),
+				}
+				if raw, okR := bm["rawBytes"].([]byte); okR {
+					att.rawBytes = raw
+				}
+				decoded, decErr := att.decodeRawBytes()
+				if decErr != nil || len(decoded) == 0 {
+					return nil, newMMError(http.StatusBadRequest, fmt.Sprintf("messages[%d].content[%d]", mi, bi), "failed to decode PDF attachment")
+				}
+				extracted, nonWSRunes, pdfErr := ExtractPDFText(decoded)
+				decoded = nil
+				if pdfErr != nil || nonWSRunes < minPDFMeaningfulRunes {
+					return nil, newMMError(http.StatusBadRequest, fmt.Sprintf("messages[%d].content[%d]", mi, bi),
+						"unable to extract readable text from PDF (visual/scanned PDFs require agy 1.5.27+ native multimodal or AGY_MEDIA_RELAY=1 without client tools)")
+				}
+				displayName := strings.TrimSpace(att.filename)
+				if synth, _ := bm["_syntheticFilename"].(bool); synth || displayName == "" {
+					displayName = "document.pdf"
+				}
+				if clonedArr == nil {
+					clonedArr = make([]any, len(arr))
+					copy(clonedArr[:bi], arr[:bi])
+				}
+				clonedArr[bi] = map[string]any{
+					"type": "text",
+					"text": fmt.Sprintf("[Attached PDF text: %s]\n%s", displayName, extracted),
+				}
+			}
+			if clonedArr != nil {
+				cp := make(map[string]any, len(m))
+				for k, v := range m {
+					cp[k] = v
+				}
+				cp["content"] = clonedArr
+				out[mi] = cp
+			} else {
+				out[mi] = m
+			}
+		case []map[string]any:
+			var clonedArr []any
+			for bi, bm := range arr {
+				if !isCanonicalMediaRelayBlock(bm) {
+					if clonedArr != nil {
+						clonedArr[bi] = bm
+					}
+					continue
+				}
+				if bt, _ := bm["type"].(string); bt != "media_relay" {
+					if clonedArr != nil {
+						clonedArr[bi] = bm
+					}
+					continue
+				}
+				mimeStr := normalizeMimeBase(stringFromMap(bm, "mimeType"))
+				if mimeStr != "application/pdf" {
+					if clonedArr != nil {
+						clonedArr[bi] = bm
+					}
+					continue
+				}
+				att := stagedMediaAttachment{
+					mimeType: mimeStr,
+					filename: stringFromMap(bm, "filename"),
+					data:     stringFromMap(bm, "data"),
+				}
+				if raw, okR := bm["rawBytes"].([]byte); okR {
+					att.rawBytes = raw
+				}
+				decoded, decErr := att.decodeRawBytes()
+				if decErr != nil || len(decoded) == 0 {
+					return nil, newMMError(http.StatusBadRequest, fmt.Sprintf("messages[%d].content[%d]", mi, bi), "failed to decode PDF attachment")
+				}
+				extracted, nonWSRunes, pdfErr := ExtractPDFText(decoded)
+				decoded = nil
+				if pdfErr != nil || nonWSRunes < minPDFMeaningfulRunes {
+					return nil, newMMError(http.StatusBadRequest, fmt.Sprintf("messages[%d].content[%d]", mi, bi),
+						"unable to extract readable text from PDF (visual/scanned PDFs require agy 1.5.27+ native multimodal or AGY_MEDIA_RELAY=1 without client tools)")
+				}
+				displayName := strings.TrimSpace(att.filename)
+				if synth, _ := bm["_syntheticFilename"].(bool); synth || displayName == "" {
+					displayName = "document.pdf"
+				}
+				if clonedArr == nil {
+					clonedArr = make([]any, len(arr))
+					for j := 0; j < bi; j++ {
+						clonedArr[j] = arr[j]
+					}
+				}
+				clonedArr[bi] = map[string]any{
+					"type": "text",
+					"text": fmt.Sprintf("[Attached PDF text: %s]\n%s", displayName, extracted),
+				}
+			}
+			if clonedArr != nil {
+				cp := make(map[string]any, len(m))
+				for k, v := range m {
+					cp[k] = v
+				}
+				cp["content"] = clonedArr
+				out[mi] = cp
+			} else {
+				out[mi] = m
+			}
+		default:
+			out[mi] = m
+		}
+	}
+	return out, nil
 }
 
 func countMediaRelayBlocks(messages []map[string]any) (count int, totalBytes int) {
@@ -2108,6 +2545,9 @@ func buildMediaRelayPromptBlocks(ctx context.Context, messages []map[string]any,
 	for mi, m := range messages {
 		metas := collectMessageMediaMeta(mi, m)
 		for _, mm := range metas {
+			if isCanonicalMediaRelayBlock(mm.block) {
+				continue
+			}
 			if maxImgs > 0 && imgCount+1 > maxImgs {
 				return nil, 0, newMMError(http.StatusBadRequest, "messages", fmt.Sprintf("request exceeds model limit of %d images", maxImgs))
 			}
@@ -2177,6 +2617,22 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 	if len(attachments) == 0 {
 		return TurnResult{}, newMMError(http.StatusBadRequest, "messages", "no media attachments found for media relay")
 	}
+	if maxFiles := effectiveMediaRelayMaxFiles(); maxFiles > 0 && len(attachments) > maxFiles {
+		return TurnResult{}, newMMError(http.StatusBadRequest, "messages", fmt.Sprintf("media attachment count (%d) exceeds limit of %d files", len(attachments), maxFiles))
+	}
+	if maxBytes := effectiveMediaRelayMaxBytes(); maxBytes > 0 {
+		totalAttBytes := 0
+		for _, att := range attachments {
+			n := att.decodedBytes
+			if n <= 0 && len(att.rawBytes) > 0 {
+				n = len(att.rawBytes)
+			}
+			totalAttBytes += n
+		}
+		if totalAttBytes > maxBytes {
+			return TurnResult{}, newMMError(http.StatusRequestEntityTooLarge, "messages", fmt.Sprintf("total media attachments size (%d bytes) exceeds %d byte limit", totalAttBytes, maxBytes))
+		}
+	}
 	if err := circuitError(); err != nil {
 		return TurnResult{}, err
 	}
@@ -2218,13 +2674,19 @@ func (gs *GatewayServer) RunMediaRelayTurn(
 		ext := mediaExtForMime(att.mimeType)
 		baseName := fmt.Sprintf("attachment-%d%s", i+1, ext)
 		filePath := filepath.Join(evalReqDir, baseName)
+		rawBytes, decErr := att.decodeRawBytes()
+		if decErr != nil || len(rawBytes) == 0 {
+			return TurnResult{}, newMMError(http.StatusBadRequest, "messages", fmt.Sprintf("failed to decode media attachment %d", i+1))
+		}
 		f, oErr := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
 		if oErr != nil {
+			rawBytes = nil
 			return TurnResult{}, fmt.Errorf("failed to stage media attachment %d: %w", i+1, oErr)
 		}
-		_, wErr := f.Write(att.rawBytes)
+		_, wErr := f.Write(rawBytes)
 		cErr := f.Close()
 		// Release raw byte reference immediately after staging to disk.
+		rawBytes = nil
 		attachments[i].rawBytes = nil
 		if att.block != nil {
 			delete(att.block, "rawBytes")

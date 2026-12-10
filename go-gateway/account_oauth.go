@@ -160,10 +160,11 @@ func (am *AccountManager) ManagedPeersForDashboard() (peers []gwcfg.DashboardPee
 		}
 		if running, _, dashPort := am.IsWorkerRunning(acc.ID); running && dashPort > 0 {
 			peers = append(peers, gwcfg.DashboardPeerConfig{
-				ID:      acc.ID,
-				Label:   acc.Label,
-				BaseURL: fmt.Sprintf("http://127.0.0.1:%d", dashPort),
-				APIKey:  am.childLoopbackKey,
+				ID:         acc.ID,
+				Label:      acc.Label,
+				BaseURL:    fmt.Sprintf("http://127.0.0.1:%d", dashPort),
+				APIKey:     am.childLoopbackKey,
+				LocalChild: true,
 			})
 			continue
 		}

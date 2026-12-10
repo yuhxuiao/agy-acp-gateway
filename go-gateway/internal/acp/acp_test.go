@@ -14,6 +14,36 @@ func TestParseCapabilitiesAndNoticeClassification(t *testing.T) {
 	if !caps.Load || !caps.Resume || !caps.McpHTTP {
 		t.Fatalf("unexpected caps: %+v", caps)
 	}
+	if caps.SupportsNativeMultimodal() {
+		t.Fatalf("expected SupportsNativeMultimodal=false when promptCapabilities omitted: %+v", caps)
+	}
+
+	rawBool := []byte(`{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"audio":true,"embeddedContext":true}}}`)
+	capsBool, err := ParseCapabilities(rawBool)
+	if err != nil {
+		t.Fatalf("ParseCapabilities bool promptCapabilities failed: %v", err)
+	}
+	if !capsBool.PromptImage || !capsBool.PromptAudio || !capsBool.EmbeddedContext || !capsBool.SupportsNativeMultimodal() {
+		t.Fatalf("expected all prompt capabilities true, got %+v", capsBool)
+	}
+
+	rawObj := []byte(`{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image": { }, "audio": {"maxBytes": 20971520}, "embeddedContext": true}}}`)
+	capsObj, err := ParseCapabilities(rawObj)
+	if err != nil {
+		t.Fatalf("ParseCapabilities object promptCapabilities failed: %v", err)
+	}
+	if !capsObj.PromptImage || !capsObj.PromptAudio || !capsObj.EmbeddedContext || !capsObj.SupportsNativeMultimodal() {
+		t.Fatalf("expected object prompt capabilities true, got %+v", capsObj)
+	}
+
+	rawFalse := []byte(`{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"audio": false ,"embeddedContext": null }}}`)
+	capsFalse, err := ParseCapabilities(rawFalse)
+	if err != nil {
+		t.Fatalf("ParseCapabilities false/null promptCapabilities failed: %v", err)
+	}
+	if !capsFalse.PromptImage || capsFalse.PromptAudio || capsFalse.EmbeddedContext || capsFalse.SupportsNativeMultimodal() {
+		t.Fatalf("expected false/null prompt capabilities parsed accurately, got %+v", capsFalse)
+	}
 
 	v, notice, rest := ClassifyAgyNotice("⚠ "+NoticeNetwork+"\nrecovered ok", false)
 	if v != NoticeDrop || notice != NoticeNetwork || rest != "recovered ok" {

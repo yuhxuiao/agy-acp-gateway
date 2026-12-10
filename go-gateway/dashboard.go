@@ -2694,14 +2694,16 @@ func EvictStaleDashboardCache(now time.Time) bool {
 // QuotaLiteResponse is the thin JSON payload returned by GET /api/internal/quota-lite.
 // It strictly queries FetchOfficialQuota without triggering BuildDashboardPayload or refreshing dashCacheLastAccess.
 type QuotaLiteResponse struct {
-	Status      string          `json:"status"`
-	UpdatedAt   string          `json:"updatedAt"`
-	Refreshing  bool            `json:"refreshing,omitempty"`
-	PlanTier    string          `json:"planTier,omitempty"`
-	Error       string          `json:"error,omitempty"`
-	LastErrorAt string          `json:"lastErrorAt,omitempty"`
-	ArgonPool   *ExtraPoolQuota `json:"argonPool,omitempty"`
-	Groups      []QuotaGroup    `json:"groups"`
+	Status           string          `json:"status"`
+	UpdatedAt        string          `json:"updatedAt"`
+	Refreshing       bool            `json:"refreshing,omitempty"`
+	PlanTier         string          `json:"planTier,omitempty"`
+	Error            string          `json:"error,omitempty"`
+	LastErrorAt      string          `json:"lastErrorAt,omitempty"`
+	ArgonPool        *ExtraPoolQuota `json:"argonPool,omitempty"`
+	Groups           []QuotaGroup    `json:"groups"`
+	NativeMultimodal *bool           `json:"nativeMultimodal,omitempty"`
+	RunningBin       string          `json:"runningBin,omitempty"`
 }
 
 func BuildQuotaLitePayload(force bool) QuotaLiteResponse {
@@ -2724,7 +2726,7 @@ func BuildQuotaLitePayload(force bool) QuotaLiteResponse {
 	if groups == nil {
 		groups = []QuotaGroup{}
 	}
-	return QuotaLiteResponse{
+	resp := QuotaLiteResponse{
 		Status:      q.Status,
 		UpdatedAt:   q.UpdatedAt,
 		Refreshing:  q.Refreshing,
@@ -2734,6 +2736,16 @@ func BuildQuotaLitePayload(force bool) QuotaLiteResponse {
 		ArgonPool:   q.ArgonPool,
 		Groups:      groups,
 	}
+	if GlobalEngine != nil {
+		if startedBin, _, alive := GlobalEngine.StartedBinaryAndHome(); alive && startedBin != "" {
+			if caps, ready := GlobalEngine.CapabilitiesReady(); ready {
+				sup := caps.SupportsNativeMultimodal()
+				resp.NativeMultimodal = &sup
+				resp.RunningBin = startedBin
+			}
+		}
+	}
+	return resp
 }
 
 // HandleInternalV2326Routes serves v2.3.26 loopback-only internal control routes:

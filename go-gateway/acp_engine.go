@@ -306,6 +306,7 @@ type SharedAcpEngine struct {
 	auxiliary         bool
 	capsMu            sync.RWMutex
 	caps              acpCapabilities
+	capsReady         bool
 	mu                sync.Mutex
 	modeStopMu        sync.Mutex
 	cmd               *exec.Cmd
@@ -950,6 +951,10 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	myGen := e.gen.Add(1)
 	e.poisonedGen.Store(0)
 	e.mu.Lock()
+	e.capsMu.Lock()
+	e.caps = acpCapabilities{}
+	e.capsReady = false
+	e.capsMu.Unlock()
 	e.cmd = cmd
 	e.startedBin = resolvedBin
 	e.startedHome = startedHome
@@ -985,10 +990,20 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 		e.StopEngine()
 		return err
 	}
-	e.capsMu.Lock()
-	e.caps = caps
-	e.capsMu.Unlock()
+	e.mu.Lock()
+	stillSame := e.cmd == cmd
+	if stillSame {
+		e.capsMu.Lock()
+		e.caps = caps
+		e.capsReady = true
+		e.capsMu.Unlock()
+	}
+	e.mu.Unlock()
+	if !stillSame {
+		return errors.New("shared ACP engine exited during initialize")
+	}
 	if !e.auxiliary {
+		recordObservedNativeMultimodal(resolvedBin, caps.SupportsNativeMultimodal())
 		publishEngineInfo()
 	}
 	return nil
@@ -1030,6 +1045,10 @@ func (e *SharedAcpEngine) StopEngine() {
 	e.stoppingAgentMode = prevMode
 	cmd, done, stdinCloser, wd := e.cmd, e.exitDone, e.stdinCloser, e.stdinWD
 	e.cmd, e.startedBin, e.startedHome, e.startedAgentMode, e.stdin, e.stdinCloser, e.replyCh, e.stdinWD = nil, "", "", "", nil, nil, nil, nil
+	e.capsMu.Lock()
+	e.caps = acpCapabilities{}
+	e.capsReady = false
+	e.capsMu.Unlock()
 	e.poisonedGen.Store(0)
 	e.mu.Unlock()
 	e.replyMu.Lock()
@@ -1494,7 +1513,14 @@ func (e *SharedAcpEngine) sendRawJSON(payload map[string]any) error {
 	}
 	recordAcpLine("out", b)
 	if McpTrace {
-		pv := boundPeerStringUTF8(redactSecretsInString(string(b)), 400)
+		head := b
+		if len(head) > 2048 {
+			head = head[:2048]
+			for len(head) > 0 && !utf8.Valid(head) {
+				head = head[:len(head)-1]
+			}
+		}
+		pv := boundPeerStringUTF8(redactSecretsInString(string(head)), 400)
 		LogEvent("ACP_OUT", pv, nil)
 	}
 	e.stdinMu.Lock()
@@ -2179,6 +2205,10 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 		e.exitDone = nil
 		exitedWD = e.stdinWD
 		e.stdinWD = nil
+		e.capsMu.Lock()
+		e.caps = acpCapabilities{}
+		e.capsReady = false
+		e.capsMu.Unlock()
 	}
 	if ownStopping {
 		e.stopping = false

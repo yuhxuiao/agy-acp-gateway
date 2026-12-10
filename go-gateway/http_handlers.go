@@ -719,7 +719,11 @@ func estimateCountTokensFromBody(body map[string]any) (int, error) {
 			}
 		}
 	}
-	if err := CanonicalizeAndValidateMessages(body, messages, "anthropic"); err != nil {
+	mctx := newMediaNormalizeContext(body, messages)
+	if isObservedNativeMultimodalUnsupported() {
+		mctx.nativeMultimodalEnabled = false
+	}
+	if err := canonicalizeAndValidateMessagesWithCtx(body, messages, "anthropic", mctx); err != nil {
 		return 0, err
 	}
 	reqModel, _ := body["model"].(string)
@@ -1002,6 +1006,17 @@ func (cw *childSlotHeaderWriter) stamp() {
 		cw.Header().Set(internalSlotUsageHeader, fmt.Sprintf("%d/%d", cw.gs.CountOccupiedWorkerSlots(), effectiveMaxLiveWorkers()))
 		// Register ONLY the dedicated final trailer so net/http keeps X-Agy-Slot-Usage in the initial headers.
 		cw.Header().Add("Trailer", childSlotUsageFinalTrailer)
+	}
+	if GlobalEngine != nil {
+		if startedBin, _, alive := GlobalEngine.StartedBinaryAndHome(); alive && startedBin != "" && startedBin == currentResolvedAgyBin() {
+			if caps, ready := GlobalEngine.CapabilitiesReady(); ready {
+				if caps.SupportsNativeMultimodal() {
+					cw.Header().Set(internalNativeMultimodalHeader, "1")
+				} else {
+					cw.Header().Set(internalNativeMultimodalHeader, "0")
+				}
+			}
+		}
 	}
 	// Register ONLY the dedicated final WAF trailer (never internalWafPrompt429Header) so net/http
 	// keeps initial X-Agy-Waf-Prompt-429 headers intact for pre-header 429s while allowing post-SSE-heartbeat
@@ -2344,9 +2359,13 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 						}
 						sw.CommitErrorStatus(statusCode, extra, "")
 					}
+					errObj := map[string]any{"type": errType, "message": errMsg}
+					if statusCode == http.StatusRequestEntityTooLarge {
+						errObj["code"] = "request_too_large"
+					}
 					sw.WriteSSEEvent("error", map[string]any{
 						"type":  "error",
-						"error": map[string]any{"type": errType, "message": errMsg},
+						"error": errObj,
 					})
 				})
 				return
@@ -2544,8 +2563,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 						}
 						sw.CommitErrorStatus(statusCode, extra, "")
 					}
+					errObj := map[string]any{"type": errType, "message": errMsg}
+					if statusCode == http.StatusRequestEntityTooLarge {
+						errObj["code"] = "request_too_large"
+					}
 					b, _ := json.Marshal(map[string]any{
-						"error": map[string]any{"type": errType, "message": errMsg},
+						"error": errObj,
 					})
 					sw.WriteRaw(fmt.Sprintf("data: %s\n\ndata: [DONE]\n\n", string(b)))
 				})
@@ -2818,9 +2841,13 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 							}
 						}
 						sw.CommitErrorStatus(statusCode, extra, "application/json")
+						errCode := errType
+						if statusCode == http.StatusRequestEntityTooLarge {
+							errCode = "request_too_large"
+						}
 						b, _ := json.Marshal(map[string]any{
 							"type":  "error",
-							"error": map[string]any{"type": errType, "code": errType, "message": errMsg},
+							"error": map[string]any{"type": errType, "code": errCode, "message": errMsg},
 						})
 						sw.WriteRaw(string(b) + "\n")
 						preCommitted = true
@@ -2829,8 +2856,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				if preCommitted {
 					return
 				}
+				errCode := errType
+				if statusCode == http.StatusRequestEntityTooLarge {
+					errCode = "request_too_large"
+				}
 				failedObj := buildRespObj("failed", []any{}, nil)
-				failedObj["error"] = map[string]any{"code": errType, "message": errMsg}
+				failedObj["error"] = map[string]any{"code": errCode, "message": errMsg}
 				sendEv("response.failed", map[string]any{"response": failedObj})
 				return
 			}
@@ -2983,7 +3014,11 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 				}
 			}
 			w.WriteHeader(statusCode)
-			_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]any{"type": errType, "message": errMsg}})
+			errObj := map[string]any{"type": errType, "message": errMsg}
+			if statusCode == http.StatusRequestEntityTooLarge {
+				errObj["code"] = "request_too_large"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": errObj})
 			return
 		}
 

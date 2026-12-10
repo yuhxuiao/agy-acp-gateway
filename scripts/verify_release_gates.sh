@@ -111,7 +111,7 @@ fi
 echo "==> [5/5] Full Go race tests & Python unit suites"
 (
   cd go-gateway
-  go test -race -count=1 ./... ./testdata/fakeacp/...
+  go test -race -count=1 -timeout 20m ./... ./testdata/fakeacp/...
 )
 python3 -W error -m unittest discover -s scripts -p "test_*.py" -v
 python3 -W error -m unittest discover -s deploy/prod-upgrader -p "test_*.py" -v

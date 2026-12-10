@@ -2129,6 +2129,7 @@ func (s *AcpProjectSession) hibernateWorkerWithClose(reason string, force bool, 
 		strings.HasPrefix(reason, "reap_orphan_parked") ||
 		reason == "parked_tier_degrade" ||
 		reason == "parked_image_handoff" ||
+		reason == "parked_media_handoff" ||
 		reason == "compaction_pending_preempt" ||
 		reason == "compaction_pending_relay_pause" ||
 		isMemoryGovernorHibernateReason(reason)) &&

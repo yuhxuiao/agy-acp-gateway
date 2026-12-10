@@ -838,6 +838,26 @@ func (cw *ephemeralFpWriter) writeValue(v any, filterVolatile, normalizeHistory 
 			cw.writeByte('N')
 			return
 		}
+		if isCanonicalizedImageBlock(x) || isCanonicalMediaRelayBlock(x) {
+			cw.writeByte('{')
+			if t, ok := x["type"].(string); ok {
+				cw.writeString('T', t)
+			}
+			if d, ok := x["digest"].(string); ok {
+				cw.writeString('D', d)
+			}
+			if m, ok := x["mimeType"].(string); ok {
+				cw.writeString('M', m)
+			}
+			if fn, ok := x["filename"].(string); ok && fn != "" {
+				cw.writeString('F', fn)
+			}
+			if n, ok := toInt(x["decodedBytes"]); ok {
+				cw.writeBytes('#', strconv.AppendInt(cw.numBuf[:0], int64(n), 10))
+			}
+			cw.writeByte('}')
+			return
+		}
 		cw.writeByte('{')
 		var keyArr [16]string
 		var keys []string
@@ -2068,7 +2088,7 @@ func isUpstreamInvalidArgumentErr(err error) bool {
 		return true
 	}
 	if code, msg, isRpc := parseAcpRPCError(err); isRpc {
-		if code == http.StatusBadRequest || isUpstreamInvalidArgumentText(msg) {
+		if code == http.StatusBadRequest || code == -32602 || isUpstreamInvalidArgumentText(msg) {
 			return true
 		}
 	}
@@ -3580,13 +3600,39 @@ func countToolResultImages(trs []ToolResultInput) int {
 	return n
 }
 
+func promptBlocksContainNativeMedia(blocks []map[string]any) bool {
+	for _, blk := range blocks {
+		if blk == nil {
+			continue
+		}
+		switch t, _ := blk["type"].(string); t {
+		case "audio":
+			return true
+		case "resource":
+			if res, ok := blk["resource"].(map[string]any); ok && res != nil {
+				if blob, okB := res["blob"].(string); okB && blob != "" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func promptBlocksContainImage(blocks []map[string]any) bool {
 	for _, blk := range blocks {
 		if blk == nil {
 			continue
 		}
-		if t, _ := blk["type"].(string); t == "image" || t == "image_ref" {
+		switch t, _ := blk["type"].(string); t {
+		case "image", "image_ref", "audio":
 			return true
+		case "resource":
+			if res, ok := blk["resource"].(map[string]any); ok && res != nil {
+				if blob, okB := res["blob"].(string); okB && blob != "" {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -4452,7 +4498,27 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 							return TurnResult{}, mmErr
 						}
 						matchedImageCount := countToolResultImages(matched)
-						if promptInFlight && matchedImageCount > 0 {
+						latestMediaRelayCount := len(collectLatestTurnMediaRelayAttachments(messages))
+						if promptInFlight && latestMediaRelayCount > 0 {
+							imageHandoff = true
+							s.mu.Lock()
+							s.recordHibernatedParkedCallsLocked()
+							s.mu.Unlock()
+							imageHandoffMeta = s.snapshotHibernatedParkedCalls()
+							if !s.HibernateWorker("parked_media_handoff", true) {
+								return TurnResult{}, fmt.Errorf("could not suspend parked prompt for media handoff")
+							}
+							if after := s.snapshotHibernatedParkedCalls(); len(after) > 0 {
+								imageHandoffMeta = after
+							}
+							LogEvent("PARKED_MEDIA_HANDOFF", "Suspending parked MCP prompt to deliver trailing native media attachment(s) via fresh session/prompt", map[string]any{
+								"convKey":       s.ConvKey,
+								"sessionId":     oldSid,
+								"toolCallCount": len(matched),
+								"mediaCount":    latestMediaRelayCount,
+							})
+							hasParked = false
+						} else if promptInFlight && matchedImageCount > 0 {
 							if s.referenceDeliveredToolImages(oldSid, matched) {
 								LogEvent("PARKED_IMAGE_REFERENCE_REUSE", "Reusing previously delivered session image attachment(s) for parked MCP tool result", map[string]any{
 									"convKey":       s.ConvKey,
@@ -5430,6 +5496,11 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	s.mu.Lock()
 	s.allowWafFastCancel = canBisectColdStart
 	s.mu.Unlock()
+
+	if promptBlocksContainNativeMedia(promptBlocks) && !s.engine().Capabilities().SupportsNativeMultimodal() {
+		return TurnResult{}, newMMError(http.StatusBadRequest, "messages",
+			"native multimodal audio/video/PDF requires agy 1.5.27+ with promptCapabilities.audio & embeddedContext")
+	}
 
 	LogEvent("TURN_START", fmt.Sprintf("Sending session/prompt (%s)", mode), map[string]any{
 		"convKey":          s.ConvKey,

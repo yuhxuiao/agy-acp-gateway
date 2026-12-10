@@ -846,7 +846,13 @@ func (e *SharedAcpEngine) BinaryInfo() map[string]any {
 func (e *SharedAcpEngine) binaryInfo() map[string]any {
 	acpBinary.mu.Lock()
 	defer acpBinary.mu.Unlock()
-	out := map[string]any{"configured": PatchedAgyBin, "alive": e.IsAlive()}
+	alive := e.IsAlive()
+	caps, capsReady := e.CapabilitiesReady()
+	out := map[string]any{
+		"configured":       PatchedAgyBin,
+		"alive":            alive,
+		"nativeMultimodal": alive && capsReady && caps.SupportsNativeMultimodal(),
+	}
 	if acpBinary.resolved != "" {
 		out["running"] = acpBinary.resolved
 		out["startedAt"] = acpBinary.startedAt.Format(time.RFC3339)

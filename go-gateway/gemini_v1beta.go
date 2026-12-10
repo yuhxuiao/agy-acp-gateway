@@ -739,7 +739,7 @@ func normalizeGeminiToolsSlice(rawTools []any) []any {
 	return out
 }
 
-func formatGeminiFunctionResponse(fr map[string]any, fieldPath string, mctx *mediaNormalizeContext) (any, bool, error) {
+func formatGeminiFunctionResponse(fr map[string]any, fieldPath string, isHistorical bool, mctx *mediaNormalizeContext) (any, bool, error) {
 	isErr := false
 	var textStr string
 	respVal, hasResp := fr["response"]
@@ -790,13 +790,13 @@ func formatGeminiFunctionResponse(fr map[string]any, fieldPath string, mctx *med
 				continue
 			}
 			if inl := mapField(pm, "inlineData", "inline_data"); inl != nil {
-				blk, err := normalizeGeminiInlineAttachmentWithCtx(inl, fmt.Sprintf("%s.parts[%d].inlineData", fieldPath, pi), false, mctx, true)
+				blk, err := normalizeGeminiInlineAttachmentWithCtx(inl, fmt.Sprintf("%s.parts[%d].inlineData", fieldPath, pi), isHistorical, mctx, true)
 				if err != nil {
 					return nil, isErr, err
 				}
 				nestedBlocks = append(nestedBlocks, blk)
 			} else if fd := mapField(pm, "fileData", "file_data"); fd != nil {
-				blk, err := normalizeGeminiFileAttachmentWithCtx(fd, fmt.Sprintf("%s.parts[%d].fileData", fieldPath, pi), mctx, true)
+				blk, err := normalizeGeminiFileAttachmentWithCtx(fd, fmt.Sprintf("%s.parts[%d].fileData", fieldPath, pi), isHistorical, mctx, true)
 				if err != nil {
 					return nil, isErr, err
 				}
@@ -946,25 +946,40 @@ func normalizeGeminiV1BetaRequest(pathModel string, geminiBody map[string]any, a
 	}
 
 	mediaCtx := newMediaNormalizeContext(outBody, nil)
-	if !mediaCtx.hasClientTools {
-		for _, rc := range rawContents {
-			cm, ok := rc.(map[string]any)
-			if !ok {
+	if isObservedNativeMultimodalUnsupported() {
+		mediaCtx.nativeMultimodalEnabled = false
+	}
+	latestStart := 0
+	for ci, rc := range rawContents {
+		cm, ok := rc.(map[string]any)
+		if !ok {
+			continue
+		}
+		rawRole := strings.ToLower(strings.TrimSpace(stringField(cm, "role", "")))
+		isAsst := rawRole == "model" || rawRole == "assistant"
+		var parts []any
+		if pArr, okP := cm["parts"].([]any); okP {
+			parts = pArr
+		} else if pMap, okP := cm["parts"].(map[string]any); okP {
+			parts = []any{pMap}
+		}
+		for _, rp := range parts {
+			pm, okP := rp.(map[string]any)
+			if !okP {
 				continue
 			}
-			for _, rp := range sliceField(cm, "parts", "") {
-				pm, okP := rp.(map[string]any)
-				if !okP {
-					continue
-				}
-				if pm["functionCall"] != nil || pm["function_call"] != nil || pm["functionResponse"] != nil || pm["function_response"] != nil {
-					mediaCtx.hasClientTools = true
-					break
+			if !mediaCtx.hasClientTools && (pm["functionCall"] != nil || pm["function_call"] != nil || pm["functionResponse"] != nil || pm["function_response"] != nil) {
+				mediaCtx.hasClientTools = true
+			}
+			if !isAsst && rawRole == "" {
+				isTh, _ := pm["thought"].(bool)
+				if isTh || mapField(pm, "functionCall", "function_call") != nil {
+					isAsst = true
 				}
 			}
-			if mediaCtx.hasClientTools {
-				break
-			}
+		}
+		if isAsst {
+			latestStart = ci + 1
 		}
 	}
 
@@ -1120,7 +1135,8 @@ func normalizeGeminiV1BetaRequest(pathModel string, geminiBody map[string]any, a
 							Name:        name,
 						})
 					}
-					contentVal, isErr, frErr := formatGeminiFunctionResponse(fr, fmt.Sprintf("contents[%d].parts[%d].functionResponse", ci, pi), mediaCtx)
+					isHist := ci < latestStart
+					contentVal, isErr, frErr := formatGeminiFunctionResponse(fr, fmt.Sprintf("contents[%d].parts[%d].functionResponse", ci, pi), isHist, mediaCtx)
 					if frErr != nil {
 						return nil, frErr
 					}
@@ -1137,7 +1153,7 @@ func normalizeGeminiV1BetaRequest(pathModel string, geminiBody map[string]any, a
 				}
 
 				if inl := mapField(pm, "inlineData", "inline_data"); inl != nil {
-					blk, inlErr := normalizeGeminiInlineAttachmentWithCtx(inl, fmt.Sprintf("contents[%d].parts[%d].inlineData", ci, pi), false, mediaCtx, false)
+					blk, inlErr := normalizeGeminiInlineAttachmentWithCtx(inl, fmt.Sprintf("contents[%d].parts[%d].inlineData", ci, pi), ci < latestStart, mediaCtx, false)
 					if inlErr != nil {
 						return nil, inlErr
 					}
@@ -1146,7 +1162,7 @@ func normalizeGeminiV1BetaRequest(pathModel string, geminiBody map[string]any, a
 				}
 
 				if fd := mapField(pm, "fileData", "file_data"); fd != nil {
-					blk, fdErr := normalizeGeminiFileAttachmentWithCtx(fd, fmt.Sprintf("contents[%d].parts[%d].fileData", ci, pi), mediaCtx, false)
+					blk, fdErr := normalizeGeminiFileAttachmentWithCtx(fd, fmt.Sprintf("contents[%d].parts[%d].fileData", ci, pi), ci < latestStart, mediaCtx, false)
 					if fdErr != nil {
 						return nil, fdErr
 					}
@@ -1248,40 +1264,59 @@ func (gs *GatewayServer) rebindUnidentifiedGeminiToolResultsWithCatalog(r *http.
 			norm.ToolsCatalogReady = true
 		}
 	}
-	baseKey := deriveConversationKey(r, norm.Body, sysText, toolsCatalog, norm.Messages)
-
-	gs.mu.RLock()
-	var candidate *AcpProjectSession
-	var hibCandidate *AcpProjectSession
-	ambiguous := false
-	hibAmbiguous := false
-	for key, s := range gs.sessions {
-		if !sameConversationIdentity(key, baseKey) {
-			continue
+	lookupParked := func(lookupKey string) (*AcpProjectSession, bool, bool) {
+		gs.mu.RLock()
+		var cand *AcpProjectSession
+		var hibCand *AcpProjectSession
+		amb := false
+		hibAmb := false
+		for key, s := range gs.sessions {
+			if !sameConversationIdentity(key, lookupKey) {
+				continue
+			}
+			s.mu.Lock()
+			hasParked := len(s.ParkedCalls) > 0
+			hasHibParked := !hasParked && (len(s.HibernatedParkedCalls) > 0 || len(s.HibernatedParkedCallIDs) > 0)
+			s.mu.Unlock()
+			if hasParked {
+				if cand != nil {
+					amb = true
+					break
+				}
+				cand = s
+			} else if hasHibParked {
+				if hibCand != nil {
+					hibAmb = true
+				} else {
+					hibCand = s
+				}
+			}
 		}
-		s.mu.Lock()
-		hasParked := len(s.ParkedCalls) > 0
-		hasHibParked := !hasParked && (len(s.HibernatedParkedCalls) > 0 || len(s.HibernatedParkedCallIDs) > 0)
-		s.mu.Unlock()
-		if hasParked {
-			if candidate != nil {
-				ambiguous = true
+		gs.mu.RUnlock()
+		if cand == nil && !amb && hibCand != nil && !hibAmb {
+			return hibCand, true, false
+		}
+		return cand, false, amb
+	}
+
+	baseKey := deriveConversationKey(r, norm.Body, sysText, toolsCatalog, norm.Messages)
+	candidate, useHibernated, ambiguous := lookupParked(baseKey)
+	if candidate == nil && !ambiguous && effectivePdfTextFastpathEnabled() {
+		hasCanonicalPDF := false
+		for _, att := range collectCanonicalMediaRelayAttachments(norm.Messages) {
+			if normalizeMimeBase(att.mimeType) == "application/pdf" {
+				hasCanonicalPDF = true
 				break
 			}
-			candidate = s
-		} else if hasHibParked {
-			if hibCandidate != nil {
-				hibAmbiguous = true
-			} else {
-				hibCandidate = s
+		}
+		if hasCanonicalPDF {
+			if extractedMsgs, repErr := replaceCanonicalMediaRelayPDFsWithText(norm.Messages); repErr == nil {
+				fallbackKey := deriveConversationKey(r, norm.Body, sysText, toolsCatalog, extractedMsgs)
+				if fallbackKey != baseKey {
+					candidate, useHibernated, ambiguous = lookupParked(fallbackKey)
+				}
 			}
 		}
-	}
-	gs.mu.RUnlock()
-	useHibernated := false
-	if candidate == nil && !ambiguous && hibCandidate != nil && !hibAmbiguous {
-		candidate = hibCandidate
-		useHibernated = true
 	}
 	if candidate == nil || ambiguous {
 		return

@@ -1013,7 +1013,7 @@ func normalizeDataURIBlockWithCtx(rawURI, filename, fieldPath string, allowTextF
 		if !isB64 {
 			return nil, newMMError(http.StatusBadRequest, fieldPath, "media data: URI must use ;base64 encoding")
 		}
-		return normalizeMediaAttachmentWithCtx(mctx, mime, payload, filename, fieldPath, inToolResult)
+		return normalizeMediaAttachmentWithCtx(mctx, mime, payload, filename, fieldPath, inToolResult, isHistorical)
 	}
 	return nil, rejectUnsupportedMedia(mime, fieldPath)
 }
@@ -1038,10 +1038,10 @@ func normalizeURLOrDataImageBlockWithHistory(rawURL, fieldPath string, allowText
 }
 
 func normalizeAnthropicFileOrDocBlock(b map[string]any, fieldPath string) (map[string]any, error) {
-	return normalizeAnthropicFileOrDocBlockWithCtx(b, fieldPath, nil, false)
+	return normalizeAnthropicFileOrDocBlockWithCtx(b, fieldPath, false, nil, false)
 }
 
-func normalizeAnthropicFileOrDocBlockWithCtx(b map[string]any, fieldPath string, mctx *mediaNormalizeContext, inToolResult bool) (map[string]any, error) {
+func normalizeAnthropicFileOrDocBlockWithCtx(b map[string]any, fieldPath string, isHistorical bool, mctx *mediaNormalizeContext, inToolResult bool) (map[string]any, error) {
 	bType, _ := b["type"].(string)
 	if bType == "document" {
 		src, _ := b["source"].(map[string]any)
@@ -1070,7 +1070,7 @@ func normalizeAnthropicFileOrDocBlockWithCtx(b map[string]any, fieldPath string,
 			lowMime := normalizeMimeBase(mime)
 			if lowMime == "application/pdf" || strings.HasPrefix(lowMime, "audio/") || strings.HasPrefix(lowMime, "video/") {
 				dataStr, _ := src["data"].(string)
-				return normalizeMediaAttachmentWithCtx(mctx, lowMime, dataStr, title, fieldPath+".source.data", inToolResult)
+				return normalizeMediaAttachmentWithCtx(mctx, lowMime, dataStr, title, fieldPath+".source.data", inToolResult, isHistorical)
 			}
 			return nil, rejectUnsupportedMedia(mime, fieldPath+".source.media_type")
 		case "url":
@@ -1114,10 +1114,10 @@ func normalizeAnthropicFileOrDocBlockWithCtx(b map[string]any, fieldPath string,
 		return nil, newMMError(http.StatusBadRequest, subPath, "file attachment missing file_data")
 	}
 	if hasPrefixFold(fileData, "data:") {
-		return normalizeDataURIBlockWithCtx(fileData, filename, subPath+".file_data", true, true, false, mctx, inToolResult)
+		return normalizeDataURIBlockWithCtx(fileData, filename, subPath+".file_data", true, true, isHistorical, mctx, inToolResult)
 	}
 	if inferredMediaMime := mediaMimeFromFilename(filename); inferredMediaMime != "" {
-		return normalizeMediaAttachmentWithCtx(mctx, inferredMediaMime, fileData, filename, subPath+".file_data", inToolResult)
+		return normalizeMediaAttachmentWithCtx(mctx, inferredMediaMime, fileData, filename, subPath+".file_data", inToolResult, isHistorical)
 	}
 	if !isAllowedTextExtension(filename) {
 		return nil, newMMError(http.StatusBadRequest, subPath+".filename", fmt.Sprintf("unsupported file extension for %q; only UTF-8 text/code extensions, PDF/media attachments, or image/text data: URIs are accepted", filename))
@@ -1129,7 +1129,7 @@ func normalizeAnthropicFileOrDocBlockWithCtx(b map[string]any, fieldPath string,
 	return unpackUTF8TextBytes(raw, filename, subPath+".file_data")
 }
 
-func normalizeMediaContentBlockWithCtx(b map[string]any, bType, fieldPath string, mctx *mediaNormalizeContext, inToolResult bool) (map[string]any, error) {
+func normalizeMediaContentBlockWithCtx(b map[string]any, bType, fieldPath string, isHistorical bool, mctx *mediaNormalizeContext, inToolResult bool) (map[string]any, error) {
 	switch bType {
 	case "input_audio":
 		sub := b
@@ -1141,7 +1141,7 @@ func normalizeMediaContentBlockWithCtx(b map[string]any, bType, fieldPath string
 		dataStr, _ := sub["data"].(string)
 		dataStr = strings.TrimSpace(dataStr)
 		if hasPrefixFold(dataStr, "data:") {
-			return normalizeDataURIBlockWithCtx(dataStr, "", subPath+".data", false, true, false, mctx, inToolResult)
+			return normalizeDataURIBlockWithCtx(dataStr, "", subPath+".data", false, true, isHistorical, mctx, inToolResult)
 		}
 		formatStr := strings.ToLower(strings.TrimSpace(stringField(sub, "format", "")))
 		mime := inputAudioFormatToMime[formatStr]
@@ -1154,7 +1154,7 @@ func normalizeMediaContentBlockWithCtx(b map[string]any, bType, fieldPath string
 		if mime == "" {
 			mime = "audio/wav"
 		}
-		return normalizeMediaAttachmentWithCtx(mctx, mime, dataStr, "audio."+formatStr, subPath+".data", inToolResult)
+		return normalizeMediaAttachmentWithCtx(mctx, mime, dataStr, "audio"+mediaExtForMime(mime), subPath+".data", inToolResult, isHistorical)
 
 	case "audio_url", "video_url":
 		var uStr string
@@ -1172,7 +1172,7 @@ func normalizeMediaContentBlockWithCtx(b map[string]any, bType, fieldPath string
 			return nil, newMMError(http.StatusBadRequest, fieldPath, bType+" block missing url")
 		}
 		if hasPrefixFold(uStr, "data:") {
-			return normalizeDataURIBlockWithCtx(uStr, "", fieldPath, false, true, false, mctx, inToolResult)
+			return normalizeDataURIBlockWithCtx(uStr, "", fieldPath, false, true, isHistorical, mctx, inToolResult)
 		}
 		return nil, rejectExternalMediaURL("audio/video", fieldPath)
 
@@ -1183,7 +1183,7 @@ func normalizeMediaContentBlockWithCtx(b map[string]any, bType, fieldPath string
 			switch sType {
 			case "base64":
 				dataStr, _ := src["data"].(string)
-				return normalizeMediaAttachmentWithCtx(mctx, mime, dataStr, "", fieldPath+".source.data", inToolResult)
+				return normalizeMediaAttachmentWithCtx(mctx, mime, dataStr, "", fieldPath+".source.data", inToolResult, isHistorical)
 			case "url":
 				return nil, rejectExternalMediaURL("audio/video", fieldPath+".source.url")
 			default:
@@ -1197,13 +1197,13 @@ func normalizeMediaContentBlockWithCtx(b map[string]any, bType, fieldPath string
 		if uStr, _ := sub["url"].(string); strings.TrimSpace(uStr) != "" {
 			uStr = strings.TrimSpace(uStr)
 			if hasPrefixFold(uStr, "data:") {
-				return normalizeDataURIBlockWithCtx(uStr, "", fieldPath+".url", false, true, false, mctx, inToolResult)
+				return normalizeDataURIBlockWithCtx(uStr, "", fieldPath+".url", false, true, isHistorical, mctx, inToolResult)
 			}
 			return nil, rejectExternalMediaURL("audio/video", fieldPath+".url")
 		}
 		dataStr, _ := sub["data"].(string)
 		if hasPrefixFold(strings.TrimSpace(dataStr), "data:") {
-			return normalizeDataURIBlockWithCtx(strings.TrimSpace(dataStr), "", fieldPath+".data", false, true, false, mctx, inToolResult)
+			return normalizeDataURIBlockWithCtx(strings.TrimSpace(dataStr), "", fieldPath+".data", false, true, isHistorical, mctx, inToolResult)
 		}
 		mime := normalizeMimeBase(stringField(sub, "mimeType", "media_type"))
 		if mime == "" {
@@ -1215,7 +1215,7 @@ func normalizeMediaContentBlockWithCtx(b map[string]any, bType, fieldPath string
 				}
 			}
 		}
-		return normalizeMediaAttachmentWithCtx(mctx, mime, dataStr, "", fieldPath+".data", inToolResult)
+		return normalizeMediaAttachmentWithCtx(mctx, mime, dataStr, "", fieldPath+".data", inToolResult, isHistorical)
 	}
 	return nil, newMMError(http.StatusBadRequest, fieldPath, fmt.Sprintf("unsupported media block type %q", bType))
 }
@@ -1358,30 +1358,30 @@ func normalizeContentBlockWithCtx(raw any, fieldPath string, isHistorical bool, 
 		}
 		return normalizeURLOrDataImageBlockWithHistory(uStr, fieldPath, false, isHistorical)
 	case "file", "input_file", "document":
-		return normalizeAnthropicFileOrDocBlockWithCtx(b, fieldPath, mctx, inToolResult)
+		return normalizeAnthropicFileOrDocBlockWithCtx(b, fieldPath, isHistorical, mctx, inToolResult)
 	case "input_audio", "audio", "audio_url", "video", "video_url":
-		return normalizeMediaContentBlockWithCtx(b, bType, fieldPath, mctx, inToolResult)
+		return normalizeMediaContentBlockWithCtx(b, bType, fieldPath, isHistorical, mctx, inToolResult)
 	default:
 		if b["file_id"] != nil {
 			return nil, newMMError(http.StatusBadRequest, fieldPath+".file_id", "hosted file_id references are not supported")
 		}
 		if b["file_data"] != nil {
-			return normalizeAnthropicFileOrDocBlockWithCtx(b, fieldPath, mctx, inToolResult)
+			return normalizeAnthropicFileOrDocBlockWithCtx(b, fieldPath, isHistorical, mctx, inToolResult)
 		}
 		if b["input_audio"] != nil {
-			return normalizeMediaContentBlockWithCtx(b, "input_audio", fieldPath, mctx, inToolResult)
+			return normalizeMediaContentBlockWithCtx(b, "input_audio", fieldPath, isHistorical, mctx, inToolResult)
 		}
 		if b["audio"] != nil {
-			return normalizeMediaContentBlockWithCtx(b, "audio", fieldPath, mctx, inToolResult)
+			return normalizeMediaContentBlockWithCtx(b, "audio", fieldPath, isHistorical, mctx, inToolResult)
 		}
 		if b["video"] != nil {
-			return normalizeMediaContentBlockWithCtx(b, "video", fieldPath, mctx, inToolResult)
+			return normalizeMediaContentBlockWithCtx(b, "video", fieldPath, isHistorical, mctx, inToolResult)
 		}
 		if inl := mapField(b, "inlineData", "inline_data"); inl != nil {
 			return normalizeGeminiInlineAttachmentWithCtx(inl, fieldPath+".inlineData", isHistorical, mctx, inToolResult)
 		}
 		if fd := mapField(b, "fileData", "file_data"); fd != nil {
-			return normalizeGeminiFileAttachmentWithCtx(fd, fieldPath+".fileData", mctx, inToolResult)
+			return normalizeGeminiFileAttachmentWithCtx(fd, fieldPath+".fileData", isHistorical, mctx, inToolResult)
 		}
 		return b, nil
 	}
@@ -1461,23 +1461,23 @@ func normalizeGeminiInlineAttachmentWithCtx(inl map[string]any, fieldPath string
 		return unpackUTF8TextBytes(raw, "inline ("+lowMime+")", fieldPath+".data")
 	}
 	if lowMime == "application/pdf" || strings.HasPrefix(lowMime, "audio/") || strings.HasPrefix(lowMime, "video/") {
-		return normalizeMediaAttachmentWithCtx(mctx, lowMime, data, "", fieldPath+".data", inToolResult)
+		return normalizeMediaAttachmentWithCtx(mctx, lowMime, data, "", fieldPath+".data", inToolResult, isHistorical)
 	}
 	return nil, rejectUnsupportedMedia(lowMime, fieldPath+".mimeType")
 }
 
 func normalizeGeminiFileAttachment(fd map[string]any, fieldPath string) (map[string]any, error) {
-	return normalizeGeminiFileAttachmentWithCtx(fd, fieldPath, nil, false)
+	return normalizeGeminiFileAttachmentWithCtx(fd, fieldPath, false, nil, false)
 }
 
-func normalizeGeminiFileAttachmentWithCtx(fd map[string]any, fieldPath string, mctx *mediaNormalizeContext, inToolResult bool) (map[string]any, error) {
+func normalizeGeminiFileAttachmentWithCtx(fd map[string]any, fieldPath string, isHistorical bool, mctx *mediaNormalizeContext, inToolResult bool) (map[string]any, error) {
 	uri := strings.TrimSpace(stringField(fd, "fileUri", "file_uri"))
 	mime := strings.TrimSpace(stringField(fd, "mimeType", "mime_type"))
 	if uri == "" {
 		return nil, newMMError(http.StatusBadRequest, fieldPath+".fileUri", "fileData missing fileUri")
 	}
 	if hasPrefixFold(uri, "data:") {
-		return normalizeDataURIBlockWithCtx(uri, "", fieldPath+".fileUri", true, true, false, mctx, inToolResult)
+		return normalizeDataURIBlockWithCtx(uri, "", fieldPath+".fileUri", true, true, isHistorical, mctx, inToolResult)
 	}
 	if mime != "" {
 		lowMime := normalizeMimeBase(mime)

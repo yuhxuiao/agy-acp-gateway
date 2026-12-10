@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -439,7 +440,24 @@ func (c *ReversibleSessionCodec) seedMessageBlockReadOnly(b map[string]any) {
 		return
 	case "media_relay":
 		if fname, ok := b["filename"].(string); ok && fname != "" {
-			c.seedOutboundTextReadOnly(fname)
+			seedCandidate := func(s string) {
+				if s == "" {
+					return
+				}
+				c.seedOutboundTextReadOnly(s)
+				if _, tail := splitNativeAttachmentURIPrefix("attachment-1-" + s); tail != "" && tail != s {
+					c.seedOutboundTextReadOnly(tail)
+				}
+			}
+			seedCandidate(fname)
+			mime, _ := b["mimeType"].(string)
+			rawSafe, fullSafe := sanitizeNativeMediaFilenameForSeed(fname, mime)
+			if rawSafe != "" && rawSafe != fname {
+				seedCandidate(rawSafe)
+			}
+			if fullSafe != "" && fullSafe != rawSafe && fullSafe != fname {
+				seedCandidate(fullSafe)
+			}
 		}
 		return
 	case "text", "input_text", "output_text":
@@ -491,6 +509,120 @@ func (c *ReversibleSessionCodec) seedMessageContentReadOnly(content any) {
 	}
 }
 
+func nativeMediaExtForMime(mime string) string {
+	m := strings.ToLower(strings.TrimSpace(mime))
+	if idx := strings.IndexByte(m, ';'); idx >= 0 {
+		m = strings.TrimSpace(m[:idx])
+	}
+	switch m {
+	case "application/pdf":
+		return ".pdf"
+	case "audio/wav", "audio/x-wav":
+		return ".wav"
+	case "audio/mp3", "audio/mpeg":
+		return ".mp3"
+	case "audio/mp4", "audio/m4a", "audio/x-m4a":
+		return ".m4a"
+	case "audio/webm", "video/webm":
+		return ".webm"
+	case "audio/aac":
+		return ".aac"
+	case "audio/ogg":
+		return ".ogg"
+	case "audio/flac":
+		return ".flac"
+	case "audio/opus":
+		return ".opus"
+	case "audio/amr":
+		return ".amr"
+	case "video/mp4":
+		return ".mp4"
+	case "video/quicktime":
+		return ".mov"
+	case "video/3gpp":
+		return ".3gp"
+	case "video/x-m4v":
+		return ".m4v"
+	default:
+		return ".bin"
+	}
+}
+
+func sanitizeNativeMediaFilenameForSeed(fname, mime string) (rawSafe, fullSafe string) {
+	base := strings.TrimSpace(fname)
+	base = strings.ReplaceAll(base, "\\", "/")
+	if base != "" {
+		base = path.Base(base)
+	}
+	if base == "" || base == "." || base == ".." || base == "/" {
+		base = "attachment"
+	}
+	var b strings.Builder
+	b.Grow(len(base))
+	for _, r := range base {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	safe := strings.TrimLeft(b.String(), "._-")
+	if safe == "" {
+		safe = "attachment"
+	}
+	rawSafe = safe
+	if strings.TrimSpace(mime) == "" {
+		return rawSafe, rawSafe
+	}
+	ext := nativeMediaExtForMime(mime)
+	lowerSafe := strings.ToLower(safe)
+	lowerExt := strings.ToLower(ext)
+	var stem string
+	if strings.HasSuffix(lowerSafe, lowerExt) {
+		stem = safe[:len(safe)-len(ext)]
+	} else {
+		stem = strings.TrimRight(safe, ".")
+	}
+	stem = strings.TrimRight(stem, "._-")
+	if stem == "" {
+		stem = "attachment"
+	}
+	maxStem := 64 - len(ext)
+	if maxStem < 1 {
+		maxStem = 1
+	}
+	if len(stem) > maxStem {
+		stem = stem[:maxStem]
+	}
+	return rawSafe, stem + ext
+}
+
+func splitNativeAttachmentURIPrefix(s string) (prefix, rest string) {
+	const lead = "attachment-"
+	if !strings.HasPrefix(s, lead) {
+		return "", s
+	}
+	i := len(lead)
+	d1 := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == d1 || i >= len(s) || s[i] != '-' {
+		return "", s
+	}
+	i++
+	end := i
+	d2 := i
+	j := i
+	for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+		j++
+	}
+	if j > d2 && j < len(s) && s[j] == '-' {
+		end = j + 1
+	}
+	return s[:end], s[end:]
+}
+
 // EncodePromptBlocks returns a shallow copy of ACP prompt blocks with text encoded by the codec.
 func (c *ReversibleSessionCodec) EncodePromptBlocks(blocks []map[string]any) []map[string]any {
 	if c == nil || len(blocks) == 0 {
@@ -512,6 +644,11 @@ func (c *ReversibleSessionCodec) EncodePromptBlocks(blocks []map[string]any) []m
 			}
 			if rt, okT := resCp["text"].(string); okT && rt != "" {
 				resCp["text"] = c.EncodeOutboundText(rt)
+			}
+			if ru, okU := resCp["uri"].(string); okU && strings.HasPrefix(ru, "file:///") {
+				rawPath := strings.TrimPrefix(ru, "file:///")
+				prefix, stem := splitNativeAttachmentURIPrefix(rawPath)
+				resCp["uri"] = "file:///" + prefix + c.EncodeOutboundText(stem)
 			}
 			cp["resource"] = resCp
 		}
