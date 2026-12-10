@@ -124,27 +124,29 @@ type Snapshot struct {
 	ChildAccountWorker           bool
 	AccountsFile                 string
 	// MonitorTripRouting / MonitorTripHop / MonitorBudget*: monitor budget governor v3 (see monitor_trip.go, monitor_budget.go).
-	MonitorTripRouting         bool
-	MonitorTripHop             bool
-	MonitorBudgetSpread        bool
-	MonitorSoftCapUltra        int
-	MonitorSoftCapUltraEnvSet  bool
-	MonitorDrainCapUltra       int
-	MonitorDrainCapUltraEnvSet bool
-	MonitorHardCapUltra        int
-	MonitorHardCapUltraEnvSet  bool
-	MonitorSoftCapPro          int
-	MonitorSoftCapProEnvSet    bool
-	MonitorDrainCapPro         int
-	MonitorDrainCapProEnvSet   bool
-	MonitorHardCapPro          int
-	MonitorHardCapProEnvSet    bool
-	IgnoreBurnAnomaly          bool
-	ProxyPresetsFile           string
-	ResinProxyToken            string
-	ResinHost                  string
-	AccountPlanTierHint        string
-	AccountPlanTierOverride    string
+	MonitorTripRouting              bool
+	MonitorTripHop                  bool
+	MonitorBudgetSpread             bool
+	MonitorRtRingAssumeActive       bool
+	MonitorRtRingAssumeActiveEnvSet bool
+	MonitorSoftCapUltra             int
+	MonitorSoftCapUltraEnvSet       bool
+	MonitorDrainCapUltra            int
+	MonitorDrainCapUltraEnvSet      bool
+	MonitorHardCapUltra             int
+	MonitorHardCapUltraEnvSet       bool
+	MonitorSoftCapPro               int
+	MonitorSoftCapProEnvSet         bool
+	MonitorDrainCapPro              int
+	MonitorDrainCapProEnvSet        bool
+	MonitorHardCapPro               int
+	MonitorHardCapProEnvSet         bool
+	IgnoreBurnAnomaly               bool
+	ProxyPresetsFile                string
+	ResinProxyToken                 string
+	ResinHost                       string
+	AccountPlanTierHint             string
+	AccountPlanTierOverride         string
 }
 
 // DashboardPeerConfig describes a peer gateway instance aggregated into the primary dashboard.
@@ -453,137 +455,146 @@ func LoadFromEnv() *Snapshot {
 	monSoftPro, monSoftProSet := envIntWithSet("AGY_MONITOR_SOFT_CAP_PRO", 2100)
 	monDrainPro, monDrainProSet := envIntWithSet("AGY_MONITOR_DRAIN_CAP_PRO", 2900)
 	monHardPro, monHardProSet := envIntWithSet("AGY_MONITOR_HARD_CAP_PRO", 3400)
+	monRtAssume, monRtAssumeSet := false, false
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AGY_MONITOR_RT_ASSUME_ACTIVE"))) {
+	case "1", "true", "yes", "on":
+		monRtAssume, monRtAssumeSet = true, true
+	case "0", "false", "no", "off":
+		monRtAssume, monRtAssumeSet = false, true
+	}
 	blockedAgyVersionsRaw, blockedAgyVersionsEnvSet := os.LookupEnv("AGY_BLOCKED_VERSIONS")
 	return &Snapshot{
-		ProjectHome:                  home,
-		PatchedAgyBin:                EnvStr("AGY_ACP_BIN", filepath.Join(home, "bin", "agy-acp-900k")),
-		PureApiHome:                  EnvStr("AGY_PURE_API_HOME", filepath.Join(home, "runtime", "pure-api-home")),
-		DefaultCwd:                   EnvStr("AGY_DEFAULT_CWD", os.TempDir()),
-		MaxLiveWorkers:               maxLiveWorkers,
-		GlobalMaxLiveWorkers:         globalMaxLiveWorkers,
-		GlobalIdleTarget:             globalIdleTarget,
-		GlobalIdleTargetEnvSet:       globalIdleTargetSet,
-		GlobalBurstMaxLiveWorkers:    globalBurstMax,
-		GlobalBurstMaxEnvSet:         globalBurstMaxSet,
-		ParentDashPort:               parentDashPort,
-		MemPressureWarnPct:           memWarnPct,
-		MemPressureHighPct:           memHighPct,
-		ImageCacheMaxMB:              imageCacheMaxMB,
-		MaxProbeWorkers:              EnvInt("AGY_MAX_PROBE_WORKERS", 1),
-		MaxConcurrentPrompts:         maxConcurrentPrompts,
-		MaxConcurrentPromptsEnvSet:   maxPromptsEnvSet,
-		PromptIdleTimeout:            promptIdleTimeout,
-		PromptMaxDuration:            promptMaxDuration,
-		PromptFirstChunkTimeout:      time.Duration(firstChunkSec) * time.Second,
-		PromptThoughtIdleTimeout:     time.Duration(thoughtIdleSec) * time.Second,
-		PromptStreamIdleTimeout:      time.Duration(streamIdleSec) * time.Second,
-		PromptToolStreamIdleTimeout:  time.Duration(toolStreamIdleSec) * time.Second,
-		PromptToolStreamIdleEnvSet:   toolStreamIdleSet && toolStreamIdleSec > 0,
-		IdleWorkerTtl:                time.Duration(EnvInt("AGY_IDLE_WORKER_TTL_SEC", 180)) * time.Second,
-		IdleWorkerTtlEnvSet:          strings.TrimSpace(os.Getenv("AGY_IDLE_WORKER_TTL_SEC")) != "",
-		ParkedTtl:                    parkedDur,
-		ParkedTtlEnvSet:              parkedSec > 0,
-		MaxToolRelays:                maxRelays,
-		MaxToolRelaysEnvSet:          maxRelaysEnvSet,
-		ToolRelayMs:                  toolRelayMs,
-		ToolRelaySec:                 toolRelaySec,
-		ToolRelaySecEnvSet:           toolRelaySecEnvSet,
-		MaxBodyBytes:                 int64(EnvInt("AGY_MAX_BODY_MB", 64)) * 1024 * 1024,
-		allowedCorsOrigins:           ParseCorsOrigins(os.Getenv("AGY_CORS_ORIGINS")),
-		ListenHost:                   EnvStr("AGY_LISTEN_HOST", "127.0.0.1"),
-		GatewayPort:                  EnvInt("AGY_GW_PORT", 18890),
-		DashboardPort:                EnvInt("AGY_DASH_PORT", 18891),
-		GatewayLogFile:               EnvStr("AGY_GW_LOG", filepath.Join(home, "logs", "gateway.log")),
-		GatewayStateDB:               EnvStr("AGY_STATE_DB", filepath.Join(home, "runtime", "gateway.db")),
-		WafRewriteRulesFile:          strings.TrimSpace(os.Getenv("AGY_WAF_RULES_FILE")),
-		WafAutoBisectEnabled:         EnvBool("AGY_WAF_AUTOBISECT", true),
-		TosTrippedFile:               EnvStr("AGY_TOS_TRIPPED_FILE", filepath.Join(home, "runtime", "tos-tripped")),
-		TmpLogFile:                   strings.TrimSpace(os.Getenv("AGY_GW_TMPLOG")),
-		McpTrace:                     os.Getenv("AGY_MCP_TRACE") == "1",
-		LogHeaders:                   os.Getenv("AGY_LOG_HEADERS") == "1",
-		UseG1Credits:                 os.Getenv("AGY_USE_G1_CREDITS") == "1",
-		CacheWarnMinTokens:           EnvInt("AGY_CACHE_WARN_MIN_TOKENS", 80000),
-		CacheWarnStreak:              EnvInt("AGY_CACHE_WARN_STREAK", 3),
-		PrefillCancelMinElap:         time.Duration(EnvInt("AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC", 30)) * time.Second,
-		PrefillCancelGrace:           time.Duration(EnvInt("AGY_PREFILL_CANCEL_GRACE_SEC", 45)) * time.Second,
-		PrefillMinElapEnvSet:         strings.TrimSpace(os.Getenv("AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC")) != "",
-		PrefillGraceEnvSet:           strings.TrimSpace(os.Getenv("AGY_PREFILL_CANCEL_GRACE_SEC")) != "",
-		CapacityFallbackTTL:          capFallbackTTL,
-		CapacityFallbackMaxTTL:       capFallbackMaxTTL,
-		MaxImagesGemini:              EnvInt("AGY_MAX_IMAGES_GEMINI", 200),
-		MaxImagesClaude:              EnvInt("AGY_MAX_IMAGES_CLAUDE", 100),
-		MaxImageBytes:                EnvInt("AGY_MAX_IMAGE_BYTES", 10*1024*1024),
-		MaxPromptImageBytes:          EnvInt("AGY_MAX_PROMPT_IMAGE_BYTES", 32*1024*1024),
-		MaxTextFileBytes:             EnvInt("AGY_MAX_TEXT_FILE_BYTES", 2*1024*1024),
-		FetchRemoteImages:            EnvBool("AGY_FETCH_IMAGES", true),
-		MediaRelayEnabled:            EnvBool("AGY_MEDIA_RELAY", false),
-		MediaRelayMaxBytes:           mediaRelayMaxBytes,
-		MediaRelayMaxFiles:           mediaRelayMaxFiles,
-		MediaRelayMaxConcurrency:     mediaRelayMaxConcurrency,
-		PdfTextFastpathEnabled:       EnvBool("AGY_PDF_TEXT_FASTPATH", true),
-		ConvKeepDays:                 EnvIntAllowSigned("AGY_CONV_KEEP_DAYS", 0),
-		ConvMaxMB:                    EnvIntAllowSigned("AGY_CONV_MAX_MB", 0),
-		AcpLogKeepDays:               EnvIntAllowSigned("AGY_ACP_LOG_KEEP_DAYS", 0),
-		AcpLogMaxMB:                  EnvIntAllowSigned("AGY_ACP_LOG_MAX_MB", 64),
-		EngineIdleGraceSec:           EnvIntAllowSigned("AGY_ENGINE_IDLE_GRACE_SEC", 1800),
-		EngineIdleGraceEnvSet:        strings.TrimSpace(os.Getenv("AGY_ENGINE_IDLE_GRACE_SEC")) != "",
-		AcpRecordDir:                 strings.TrimSpace(os.Getenv("AGY_ACP_RECORD")),
-		AppDataLink:                  strings.TrimSpace(os.Getenv("AGY_APPDATA_LINK")),
-		ConvDirEnv:                   strings.TrimSpace(os.Getenv("AGY_CONV_DIR")),
-		AppConvDirRaw:                strings.TrimSpace(os.Getenv("AGY_APP_CONV_DIR")),
-		UpgradeDirEnv:                strings.TrimSpace(os.Getenv("AGY_UPGRADE_DIR")),
-		BlockedAgyVersionsRaw:        blockedAgyVersionsRaw,
-		BlockedAgyVersionsEnvSet:     blockedAgyVersionsEnvSet,
-		AgyAcpAgentMode:              EnvStr("AGY_ACP_AGENT_MODE", "auto"),
-		AgyAcpShadowBuiltinSkills:    EnvBool("AGY_ACP_SHADOW_BUILTIN_SKILLS", false),
-		FakeAcpVersion:               strings.TrimSpace(os.Getenv("FAKE_ACP_VERSION")),
-		UpstreamProxy:                strings.TrimSpace(os.Getenv("AGY_UPSTREAM_PROXY")),
-		ChildGoMemLimit:              EnvStr("AGY_CHILD_GOMEMLIMIT", "220MiB"),
-		ChildGatewayGoMemLimit:       EnvStr("AGY_CHILD_GATEWAY_GOMEMLIMIT", DefaultChildGatewayGoMemLimitForMB(DetectHostMemLimitMB())),
-		ChildGatewayGoMemLimitEnvSet: childGwMemEnvSet,
-		ChildGoGC:                    EnvStr("AGY_CHILD_GOGC", "60"),
-		QuotaBin:                     strings.TrimSpace(os.Getenv("AGY_QUOTA_BIN")),
-		AuxCLILockFile:               strings.TrimSpace(os.Getenv("AGY_AUX_CLI_LOCK_FILE")),
-		APIKeysRaw:                   os.Getenv("AGY_API_KEYS"),
-		APIKeysFile:                  os.Getenv("AGY_API_KEYS_FILE"),
-		DashboardPassword:            os.Getenv("AGY_DASHBOARD_PASSWORD"),
-		DashboardPasswordFile:        strings.TrimSpace(os.Getenv("AGY_DASHBOARD_PASSWORD_FILE")),
-		ClientKeysFile:               strings.TrimSpace(os.Getenv("AGY_CLIENT_KEYS_FILE")),
-		GoGC:                         gogc,
-		GoMemLimit:                   gomem,
-		RouteClaudeNames:             os.Getenv("AGY_ROUTE_CLAUDE_NAMES") == "1",
-		ExposeTierModels:             os.Getenv("AGY_EXPOSE_TIER_MODELS") == "1",
-		DefaultModel:                 strings.TrimSpace(os.Getenv("AGY_DEFAULT_MODEL")),
-		ContextGemini:                EnvInt("AGY_CONTEXT_GEMINI", 1048576),
-		TranscriptCharsGemini:        EnvInt("AGY_TRANSCRIPT_CHARS_GEMINI", 1800000),
-		ContextClaude:                EnvInt("AGY_CONTEXT_CLAUDE", 1048576),
-		TranscriptCharsClaude:        EnvInt("AGY_TRANSCRIPT_CHARS_CLAUDE", 1800000),
-		InstanceID:                   EnvStr("AGY_INSTANCE_ID", "primary"),
-		InstanceLabel:                EnvStr("AGY_INSTANCE_LABEL", "主实例"),
-		DashboardPeers:               ParseDashboardPeers(os.Getenv("AGY_DASHBOARD_PEERS")),
-		ChildAccountWorker:           os.Getenv("AGY_CHILD_ACCOUNT_WORKER") == "1",
-		AccountsFile:                 strings.TrimSpace(os.Getenv("AGY_ACCOUNTS_FILE")),
-		MonitorTripRouting:           EnvBool("AGY_MONITOR_TRIP_ROUTING", true),
-		MonitorTripHop:               EnvBool("AGY_MONITOR_TRIP_HOP", true),
-		MonitorBudgetSpread:          EnvBool("AGY_MONITOR_BUDGET_SPREAD", true),
-		MonitorSoftCapUltra:          monSoftUltra,
-		MonitorSoftCapUltraEnvSet:    monSoftUltraSet,
-		MonitorDrainCapUltra:         monDrainUltra,
-		MonitorDrainCapUltraEnvSet:   monDrainUltraSet,
-		MonitorHardCapUltra:          monHardUltra,
-		MonitorHardCapUltraEnvSet:    monHardUltraSet,
-		MonitorSoftCapPro:            monSoftPro,
-		MonitorSoftCapProEnvSet:      monSoftProSet,
-		MonitorDrainCapPro:           monDrainPro,
-		MonitorDrainCapProEnvSet:     monDrainProSet,
-		MonitorHardCapPro:            monHardPro,
-		MonitorHardCapProEnvSet:      monHardProSet,
-		IgnoreBurnAnomaly:            EnvBool("AGY_IGNORE_BURN_ANOMALY", false),
-		ProxyPresetsFile:             strings.TrimSpace(os.Getenv("AGY_PROXY_PRESETS_FILE")),
-		ResinProxyToken:              strings.TrimSpace(os.Getenv("AGY_RESIN_PROXY_TOKEN")),
-		ResinHost:                    EnvStr("AGY_RESIN_HOST", "resin:2260"),
-		AccountPlanTierHint:          strings.TrimSpace(os.Getenv("AGY_ACCOUNT_PLAN_TIER_HINT")),
-		AccountPlanTierOverride:      strings.TrimSpace(os.Getenv("AGY_ACCOUNT_PLAN_TIER_OVERRIDE")),
+		ProjectHome:                     home,
+		PatchedAgyBin:                   EnvStr("AGY_ACP_BIN", filepath.Join(home, "bin", "agy-acp-900k")),
+		PureApiHome:                     EnvStr("AGY_PURE_API_HOME", filepath.Join(home, "runtime", "pure-api-home")),
+		DefaultCwd:                      EnvStr("AGY_DEFAULT_CWD", os.TempDir()),
+		MaxLiveWorkers:                  maxLiveWorkers,
+		GlobalMaxLiveWorkers:            globalMaxLiveWorkers,
+		GlobalIdleTarget:                globalIdleTarget,
+		GlobalIdleTargetEnvSet:          globalIdleTargetSet,
+		GlobalBurstMaxLiveWorkers:       globalBurstMax,
+		GlobalBurstMaxEnvSet:            globalBurstMaxSet,
+		ParentDashPort:                  parentDashPort,
+		MemPressureWarnPct:              memWarnPct,
+		MemPressureHighPct:              memHighPct,
+		ImageCacheMaxMB:                 imageCacheMaxMB,
+		MaxProbeWorkers:                 EnvInt("AGY_MAX_PROBE_WORKERS", 1),
+		MaxConcurrentPrompts:            maxConcurrentPrompts,
+		MaxConcurrentPromptsEnvSet:      maxPromptsEnvSet,
+		PromptIdleTimeout:               promptIdleTimeout,
+		PromptMaxDuration:               promptMaxDuration,
+		PromptFirstChunkTimeout:         time.Duration(firstChunkSec) * time.Second,
+		PromptThoughtIdleTimeout:        time.Duration(thoughtIdleSec) * time.Second,
+		PromptStreamIdleTimeout:         time.Duration(streamIdleSec) * time.Second,
+		PromptToolStreamIdleTimeout:     time.Duration(toolStreamIdleSec) * time.Second,
+		PromptToolStreamIdleEnvSet:      toolStreamIdleSet && toolStreamIdleSec > 0,
+		IdleWorkerTtl:                   time.Duration(EnvInt("AGY_IDLE_WORKER_TTL_SEC", 180)) * time.Second,
+		IdleWorkerTtlEnvSet:             strings.TrimSpace(os.Getenv("AGY_IDLE_WORKER_TTL_SEC")) != "",
+		ParkedTtl:                       parkedDur,
+		ParkedTtlEnvSet:                 parkedSec > 0,
+		MaxToolRelays:                   maxRelays,
+		MaxToolRelaysEnvSet:             maxRelaysEnvSet,
+		ToolRelayMs:                     toolRelayMs,
+		ToolRelaySec:                    toolRelaySec,
+		ToolRelaySecEnvSet:              toolRelaySecEnvSet,
+		MaxBodyBytes:                    int64(EnvInt("AGY_MAX_BODY_MB", 64)) * 1024 * 1024,
+		allowedCorsOrigins:              ParseCorsOrigins(os.Getenv("AGY_CORS_ORIGINS")),
+		ListenHost:                      EnvStr("AGY_LISTEN_HOST", "127.0.0.1"),
+		GatewayPort:                     EnvInt("AGY_GW_PORT", 18890),
+		DashboardPort:                   EnvInt("AGY_DASH_PORT", 18891),
+		GatewayLogFile:                  EnvStr("AGY_GW_LOG", filepath.Join(home, "logs", "gateway.log")),
+		GatewayStateDB:                  EnvStr("AGY_STATE_DB", filepath.Join(home, "runtime", "gateway.db")),
+		WafRewriteRulesFile:             strings.TrimSpace(os.Getenv("AGY_WAF_RULES_FILE")),
+		WafAutoBisectEnabled:            EnvBool("AGY_WAF_AUTOBISECT", true),
+		TosTrippedFile:                  EnvStr("AGY_TOS_TRIPPED_FILE", filepath.Join(home, "runtime", "tos-tripped")),
+		TmpLogFile:                      strings.TrimSpace(os.Getenv("AGY_GW_TMPLOG")),
+		McpTrace:                        os.Getenv("AGY_MCP_TRACE") == "1",
+		LogHeaders:                      os.Getenv("AGY_LOG_HEADERS") == "1",
+		UseG1Credits:                    os.Getenv("AGY_USE_G1_CREDITS") == "1",
+		CacheWarnMinTokens:              EnvInt("AGY_CACHE_WARN_MIN_TOKENS", 80000),
+		CacheWarnStreak:                 EnvInt("AGY_CACHE_WARN_STREAK", 3),
+		PrefillCancelMinElap:            time.Duration(EnvInt("AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC", 30)) * time.Second,
+		PrefillCancelGrace:              time.Duration(EnvInt("AGY_PREFILL_CANCEL_GRACE_SEC", 45)) * time.Second,
+		PrefillMinElapEnvSet:            strings.TrimSpace(os.Getenv("AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC")) != "",
+		PrefillGraceEnvSet:              strings.TrimSpace(os.Getenv("AGY_PREFILL_CANCEL_GRACE_SEC")) != "",
+		CapacityFallbackTTL:             capFallbackTTL,
+		CapacityFallbackMaxTTL:          capFallbackMaxTTL,
+		MaxImagesGemini:                 EnvInt("AGY_MAX_IMAGES_GEMINI", 200),
+		MaxImagesClaude:                 EnvInt("AGY_MAX_IMAGES_CLAUDE", 100),
+		MaxImageBytes:                   EnvInt("AGY_MAX_IMAGE_BYTES", 10*1024*1024),
+		MaxPromptImageBytes:             EnvInt("AGY_MAX_PROMPT_IMAGE_BYTES", 32*1024*1024),
+		MaxTextFileBytes:                EnvInt("AGY_MAX_TEXT_FILE_BYTES", 2*1024*1024),
+		FetchRemoteImages:               EnvBool("AGY_FETCH_IMAGES", true),
+		MediaRelayEnabled:               EnvBool("AGY_MEDIA_RELAY", false),
+		MediaRelayMaxBytes:              mediaRelayMaxBytes,
+		MediaRelayMaxFiles:              mediaRelayMaxFiles,
+		MediaRelayMaxConcurrency:        mediaRelayMaxConcurrency,
+		PdfTextFastpathEnabled:          EnvBool("AGY_PDF_TEXT_FASTPATH", true),
+		ConvKeepDays:                    EnvIntAllowSigned("AGY_CONV_KEEP_DAYS", 0),
+		ConvMaxMB:                       EnvIntAllowSigned("AGY_CONV_MAX_MB", 0),
+		AcpLogKeepDays:                  EnvIntAllowSigned("AGY_ACP_LOG_KEEP_DAYS", 0),
+		AcpLogMaxMB:                     EnvIntAllowSigned("AGY_ACP_LOG_MAX_MB", 64),
+		EngineIdleGraceSec:              EnvIntAllowSigned("AGY_ENGINE_IDLE_GRACE_SEC", 1800),
+		EngineIdleGraceEnvSet:           strings.TrimSpace(os.Getenv("AGY_ENGINE_IDLE_GRACE_SEC")) != "",
+		AcpRecordDir:                    strings.TrimSpace(os.Getenv("AGY_ACP_RECORD")),
+		AppDataLink:                     strings.TrimSpace(os.Getenv("AGY_APPDATA_LINK")),
+		ConvDirEnv:                      strings.TrimSpace(os.Getenv("AGY_CONV_DIR")),
+		AppConvDirRaw:                   strings.TrimSpace(os.Getenv("AGY_APP_CONV_DIR")),
+		UpgradeDirEnv:                   strings.TrimSpace(os.Getenv("AGY_UPGRADE_DIR")),
+		BlockedAgyVersionsRaw:           blockedAgyVersionsRaw,
+		BlockedAgyVersionsEnvSet:        blockedAgyVersionsEnvSet,
+		AgyAcpAgentMode:                 EnvStr("AGY_ACP_AGENT_MODE", "auto"),
+		AgyAcpShadowBuiltinSkills:       EnvBool("AGY_ACP_SHADOW_BUILTIN_SKILLS", false),
+		FakeAcpVersion:                  strings.TrimSpace(os.Getenv("FAKE_ACP_VERSION")),
+		UpstreamProxy:                   strings.TrimSpace(os.Getenv("AGY_UPSTREAM_PROXY")),
+		ChildGoMemLimit:                 EnvStr("AGY_CHILD_GOMEMLIMIT", "220MiB"),
+		ChildGatewayGoMemLimit:          EnvStr("AGY_CHILD_GATEWAY_GOMEMLIMIT", DefaultChildGatewayGoMemLimitForMB(DetectHostMemLimitMB())),
+		ChildGatewayGoMemLimitEnvSet:    childGwMemEnvSet,
+		ChildGoGC:                       EnvStr("AGY_CHILD_GOGC", "60"),
+		QuotaBin:                        strings.TrimSpace(os.Getenv("AGY_QUOTA_BIN")),
+		AuxCLILockFile:                  strings.TrimSpace(os.Getenv("AGY_AUX_CLI_LOCK_FILE")),
+		APIKeysRaw:                      os.Getenv("AGY_API_KEYS"),
+		APIKeysFile:                     os.Getenv("AGY_API_KEYS_FILE"),
+		DashboardPassword:               os.Getenv("AGY_DASHBOARD_PASSWORD"),
+		DashboardPasswordFile:           strings.TrimSpace(os.Getenv("AGY_DASHBOARD_PASSWORD_FILE")),
+		ClientKeysFile:                  strings.TrimSpace(os.Getenv("AGY_CLIENT_KEYS_FILE")),
+		GoGC:                            gogc,
+		GoMemLimit:                      gomem,
+		RouteClaudeNames:                os.Getenv("AGY_ROUTE_CLAUDE_NAMES") == "1",
+		ExposeTierModels:                os.Getenv("AGY_EXPOSE_TIER_MODELS") == "1",
+		DefaultModel:                    strings.TrimSpace(os.Getenv("AGY_DEFAULT_MODEL")),
+		ContextGemini:                   EnvInt("AGY_CONTEXT_GEMINI", 1048576),
+		TranscriptCharsGemini:           EnvInt("AGY_TRANSCRIPT_CHARS_GEMINI", 1800000),
+		ContextClaude:                   EnvInt("AGY_CONTEXT_CLAUDE", 1048576),
+		TranscriptCharsClaude:           EnvInt("AGY_TRANSCRIPT_CHARS_CLAUDE", 1800000),
+		InstanceID:                      EnvStr("AGY_INSTANCE_ID", "primary"),
+		InstanceLabel:                   EnvStr("AGY_INSTANCE_LABEL", "主实例"),
+		DashboardPeers:                  ParseDashboardPeers(os.Getenv("AGY_DASHBOARD_PEERS")),
+		ChildAccountWorker:              os.Getenv("AGY_CHILD_ACCOUNT_WORKER") == "1",
+		AccountsFile:                    strings.TrimSpace(os.Getenv("AGY_ACCOUNTS_FILE")),
+		MonitorTripRouting:              EnvBool("AGY_MONITOR_TRIP_ROUTING", true),
+		MonitorTripHop:                  EnvBool("AGY_MONITOR_TRIP_HOP", true),
+		MonitorBudgetSpread:             EnvBool("AGY_MONITOR_BUDGET_SPREAD", true),
+		MonitorRtRingAssumeActive:       monRtAssume,
+		MonitorRtRingAssumeActiveEnvSet: monRtAssumeSet,
+		MonitorSoftCapUltra:             monSoftUltra,
+		MonitorSoftCapUltraEnvSet:       monSoftUltraSet,
+		MonitorDrainCapUltra:            monDrainUltra,
+		MonitorDrainCapUltraEnvSet:      monDrainUltraSet,
+		MonitorHardCapUltra:             monHardUltra,
+		MonitorHardCapUltraEnvSet:       monHardUltraSet,
+		MonitorSoftCapPro:               monSoftPro,
+		MonitorSoftCapProEnvSet:         monSoftProSet,
+		MonitorDrainCapPro:              monDrainPro,
+		MonitorDrainCapProEnvSet:        monDrainProSet,
+		MonitorHardCapPro:               monHardPro,
+		MonitorHardCapProEnvSet:         monHardProSet,
+		IgnoreBurnAnomaly:               EnvBool("AGY_IGNORE_BURN_ANOMALY", false),
+		ProxyPresetsFile:                strings.TrimSpace(os.Getenv("AGY_PROXY_PRESETS_FILE")),
+		ResinProxyToken:                 strings.TrimSpace(os.Getenv("AGY_RESIN_PROXY_TOKEN")),
+		ResinHost:                       EnvStr("AGY_RESIN_HOST", "resin:2260"),
+		AccountPlanTierHint:             strings.TrimSpace(os.Getenv("AGY_ACCOUNT_PLAN_TIER_HINT")),
+		AccountPlanTierOverride:         strings.TrimSpace(os.Getenv("AGY_ACCOUNT_PLAN_TIER_OVERRIDE")),
 	}
 }
 

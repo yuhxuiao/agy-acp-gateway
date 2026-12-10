@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"agy-acp-gateway-go/internal/protocol"
 )
@@ -2068,7 +2069,9 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 	servedModel := protocol.ResolveImageGenResponseModel(reqModel)
 
 	cleanPath, _ := extractGeminiPathKey(r.URL.Path)
+	start := time.Now()
 	LogEvent("HTTP_REQ", fmt.Sprintf("REQ #%d %s %s (image-gen)", reqID, r.Method, cleanPath), map[string]any{
+		"reqId":          reqID,
 		"requestedModel": reqModel,
 		"servedModel":    servedModel,
 		"stream":         isStream,
@@ -2084,16 +2087,19 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 		promptTok = 1
 	}
 
+	reqCtx, obs := withImageGenReqContext(r.Context(), reqID)
 	if !isStream {
-		results, imgErr := generateImageBatch(r.Context(), reqID, params, absPaths)
+		results, imgErr := generateImageBatch(reqCtx, reqID, params, absPaths)
 		if imgErr != nil {
 			recordPrimaryDirectOutcome(r, imgErr.StatusCode, imgErr.ErrType, "", imgErr.Message)
+			logImageGenErr(reqID, "gemini_v1beta", cleanPath, reqModel, servedModel, imgErr, obs.capacityRetries.Load(), time.Since(start))
 			if imgErr.StatusCode == 499 {
 				return
 			}
 			writeGeminiError(w, imgErr.StatusCode, imgErr.Message)
 			return
 		}
+		count, totalBytes := sumGeneratedImageBytes(results)
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("X-Agy-Served-Model", servedModel)
 		bw := bufio.NewWriterSize(w, 32*1024)
@@ -2105,6 +2111,7 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 			results[i].Raw = nil
 		}
 		results = nil
+		logImageGenDone(reqID, "gemini_v1beta", cleanPath, reqModel, servedModel, count, totalBytes, obs.capacityRetries.Load(), time.Since(start))
 		return
 	}
 
@@ -2129,10 +2136,11 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 	})
 	defer stream.StopHeartbeat()
 
-	results, imgErr := generateImageBatch(r.Context(), reqID, params, absPaths)
+	results, imgErr := generateImageBatch(reqCtx, reqID, params, absPaths)
 	stream.StopHeartbeat()
 	if imgErr != nil {
 		recordPrimaryDirectOutcome(r, imgErr.StatusCode, imgErr.ErrType, "", imgErr.Message)
+		logImageGenErr(reqID, "gemini_v1beta", cleanPath, reqModel, servedModel, imgErr, obs.capacityRetries.Load(), time.Since(start))
 		if imgErr.StatusCode == 499 {
 			return
 		}
@@ -2153,6 +2161,7 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 		return
 	}
 
+	count, totalBytes := sumGeneratedImageBytes(results)
 	stream.DoLocked(func(sw *protocol.StreamWriter) {
 		sw.WriteStream(func(out io.Writer) error {
 			bw := bufio.NewWriterSize(out, 32*1024)
@@ -2184,4 +2193,5 @@ func (gs *GatewayServer) handleGeminiImageGenerateContent(w http.ResponseWriter,
 		results[i].Raw = nil
 	}
 	results = nil
+	logImageGenDone(reqID, "gemini_v1beta", cleanPath, reqModel, servedModel, count, totalBytes, obs.capacityRetries.Load(), time.Since(start))
 }

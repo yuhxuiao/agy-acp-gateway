@@ -3824,12 +3824,58 @@ func (s *AcpProjectSession) resumeParkedTurnInternal(ctx context.Context, matche
 		}
 
 		primaryID := ""
-		// Prefer actively awaited / relayed calls over un-awaited pre-dispatched siblings.
+		// Prefer actively awaited non-pending calls (ActiveWaiters > 0) ahead of 0-waiter
+		// relayed calls so live MCP waiters receive the full user interrupt payload.
 		for i := len(s.LastDeliveredCallIDs) - 1; i >= 0; i-- {
 			cand := s.LastDeliveredCallIDs[i]
-			if p, ok := s.ParkedCalls[cand]; ok && !isPendingSib(cand, p) && s.RelayedCalls[cand] != nil {
+			if p, ok := s.ParkedCalls[cand]; ok && p != nil && !isPendingSib(cand, p) && p.ActiveWaiters > 0 {
 				primaryID = cand
 				break
+			}
+		}
+		if primaryID == "" && len(s.ParkedCalls) > 0 {
+			ids := make([]string, 0, len(s.ParkedCalls))
+			for id, p := range s.ParkedCalls {
+				if p != nil && !isPendingSib(id, p) && p.ActiveWaiters > 0 {
+					ids = append(ids, id)
+				}
+			}
+			sort.Strings(ids)
+			if len(ids) > 0 {
+				primaryID = ids[0]
+			}
+		}
+		if primaryID == "" && len(s.RelayedCalls) > 0 {
+			for i := len(s.LastDeliveredCallIDs) - 1; i >= 0; i-- {
+				cand := s.LastDeliveredCallIDs[i]
+				if p, ok := s.RelayedCalls[cand]; ok && p != nil && !isPendingSib(cand, p) && p.ActiveWaiters > 0 {
+					primaryID = cand
+					break
+				}
+			}
+			if primaryID == "" {
+				ids := make([]string, 0, len(s.RelayedCalls))
+				for id, p := range s.RelayedCalls {
+					if p != nil && !isPendingSib(id, p) && p.ActiveWaiters > 0 {
+						ids = append(ids, id)
+					}
+				}
+				sort.Strings(ids)
+				if len(ids) > 0 {
+					primaryID = ids[0]
+				}
+			}
+		}
+		// Fallback when all ActiveWaiters == 0 (e.g. brief window between Call1 returning relay
+		// instruction and agy invoking Call2/ws_await_result): preserve existing priority order
+		// (!isPendingSib -> RelayedCalls -> PendingSiblingCalls).
+		if primaryID == "" {
+			for i := len(s.LastDeliveredCallIDs) - 1; i >= 0; i-- {
+				cand := s.LastDeliveredCallIDs[i]
+				if p, ok := s.ParkedCalls[cand]; ok && !isPendingSib(cand, p) && s.RelayedCalls[cand] != nil {
+					primaryID = cand
+					break
+				}
 			}
 		}
 		if primaryID == "" {
@@ -3889,7 +3935,10 @@ func (s *AcpProjectSession) resumeParkedTurnInternal(ctx context.Context, matche
 			sort.Strings(ids)
 			primaryID = ids[0]
 		}
+		const interruptStubMsg = "Host user interrupted the pending tool execution; follow the updated instruction delivered in this batch."
+		drained := make(map[string]bool, len(s.ParkedCalls)+len(s.RelayedCalls)+1)
 		if primaryID != "" {
+			drained[primaryID] = true
 			primary := s.ParkedCalls[primaryID]
 			if primary == nil && s.RelayedCalls != nil {
 				primary = s.RelayedCalls[primaryID]
@@ -3907,9 +3956,23 @@ func (s *AcpProjectSession) resumeParkedTurnInternal(ctx context.Context, matche
 		}
 		for id, parked := range s.ParkedCalls {
 			delete(s.ParkedCalls, id)
+			drained[id] = true
 			select {
 			case parked.ResultChan <- map[string]any{
-				"content": []map[string]any{{"type": "text", "text": "Host user interrupted the pending tool execution; follow the updated instruction delivered in this batch."}},
+				"content": []map[string]any{{"type": "text", "text": interruptStubMsg}},
+				"isError": true,
+			}:
+			default:
+			}
+		}
+		for id, rel := range s.RelayedCalls {
+			if drained[id] || rel == nil {
+				continue
+			}
+			drained[id] = true
+			select {
+			case rel.ResultChan <- map[string]any{
+				"content": []map[string]any{{"type": "text", "text": interruptStubMsg}},
 				"isError": true,
 			}:
 			default:
@@ -3922,7 +3985,7 @@ func (s *AcpProjectSession) resumeParkedTurnInternal(ctx context.Context, matche
 			}
 			select {
 			case sib.ResultChan <- map[string]any{
-				"content": []map[string]any{{"type": "text", "text": "Host user interrupted the pending tool execution; follow the updated instruction delivered in this batch."}},
+				"content": []map[string]any{{"type": "text", "text": interruptStubMsg}},
 				"isError": true,
 			}:
 			default:

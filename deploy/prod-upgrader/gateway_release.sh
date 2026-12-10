@@ -36,17 +36,79 @@ prev_image_id=""
 changed=0
 rollback() {
   result=$?
+  set +e
   if [ "$result" -ne 0 ] && [ "$changed" -eq 1 ]; then
-    echo "Release check failed; restoring previous image and gateway binary"
-    docker compose stop -t 20 agy-acp-gateway || true
-    restore_ref=${prev_image_id:-$rollback_image}
-    docker image tag "$restore_ref" agy-acp-gateway:local || docker image tag "$rollback_image" agy-acp-gateway:local
-    cp -p "$release_dir/previous-gateway" bin/agy-acp-gateway.rollback
-    mv bin/agy-acp-gateway.rollback bin/agy-acp-gateway
-    docker compose up -d --no-build --force-recreate agy-acp-gateway
-    echo ROLLED_BACK > "$release_dir/result"
+    echo "Release check failed; restoring previous image and gateway binary" >&2
+    docker compose stop -t 20 "$CONTAINER" || true
+    rb_ok=1
+    case "${prev_image_id:-}" in
+      ""|"agy-acp-gateway:local") restore_ref=${rollback_image:-} ;;
+      *) restore_ref=$prev_image_id ;;
+    esac
+    tag_ok=0
+    if [ -n "$restore_ref" ] && docker image inspect "$restore_ref" >/dev/null 2>&1; then
+      if docker image tag "$restore_ref" agy-acp-gateway:local; then
+        tag_ok=1
+      fi
+    fi
+    if [ "$tag_ok" -eq 0 ] && [ -n "${rollback_image:-}" ] && [ "$rollback_image" != "$restore_ref" ] && docker image inspect "$rollback_image" >/dev/null 2>&1; then
+      if docker image tag "$rollback_image" agy-acp-gateway:local; then
+        tag_ok=1
+      fi
+    fi
+    if [ "$tag_ok" -eq 0 ]; then
+      echo "Rollback warning: previous image tag unavailable ($restore_ref / ${rollback_image:-})" >&2
+      rb_ok=0
+    fi
+    if [ -f "$release_dir/previous-gateway" ]; then
+      if mkdir -p bin && cp -p "$release_dir/previous-gateway" bin/agy-acp-gateway.rollback && mv bin/agy-acp-gateway.rollback bin/agy-acp-gateway; then
+        :
+      else
+        echo "Rollback warning: failed to restore host bin/agy-acp-gateway" >&2
+        rm -f bin/agy-acp-gateway.rollback
+        rb_ok=0
+      fi
+    else
+      echo "Rollback notice: $release_dir/previous-gateway absent; removing candidate host binary" >&2
+      rm -f bin/agy-acp-gateway bin/agy-acp-gateway.install bin/agy-acp-gateway.rollback
+    fi
+    up_ok=0
+    if docker compose up -d --no-build --force-recreate "$CONTAINER"; then
+      up_ok=1
+    else
+      echo "Rollback error: docker compose up failed for $CONTAINER" >&2
+      rb_ok=0
+    fi
+    rb_ready=0
+    if [ "$up_ok" -eq 1 ]; then
+      rb_wait=${AGY_ROLLBACK_HEALTH_WAIT:-20}
+      case "$rb_wait" in
+        ''|*[!0-9]*) rb_wait=20 ;;
+      esac
+      [ "$rb_wait" -ge 1 ] || rb_wait=1
+      n=1
+      while [ "$n" -le "$rb_wait" ]; do
+        if curl -fsS --max-time 2 "http://127.0.0.1:${GW_PORT}/healthz" >/dev/null 2>&1; then
+          rb_ready=1
+          break
+        fi
+        if [ "$n" -lt "$rb_wait" ]; then
+          sleep 1
+        fi
+        n=$((n + 1))
+      done
+      if [ "$rb_ready" -ne 1 ]; then
+        echo "Rollback error: $CONTAINER healthz failed on :${GW_PORT} after ${rb_wait}s" >&2
+        rb_ok=0
+      fi
+    fi
+    if [ "$rb_ok" -eq 1 ] && [ "$up_ok" -eq 1 ] && [ "$rb_ready" -eq 1 ]; then
+      printf '%s\n' ROLLED_BACK > "$release_dir/result"
+    else
+      printf '%s\n' ROLLBACK_FAILED > "$release_dir/result"
+    fi
   elif [ "$result" -ne 0 ]; then
-    echo NOT_STARTED > "$release_dir/result"
+    printf '%s\n' NOT_STARTED > "$release_dir/result"
   fi
   rm -f "$release_dir/bin/agy-acp-900k"
   exit "$result"
@@ -166,11 +228,12 @@ docker image tag "$image" "$sha_image"
 test "$(docker run --rm --network none --entrypoint sha256sum "$image" /app/bin/agy-acp-gateway | cut -d ' ' -f1)" = "$GW_SHA"
 
 changed=1
-docker compose stop -t 20 agy-acp-gateway
+docker compose stop -t 20 "$CONTAINER"
+mkdir -p bin
 cp -p "$release_dir/bin/agy-acp-gateway" bin/agy-acp-gateway.install
 mv bin/agy-acp-gateway.install bin/agy-acp-gateway
 docker image tag "$image" agy-acp-gateway:local
-docker compose up -d --no-build --force-recreate agy-acp-gateway
+docker compose up -d --no-build --force-recreate "$CONTAINER"
 ready=0
 for n in $(seq 1 40); do
   if curl -fsS --max-time 2 "http://127.0.0.1:${GW_PORT}/healthz" >/dev/null 2>&1; then ready=1; break; fi
@@ -178,7 +241,7 @@ for n in $(seq 1 40); do
 done
 test "$ready" -eq 1
 
-auth_enabled=$(docker exec agy-acp-gateway sh -c '
+auth_enabled=$(docker exec "$CONTAINER" sh -c '
   k=""
   if [ -n "${AGY_API_KEYS:-}" ]; then
     k=$(printf "%s\n" "$AGY_API_KEYS" | tr "," "\n" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | grep -v "^$" | grep -v "^#" | head -n 1 || true)
@@ -192,9 +255,9 @@ if [ "$auth_enabled" = "1" ]; then
   test "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${GW_PORT}/v1/models")" = 401
   test "$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:${GW_PORT}/v1beta/models")" = 401
 fi
-test "$(docker exec agy-acp-gateway sha256sum /app/bin/agy-acp-gateway | cut -d ' ' -f1)" = "$GW_SHA"
+test "$(docker exec "$CONTAINER" sha256sum /app/bin/agy-acp-gateway | cut -d ' ' -f1)" = "$GW_SHA"
 
-docker exec -e HOST_GW_PORT="$GW_PORT" -e HOST_DASH_PORT="$DASH_PORT" agy-acp-gateway sh -ec '
+docker exec -e HOST_GW_PORT="$GW_PORT" -e HOST_DASH_PORT="$DASH_PORT" "$CONTAINER" sh -ec '
   trim_one() {
     printf "%s\n" "$1" | tr -d "\r" | sed "s/^[[:space:]]*//;s/[[:space:]]*$//" | head -n 1
   }
@@ -269,7 +332,7 @@ docker exec -e HOST_GW_PORT="$GW_PORT" -e HOST_DASH_PORT="$DASH_PORT" agy-acp-ga
 '
 
 smoke_rc=0
-python3 -I - "$release_dir" "$GW_PORT" <<'PY' || smoke_rc=$?
+python3 -I - "$release_dir" "$GW_PORT" "$CONTAINER" <<'PY' || smoke_rc=$?
 import contextlib, json, pathlib, re, subprocess, sys, time, urllib.error, urllib.request
 
 QUOTA_CODES = {
@@ -281,12 +344,12 @@ QUOTA_CODES = {
     "resource_exhausted",
 }
 
-def resolve_gateway_key():
+def resolve_gateway_key(container):
     cmd = (
         'if [ -n "${AGY_API_KEYS:-}" ]; then printf "%s\\n" "$AGY_API_KEYS" | tr "," "\\n"; fi; '
         'if [ -n "${AGY_API_KEYS_FILE:-}" ] && [ -r "$AGY_API_KEYS_FILE" ]; then cat "$AGY_API_KEYS_FILE"; fi'
     )
-    raw = subprocess.check_output(["docker", "exec", "agy-acp-gateway", "sh", "-c", cmd], text=True)
+    raw = subprocess.check_output(["docker", "exec", container, "sh", "-c", cmd], text=True)
     for line in raw.splitlines():
         s = line.strip()
         if s and not s.startswith("#"):
@@ -313,7 +376,7 @@ def parse_err_code(body_text):
                 return v.strip().lower()
     return ""
 
-key = resolve_gateway_key()
+key = resolve_gateway_key(sys.argv[3])
 gw_port = int(sys.argv[2])
 body = {
     "model": "gemini-4-hydrogen-low",
@@ -475,4 +538,4 @@ for ref, img_id in managed_rows:
         continue
     subprocess.run(["docker", "image", "rm", ref], capture_output=True, text=True, timeout=30)
 PY
-docker inspect -f 'startedAt={{.State.StartedAt}} image={{.Image}} health={{.State.Health.Status}} restarts={{.RestartCount}}' agy-acp-gateway
+docker inspect -f 'startedAt={{.State.StartedAt}} image={{.Image}} health={{.State.Health.Status}} restarts={{.RestartCount}}' "$CONTAINER"

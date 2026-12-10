@@ -47,6 +47,7 @@ type ParkedMcpCall struct {
 	CanonicalSig  string
 	ParkedAt      time.Time
 	RelayCount    int
+	ActiveWaiters int
 }
 
 // IsLongExecToolName reports whether toolName is a long-running execution tool

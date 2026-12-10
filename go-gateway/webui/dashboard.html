@@ -845,7 +845,9 @@
   .inst-mon-bar { position: relative; }
   .inst-mon-tick { position: absolute; top: 0; bottom: 0; width: 1.5px; background: rgba(21, 23, 28, 0.22); pointer-events: none; }
   .inst-mon-tick.eff { width: 2px; background: var(--gem); opacity: 0.72; }
+  .inst-mon-standby-note { font-size: 11px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .acc-mon-inline { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .acc-mon-standby-note { font-family: var(--sans); font-size: 11.5px; color: var(--ink-3); }
   .acc-mon-bar { width: 88px; flex: none; }
   .inst-mon-rate {
     grid-column: 1 / -1; display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-wrap: wrap;
@@ -1200,7 +1202,7 @@
 @media (max-width: 520px) {
   .inst-qcard { padding: 13px 14px; }
   .inst-qrow, .inst-mon-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 8px; }
-  .inst-qrow .inst-qbar, .inst-mon-row .inst-qbar { grid-column: 1 / -1; order: 3; }
+  .inst-qrow .inst-qbar, .inst-mon-row .inst-qbar, .inst-mon-row .inst-mon-standby-note { grid-column: 1 / -1; order: 3; }
   .inst-mon-row .inst-mon-rate { order: 4; margin-top: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -2284,7 +2286,27 @@ function monitorBudgetColor(mon) {
   return 'var(--ok)';
 }
 
+function isMonitorBudgetStandby(mon) {
+  return !!(mon && mon.calls5h === 0 && !mon.tripped && !(mon.burnRatePerHr > 0));
+}
+
+function monitorStandbyTooltip(mon) {
+  const parts = [
+    '外审 待机: 当前 5 小时未检测到上游工具安全预检 (sir_flash_lite) 调用',
+    '429 熔断保护与额度异常归因守卫持续生效',
+    '若上游重新启用预检, 将自动恢复实时计数与分流进度条',
+  ];
+  if (mon && mon.preset && Object.hasOwn(MONITOR_PRESET_META, mon.preset)) {
+    parts.push('预设: ' + MONITOR_PRESET_META[mon.preset].shortLabel);
+  }
+  if (mon && mon.hardCap > 0) {
+    parts.push('已配置上限: ' + fmt(mon.hardCap));
+  }
+  return parts.join('; ');
+}
+
 function monitorBudgetTooltip(mon) {
+  if (isMonitorBudgetStandby(mon)) return monitorStandbyTooltip(mon);
   const parts = ['5 小时工具安全检查次数 (sir_flash_lite): ' + fmt(mon.calls5h)];
   if (mon.preset && Object.hasOwn(MONITOR_PRESET_META, mon.preset)) {
     parts.push('预设: ' + MONITOR_PRESET_META[mon.preset].shortLabel);
@@ -2347,6 +2369,12 @@ function buildMonitorBarInnerHTML(mon, color, frac, cap) {
 
 function buildMonitorBudgetRowHTML(mon) {
   if (!mon || !(mon.calls5h > 0 || mon.hardCap > 0 || mon.tripped || mon.burnRatePerHr > 0)) return '';
+  if (isMonitorBudgetStandby(mon)) {
+    return '<div class="inst-mon-row standby" title="' + esc(monitorStandbyTooltip(mon)) + '">' +
+      '<span class="qk">' + svg('shield') + '<span>外审 5h</span></span>' +
+      '<span class="inst-mon-standby-note">上游预检未激活, 异常守卫运行中</span>' +
+      '<span class="inst-qval"><span class="pool-badge standby">外审 待机</span></span></div>';
+  }
   const color = monitorBudgetColor(mon);
   const cap = mon.hardCap > 0 ? mon.hardCap : (mon.drainCap > 0 ? mon.drainCap : (mon.softCap > 0 ? mon.softCap : 0));
   const frac = mon.tripped ? 1 : (cap > 0 ? Math.max(0, Math.min(1, mon.calls5h / cap)) : (mon.calls5h > 0 ? 1 : 0));
@@ -2368,6 +2396,11 @@ function buildMonitorBudgetRowHTML(mon) {
 
 function buildMonitorBudgetInlineHTML(mon) {
   if (!mon || !(mon.calls5h > 0 || mon.hardCap > 0 || mon.tripped || mon.burnRatePerHr > 0)) return '';
+  if (isMonitorBudgetStandby(mon)) {
+    return '<div class="acc-kv-row" title="' + esc(monitorStandbyTooltip(mon)) + '"><b>工具检查</b>' +
+      '<span class="acc-mon-inline"><span class="pool-badge standby">' + svg('shield') + '外审 待机</span>' +
+      '<span class="acc-mon-standby-note">上游未启用预检, 异常守卫运行中</span></span></div>';
+  }
   const color = monitorBudgetColor(mon);
   const cap = mon.hardCap > 0 ? mon.hardCap : (mon.drainCap > 0 ? mon.drainCap : (mon.softCap > 0 ? mon.softCap : 0));
   const frac = mon.tripped ? 1 : (cap > 0 ? Math.max(0, Math.min(1, mon.calls5h / cap)) : (mon.calls5h > 0 ? 1 : 0));
@@ -3762,11 +3795,15 @@ function renderPools(d, rootData = d, fromPoll = false) {
       pills.push('<span class="pool-badge bad" title="' + esc(monitorBudgetTooltip(mon)) + '">' + svg('shield') + '检查已满</span>');
     }
     if (mon.calls5h > 0 || mon.hardCap > 0 || mon.tripped || mon.burnRatePerHr > 0) {
-      const cap = mon.hardCap > 0 ? mon.hardCap : (mon.drainCap > 0 ? mon.drainCap : mon.softCap);
-      const cls = mon.tripped || mon.zone === 'red' ? ' bad' : mon.zone === 'yellow' ? ' warn' : '';
-      pills.push('<span class="pool-badge num' + cls + '" title="' + esc(monitorBudgetTooltip(mon)) + '">检查 ' + fmt(mon.calls5h) + (cap > 0 ? '/' + fmt(cap) : '') + '</span>');
-      const pacingPill = buildSmartPacingPillHTML(mon);
-      if (pacingPill) pills.push(pacingPill);
+      if (isMonitorBudgetStandby(mon)) {
+        pills.push('<span class="pool-badge standby" title="' + esc(monitorStandbyTooltip(mon)) + '">' + svg('shield') + '外审 待机</span>');
+      } else {
+        const cap = mon.hardCap > 0 ? mon.hardCap : (mon.drainCap > 0 ? mon.drainCap : mon.softCap);
+        const cls = mon.tripped || mon.zone === 'red' ? ' bad' : mon.zone === 'yellow' ? ' warn' : '';
+        pills.push('<span class="pool-badge num' + cls + '" title="' + esc(monitorBudgetTooltip(mon)) + '">检查 ' + fmt(mon.calls5h) + (cap > 0 ? '/' + fmt(cap) : '') + '</span>');
+        const pacingPill = buildSmartPacingPillHTML(mon);
+        if (pacingPill) pills.push(pacingPill);
+      }
     }
     setHTML('quota-mon-pills', pills.join(''));
   } else {

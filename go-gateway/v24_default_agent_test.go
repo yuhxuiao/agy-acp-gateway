@@ -1990,6 +1990,7 @@ func TestV244_CarbonAuditSecurityAndDrainHardening(t *testing.T) {
 	eng.bootCond = sync.NewCond(&eng.mu)
 	GlobalEngine = eng
 	gs := NewGatewayServer()
+	defer gs.Close()
 	activeGatewayPool.Store(gs)
 	if err := eng.EnsureStarted(); err != nil {
 		t.Fatalf("EnsureStarted(default): %v", err)

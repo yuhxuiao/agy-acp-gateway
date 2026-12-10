@@ -2625,7 +2625,13 @@ def apply_gateway(st, cand):
         log(f"gateway {rel.name} applied (live smoke deferred on pool 429)")
         return True
     cand["state"] = "rolled_back" if result == "ROLLED_BACK" else "failed"
-    cand["message"] = f"发布脚本失败 ({r.returncode}, {result or 'no result'})" + (", 已自动回滚" if result == "ROLLED_BACK" else ", 未改动生产")
+    if result == "ROLLED_BACK":
+        suffix = ", 已自动回滚"
+    elif result == "ROLLBACK_FAILED":
+        suffix = ", 自动回滚失败, 请立即检查生产容器"
+    else:
+        suffix = ", 未改动生产"
+    cand["message"] = f"发布脚本失败 ({r.returncode}, {result or 'no result'}){suffix}"
     log(f"gateway {rel.name}: {cand['message']}")
     return False
 

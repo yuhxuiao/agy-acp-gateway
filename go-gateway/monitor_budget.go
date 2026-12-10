@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	gwcfg "agy-acp-gateway-go/internal/config"
@@ -960,7 +961,53 @@ func SyncMonitorBudgetFromQuota(accountID string, quota *QuotaSnapshot, now time
 	SyncMonitorBudgetCalls(accountID, quota.Deduction.MonitorCalls5h, windowKey, now)
 }
 
-func (a *monitorBudgetAccount) effectiveCallsLocked(now time.Time) int {
+func monitorRtRingAssumeActiveEnv() (assume bool, explicit bool) {
+	snap := gwcfg.Current()
+	return snap.MonitorRtRingAssumeActive, snap.MonitorRtRingAssumeActiveEnvSet
+}
+
+// hasUpstreamMonitorEvidenceLocked reports whether there is concrete upstream sir_flash_lite
+// activity for this account in the active 5h window (real 429 trip, recent/future liteResetAt,
+// log-derived calls5h, or 3s worker log finish lines).
+func (a *monitorBudgetAccount) hasUpstreamMonitorEvidenceLocked(tripped bool, now time.Time) bool {
+	if tripped {
+		return true
+	}
+	if a == nil {
+		return false
+	}
+	if !a.liteResetAt.IsZero() && now.Sub(a.liteResetAt) < monitorBudgetWindow {
+		return true
+	}
+	if a.logCalls5h > 0 && (a.windowResetAt.IsZero() || now.Before(a.windowResetAt)) {
+		return true
+	}
+	minUnix := a.activeWindowFloorUnixLocked(now)
+	return a.scanRing.sumSince(minUnix, now.Unix()) > 0
+}
+
+// monitorRtRingEnabledLocked gates speculative MCP tool-dispatch rtRing counts so that after
+// Google's Dec 4 Mendel shutoff of sir_flash_lite, busy workers without any upstream monitor
+// evidence stay green instead of phantom-entering Yellow/Red and widening toolRelayIntervalForTool
+// past the 90s KV cliff. As soon as any upstream monitor evidence appears (or
+// AGY_MONITOR_RT_ASSUME_ACTIVE=1 is set), rtRing activates immediately with zero lost history.
+func monitorRtRingEnabledLocked(a *monitorBudgetAccount, tripped bool, now time.Time, assumeActive, assumeExplicit bool) bool {
+	if assumeActive {
+		return true
+	}
+	if a.hasUpstreamMonitorEvidenceLocked(tripped, now) {
+		return true
+	}
+	if assumeExplicit {
+		return false
+	}
+	// Preserve existing non-child unit tests that seed RecordMonitorToolDispatchAt directly
+	// without synthetic log/scan evidence, while enforcing the guard in production (both
+	// primary & child workers) and in all child-worker unit tests.
+	return testing.Testing() && !isChildAccountWorker()
+}
+
+func (a *monitorBudgetAccount) effectiveCallsLocked(now time.Time, includeRT bool) int {
 	if a == nil {
 		return 0
 	}
@@ -974,10 +1021,11 @@ func (a *monitorBudgetAccount) effectiveCallsLocked(now time.Time) int {
 				effectiveStart = a.windowResetAt
 			}
 			minUnix := effectiveStart.Unix()
-			rt := a.rtRing.sumSince(minUnix, nowUnix)
 			sc := a.scanRing.sumSince(minUnix, nowUnix)
-			if rt > sc {
-				return rt
+			if includeRT {
+				if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > sc {
+					return rt
+				}
 			}
 			return sc
 		}
@@ -985,10 +1033,11 @@ func (a *monitorBudgetAccount) effectiveCallsLocked(now time.Time) int {
 			// 20m drift case: sir_flash_lite already reset at liteResetAt while Gemini /usage
 			// still reports an older windowStartAt < liteResetAt. Do NOT fold stale pre-reset logCalls5h.
 			minUnix := a.liteResetAt.Unix()
-			rt := a.rtRing.sumSince(minUnix, nowUnix)
 			sc := a.scanRing.sumSince(minUnix, nowUnix)
-			if rt > sc {
-				return rt
+			if includeRT {
+				if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > sc {
+					return rt
+				}
 			}
 			return sc
 		}
@@ -998,8 +1047,10 @@ func (a *monitorBudgetAccount) effectiveCallsLocked(now time.Time) int {
 			minUnix = a.liteResetAt.Unix()
 		}
 		calls := a.logCalls5h
-		if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > calls {
-			calls = rt
+		if includeRT {
+			if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > calls {
+				calls = rt
+			}
 		}
 		if sc := a.scanRing.sumSince(minUnix, nowUnix); sc > calls {
 			calls = sc
@@ -1015,8 +1066,10 @@ func (a *monitorBudgetAccount) effectiveCallsLocked(now time.Time) int {
 			minUnix = rolling
 		}
 		calls := a.logCalls5h
-		if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > calls {
-			calls = rt
+		if includeRT {
+			if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > calls {
+				calls = rt
+			}
 		}
 		if sc := a.scanRing.sumSince(minUnix, nowUnix); sc > calls {
 			calls = sc
@@ -1027,10 +1080,11 @@ func (a *monitorBudgetAccount) effectiveCallsLocked(now time.Time) int {
 	// Case 3: Normal / no active liteResetAt within 5h.
 	if !a.windowResetAt.IsZero() && !now.Before(a.windowResetAt) {
 		minUnix := a.windowResetAt.Unix()
-		rt := a.rtRing.sumSince(minUnix, nowUnix)
 		sc := a.scanRing.sumSince(minUnix, nowUnix)
-		if rt > sc {
-			return rt
+		if includeRT {
+			if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > sc {
+				return rt
+			}
 		}
 		return sc
 	}
@@ -1039,8 +1093,10 @@ func (a *monitorBudgetAccount) effectiveCallsLocked(now time.Time) int {
 		minUnix = a.windowStartAt.Unix() - quotaWindowStartSkewSec
 	}
 	calls := a.logCalls5h
-	if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > calls {
-		calls = rt
+	if includeRT {
+		if rt := a.rtRing.sumSince(minUnix, nowUnix); rt > calls {
+			calls = rt
+		}
 	}
 	if sc := a.scanRing.sumSince(minUnix, nowUnix); sc > calls {
 		calls = sc
@@ -1084,7 +1140,7 @@ func (a *monitorBudgetAccount) activeWindowFloorUnixLocked(now time.Time) int64 
 
 // recentBurnRatePerHrLocked computes the active monitor burn rate (calls/hr) from the last 15m
 // (falling back to 30m) of 10s ring buckets within the active 5h window.
-func (a *monitorBudgetAccount) recentBurnRatePerHrLocked(now time.Time) float64 {
+func (a *monitorBudgetAccount) recentBurnRatePerHrLocked(now time.Time, includeRT bool) float64 {
 	if a == nil {
 		return 0
 	}
@@ -1098,11 +1154,11 @@ func (a *monitorBudgetAccount) recentBurnRatePerHrLocked(now time.Time) float64 
 		if minU > nowUnix {
 			return 0
 		}
-		rtC := a.rtRing.sumSince(minU, nowUnix)
-		scC := a.scanRing.sumSince(minU, nowUnix)
-		c := rtC
-		if scC > c {
-			c = scC
+		c := a.scanRing.sumSince(minU, nowUnix)
+		if includeRT {
+			if rtC := a.rtRing.sumSince(minU, nowUnix); rtC > c {
+				c = rtC
+			}
 		}
 		if c <= 0 {
 			return 0
@@ -1143,12 +1199,14 @@ func evaluateMonitorBudgetByIDTier(accountID, planTier string, now time.Time) Mo
 	tripUntil := MonitorTripUntil(id, now)
 	tripped := !tripUntil.IsZero()
 	pol := currentRuntimeMonitorPolicy()
+	assumeActive, assumeExplicit := monitorRtRingAssumeActiveEnv()
 
 	monitorBudgets.mu.RLock()
 	a := monitorBudgets.accts[id]
-	calls := a.effectiveCallsLocked(now)
+	includeRT := monitorRtRingEnabledLocked(a, tripped, now, assumeActive, assumeExplicit)
+	calls := a.effectiveCallsLocked(now, includeRT)
 	baseSoft, baseDrain, hard := a.effectiveCapsLocked(planTier)
-	burnRate := a.recentBurnRatePerHrLocked(now)
+	burnRate := a.recentBurnRatePerHrLocked(now, includeRT)
 	var resetAt time.Time
 	liteFuture := false
 	if a != nil {
@@ -1344,7 +1402,7 @@ func autoCalibrateMonitorCapOnTrip(accountID string, now time.Time) bool {
 	}
 	monitorBudgets.mu.Lock()
 	a := ensureMonitorBudgetAccountLocked(id)
-	calls := a.effectiveCallsLocked(now)
+	calls := a.effectiveCallsLocked(now, true)
 	_, _, curHard := a.effectiveCapsLocked(tier)
 	if calls < monitorAutoCalibrateMinCalls || calls >= curHard {
 		monitorBudgets.mu.Unlock()

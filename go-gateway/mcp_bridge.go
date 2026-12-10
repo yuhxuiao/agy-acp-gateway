@@ -761,11 +761,23 @@ func (s *AcpProjectSession) awaitParkedEntry(ctx context.Context, entry *ParkedM
 		parkedAt = time.Now()
 	}
 	s.mu.Lock()
+	entry.ActiveWaiters++
 	ctxTokens := s.LastReportedContextUsed
 	if ctxTokens <= 0 {
 		ctxTokens = s.LastCachedReadTokens
 	}
 	s.mu.Unlock()
+	waiterHeld := true
+	defer func() {
+		if !waiterHeld {
+			return
+		}
+		s.mu.Lock()
+		if entry.ActiveWaiters > 0 {
+			entry.ActiveWaiters--
+		}
+		s.mu.Unlock()
+	}()
 	interval := toolRelayIntervalForTool(time.Since(parkedAt), entry.Call.Name, ctxTokens)
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
@@ -775,6 +787,10 @@ func (s *AcpProjectSession) awaitParkedEntry(ctx context.Context, entry *ParkedM
 		return mcpToolError("MCP tool call context cancelled.")
 	case res := <-entry.ResultChan:
 		s.mu.Lock()
+		if waiterHeld && entry.ActiveWaiters > 0 {
+			entry.ActiveWaiters--
+		}
+		waiterHeld = false
 		delete(s.ParkedCalls, callID)
 		if s.RelayedCalls != nil {
 			delete(s.RelayedCalls, callID)
@@ -892,6 +908,10 @@ func (s *AcpProjectSession) awaitParkedEntry(ctx context.Context, entry *ParkedM
 				s.RelayedCalls = make(map[string]*ParkedMcpCall)
 			}
 			s.RelayedCalls[callID] = entry
+			if waiterHeld && entry.ActiveWaiters > 0 {
+				entry.ActiveWaiters--
+			}
+			waiterHeld = false
 		}
 		s.mu.Unlock()
 

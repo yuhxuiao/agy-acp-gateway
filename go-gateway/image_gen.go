@@ -14,6 +14,7 @@ import (
 	"image/png"
 	"io"
 	"math"
+	randv2 "math/rand/v2"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,17 +41,18 @@ const (
 )
 
 var (
-	imageGenIdleTTL               = 45 * time.Second
-	imageGenWarnIdleTTL           = 10 * time.Second
-	imageGenMaxGenerations        = 40
-	imageGenMaxEngineAge          = 20 * time.Minute
-	imageGenMaxConsecErrors       = 2
-	imageGenMaxConcurrency        = 2
-	imageGenIdleTimeout           = 180 * time.Second
-	imageGenMaxDuration           = 300 * time.Second
-	imageGenCapacityMaxRetries    = 2
-	imageGenCapacityRetryBackoffs = []time.Duration{1500 * time.Millisecond, 3 * time.Second}
-	imageTranscodeMu              sync.Mutex
+	imageGenIdleTTL                = 45 * time.Second
+	imageGenWarnIdleTTL            = 10 * time.Second
+	imageGenMaxGenerations         = 40
+	imageGenMaxEngineAge           = 20 * time.Minute
+	imageGenMaxConsecErrors        = 2
+	imageGenMaxConcurrency         = 2
+	imageGenIdleTimeout            = 180 * time.Second
+	imageGenMaxDuration            = 300 * time.Second
+	imageGenCapacityMaxRetries     = 2
+	imageGenCapacityRetryBackoffs  = []time.Duration{1500 * time.Millisecond, 3 * time.Second}
+	imageGenCapacityRetryJitterPct = 0.20
+	imageTranscodeMu               sync.Mutex
 )
 
 type aspectRatioSpec struct {
@@ -911,6 +913,54 @@ func classifyImageGenError(rpcErr error, toolErrors []string, agentText string) 
 	}
 }
 
+var (
+	errImageArtifactNotFound  = errors.New("no generated image artifact found in session brain directory")
+	errSessionBrainDirMissing = errors.New("session brain directory unavailable")
+	errBrainRootDirMissing    = errors.New("brain root directory unavailable")
+)
+
+func isMissingImageArtifactOrBrainDirErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, errImageArtifactNotFound) ||
+		errors.Is(err, errSessionBrainDirMissing) ||
+		errors.Is(err, errBrainRootDirMissing)
+}
+
+func classifyImageGenArtifactResolveError(resErr error, reportedPath string, toolErrs []string, agentTxt string) *imageGenError {
+	if !isMissingImageArtifactOrBrainDirErr(resErr) {
+		msg := ""
+		if resErr != nil {
+			msg = redactSecretsInString(resErr.Error())
+		}
+		return &imageGenError{
+			StatusCode: http.StatusBadGateway,
+			ErrType:    "api_error",
+			ErrCode:    "image_artifact_error",
+			Message:    msg,
+		}
+	}
+	var nonBlankToolErrs []string
+	for _, te := range toolErrs {
+		if strings.TrimSpace(te) != "" {
+			nonBlankToolErrs = append(nonBlankToolErrs, te)
+		}
+	}
+	if len(nonBlankToolErrs) > 0 {
+		return classifyImageGenError(nil, nonBlankToolErrs, "")
+	}
+	if reportedPath == "" && strings.TrimSpace(agentTxt) != "" {
+		return classifyImageGenError(nil, nil, agentTxt)
+	}
+	return &imageGenError{
+		StatusCode: http.StatusBadGateway,
+		ErrType:    "api_error",
+		ErrCode:    "image_artifact_error",
+		Message:    redactSecretsInString(resErr.Error()),
+	}
+}
+
 func validateBrainImagePath(evalBrainDir, candidate string) (string, error) {
 	if !filepath.IsAbs(candidate) {
 		return "", errors.New("generated image path is not absolute")
@@ -965,6 +1015,9 @@ func resolveVerifiedSessionBrainDir(sid string) (string, error) {
 	brainRoot := filepath.Join(PureApiHome, ImageGenAppDataDirName, "brain")
 	evalBrainRoot, err := filepath.EvalSymlinks(brainRoot)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: %w", errBrainRootDirMissing, err)
+		}
 		return "", fmt.Errorf("brain root directory unavailable: %w", err)
 	}
 	if isWindowsCDrivePath(evalBrainRoot) {
@@ -973,6 +1026,9 @@ func resolveVerifiedSessionBrainDir(sid string) (string, error) {
 	sidDir := filepath.Join(evalBrainRoot, sid)
 	fi, err := os.Lstat(sidDir)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("%w: %w", errSessionBrainDirMissing, err)
+		}
 		return "", fmt.Errorf("session brain directory unavailable: %w", err)
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
@@ -1144,7 +1200,7 @@ func resolveGeneratedImageInBrainDir(sid, reportedPath string, turnStart time.Ti
 		}
 	}
 	if bestPath == "" {
-		return evalBrainDir, "", errors.New("no generated image artifact found in session brain directory")
+		return evalBrainDir, "", errImageArtifactNotFound
 	}
 	return evalBrainDir, bestPath, nil
 }
@@ -1265,7 +1321,92 @@ func isRetryableImageGenCapacityError(err *imageGenError) bool {
 		strings.Contains(lowMsg, "model_capacity_exhausted")
 }
 
-func imageGenCapacityRetryDelay(attempt int) time.Duration {
+type imageGenReqContextKey struct{}
+
+type imageGenReqContext struct {
+	reqID           int64
+	capacityRetries atomic.Int32
+}
+
+func withImageGenReqContext(ctx context.Context, reqID int64) (context.Context, *imageGenReqContext) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if existing, ok := ctx.Value(imageGenReqContextKey{}).(*imageGenReqContext); ok && existing != nil {
+		if existing.reqID == 0 && reqID != 0 {
+			existing.reqID = reqID
+		}
+		return ctx, existing
+	}
+	obs := &imageGenReqContext{reqID: reqID}
+	return context.WithValue(ctx, imageGenReqContextKey{}, obs), obs
+}
+
+func imageGenReqContextFrom(ctx context.Context) *imageGenReqContext {
+	if ctx == nil {
+		return nil
+	}
+	obs, _ := ctx.Value(imageGenReqContextKey{}).(*imageGenReqContext)
+	return obs
+}
+
+func sanitizeImageGenLogError(msg string) string {
+	return truncateRunes(redactSecretsInString(strings.TrimSpace(msg)), 300)
+}
+
+func sumGeneratedImageBytes(results []generatedImageResult) (count int, totalBytes int64) {
+	count = len(results)
+	for i := range results {
+		totalBytes += int64(len(results[i].Raw))
+	}
+	return count, totalBytes
+}
+
+func logImageGenDone(reqID int64, protoName, endpoint, requestedModel, servedModel string, count int, totalBytes int64, capacityRetries int32, dur time.Duration) {
+	LogEvent("IMAGEGEN_DONE", fmt.Sprintf("REQ #%d %s completed (%d image(s), %d bytes, %dms)", reqID, endpoint, count, totalBytes, dur.Milliseconds()), map[string]any{
+		"reqId":           reqID,
+		"protocol":        protoName,
+		"endpoint":        endpoint,
+		"requestedModel":  requestedModel,
+		"servedModel":     servedModel,
+		"count":           count,
+		"totalBytes":      totalBytes,
+		"capacityRetries": capacityRetries,
+		"durationMs":      dur.Milliseconds(),
+	})
+}
+
+func logImageGenErr(reqID int64, protoName, endpoint, requestedModel, servedModel string, imgErr *imageGenError, capacityRetries int32, dur time.Duration) {
+	status := http.StatusInternalServerError
+	errCode := "image_generation_failed"
+	errMsg := "image generation failed"
+	if imgErr != nil {
+		if imgErr.StatusCode > 0 {
+			status = imgErr.StatusCode
+		}
+		if strings.TrimSpace(imgErr.ErrCode) != "" {
+			errCode = imgErr.ErrCode
+		}
+		if strings.TrimSpace(imgErr.Message) != "" {
+			errMsg = imgErr.Message
+		}
+	}
+	safeErr := sanitizeImageGenLogError(errMsg)
+	LogEvent("IMAGEGEN_ERR", fmt.Sprintf("REQ #%d %s failed (status=%d, code=%s, %dms)", reqID, endpoint, status, errCode, dur.Milliseconds()), map[string]any{
+		"reqId":           reqID,
+		"protocol":        protoName,
+		"endpoint":        endpoint,
+		"requestedModel":  requestedModel,
+		"servedModel":     servedModel,
+		"status":          status,
+		"errCode":         errCode,
+		"capacityRetries": capacityRetries,
+		"durationMs":      dur.Milliseconds(),
+		"error":           safeErr,
+	})
+}
+
+func imageGenCapacityRetryBaseDelay(attempt int) time.Duration {
 	if len(imageGenCapacityRetryBackoffs) == 0 {
 		return 1500 * time.Millisecond
 	}
@@ -1276,6 +1417,28 @@ func imageGenCapacityRetryDelay(attempt int) time.Duration {
 		return imageGenCapacityRetryBackoffs[len(imageGenCapacityRetryBackoffs)-1]
 	}
 	return imageGenCapacityRetryBackoffs[attempt]
+}
+
+func applyImageGenRetryJitter(base time.Duration, jitterPct float64) time.Duration {
+	if base <= 0 {
+		return 0
+	}
+	if math.IsNaN(jitterPct) || jitterPct <= 0 {
+		return base
+	}
+	if jitterPct > 0.5 {
+		jitterPct = 0.5
+	}
+	factor := 1.0 + (randv2.Float64()*2.0-1.0)*jitterPct
+	d := time.Duration(math.Round(float64(base) * factor))
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+func imageGenCapacityRetryDelay(attempt int) time.Duration {
+	return applyImageGenRetryJitter(imageGenCapacityRetryBaseDelay(attempt), imageGenCapacityRetryJitterPct)
 }
 
 func waitImageGenRetryBackoff(ctx context.Context, d time.Duration) error {
@@ -1326,16 +1489,30 @@ func (m *imageGenManager) generateOne(ctx context.Context, prompt, imageName, as
 		if attempt >= maxRetries || !isRetryableImageGenCapacityError(imgErr) {
 			return generatedImageResult{}, lastErr
 		}
+		var reqID int64
+		if obs := imageGenReqContextFrom(ctx); obs != nil {
+			reqID = obs.reqID
+			obs.capacityRetries.Add(1)
+		}
 		backoff := imageGenCapacityRetryDelay(attempt)
 		LogEvent("IMAGEGEN_CAPACITY_RETRY", fmt.Sprintf("Transient upstream capacity 503 during image generation (attempt %d/%d); retrying in %s", attempt+1, maxRetries+1, backoff), map[string]any{
+			"reqId":       reqID,
 			"attempt":     attempt + 1,
 			"maxAttempts": maxRetries + 1,
 			"backoffMs":   backoff.Milliseconds(),
 			"imageName":   imageName,
 			"errCode":     imgErr.ErrCode,
-			"error":       imgErr.Message,
+			"error":       sanitizeImageGenLogError(imgErr.Message),
 		})
 		if waitErr := waitImageGenRetryBackoff(ctx, backoff); waitErr != nil {
+			if errors.Is(waitErr, context.DeadlineExceeded) {
+				return generatedImageResult{}, &imageGenError{
+					StatusCode: http.StatusGatewayTimeout,
+					ErrType:    "timeout_error",
+					ErrCode:    "timeout_error",
+					Message:    "image generation timed out during retry backoff",
+				}
+			}
 			return generatedImageResult{}, &imageGenError{
 				StatusCode: 499,
 				ErrType:    "request_cancelled",
@@ -1465,15 +1642,7 @@ func (m *imageGenManager) generateOneAttempt(ctx context.Context, prompt, imageN
 
 	_, resolvedPath, resErr := resolveGeneratedImageInBrainDir(sid, reportedPath, turnStart)
 	if resErr != nil {
-		if len(toolErrs) > 0 || strings.TrimSpace(agentTxt) != "" {
-			return generatedImageResult{}, classifyImageGenError(resErr, toolErrs, agentTxt)
-		}
-		return generatedImageResult{}, &imageGenError{
-			StatusCode: http.StatusBadGateway,
-			ErrType:    "api_error",
-			ErrCode:    "image_artifact_error",
-			Message:    resErr.Error(),
-		}
+		return generatedImageResult{}, classifyImageGenArtifactResolveError(resErr, reportedPath, toolErrs, agentTxt)
 	}
 
 	rawBytes, readErr := readVerifiedBrainImageFile(resolvedPath)
@@ -1661,6 +1830,14 @@ func generateImageBatch(ctx context.Context, reqID int64, params validatedImageG
 		}
 	}
 	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, &imageGenError{
+				StatusCode: http.StatusGatewayTimeout,
+				ErrType:    "timeout_error",
+				ErrCode:    "timeout_error",
+				Message:    "image generation timed out",
+			}
+		}
 		return nil, &imageGenError{
 			StatusCode: 499,
 			ErrType:    "request_cancelled",
@@ -1669,6 +1846,7 @@ func generateImageBatch(ctx context.Context, reqID int64, params validatedImageG
 		}
 	}
 
+	ctx, _ = withImageGenReqContext(ctx, reqID)
 	concurrency := effectiveImageGenBatchConcurrency(params.N)
 	reqTag := fmt.Sprintf("r%d_%s", reqID, randomHex(4))
 	batchCtx, cancelBatch := context.WithCancel(ctx)
@@ -1703,6 +1881,15 @@ func generateImageBatch(ctx context.Context, reqID int64, params validatedImageG
 			}
 			releaseSlot, slotErr := acquirePromptSlot(batchCtx)
 			if slotErr != nil {
+				if errors.Is(slotErr, context.DeadlineExceeded) {
+					recordErr(&imageGenError{
+						StatusCode: http.StatusGatewayTimeout,
+						ErrType:    "timeout_error",
+						ErrCode:    "timeout_error",
+						Message:    "image generation timed out while waiting for prompt slot",
+					})
+					return
+				}
 				recordErr(&imageGenError{
 					StatusCode: 499,
 					ErrType:    "request_cancelled",
@@ -1742,6 +1929,14 @@ func generateImageBatch(ctx context.Context, reqID int64, params validatedImageG
 	}
 	if err := ctx.Err(); err != nil {
 		clear(results)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, &imageGenError{
+				StatusCode: http.StatusGatewayTimeout,
+				ErrType:    "timeout_error",
+				ErrCode:    "timeout_error",
+				Message:    "image generation timed out",
+			}
+		}
 		return nil, &imageGenError{
 			StatusCode: 499,
 			ErrType:    "request_cancelled",
@@ -1786,7 +1981,9 @@ func (gs *GatewayServer) executeImageGenerationRequest(w http.ResponseWriter, r 
 	if r != nil && r.URL != nil && r.URL.Path != "" {
 		reqPath = r.URL.Path
 	}
+	start := time.Now()
 	LogEvent("HTTP_REQ", fmt.Sprintf("REQ #%d %s %s (image-gen)", reqID, r.Method, reqPath), map[string]any{
+		"reqId":          reqID,
 		"requestedModel": params.Model,
 		"servedModel":    servedModel,
 		"n":              params.N,
@@ -1794,14 +1991,18 @@ func (gs *GatewayServer) executeImageGenerationRequest(w http.ResponseWriter, r 
 		"outputFormat":   params.OutputFormat,
 		"refImages":      len(inputPaths),
 	})
-	results, imgErr := generateImageBatch(r.Context(), reqID, params, inputPaths)
+	reqCtx, obs := withImageGenReqContext(r.Context(), reqID)
+	results, imgErr := generateImageBatch(reqCtx, reqID, params, inputPaths)
 	if imgErr != nil {
+		logImageGenErr(reqID, "openai_images", reqPath, params.Model, servedModel, imgErr, obs.capacityRetries.Load(), time.Since(start))
 		writeImageAPIError(w, r, imgErr.StatusCode, imgErr.ErrType, imgErr.ErrCode, imgErr.Message)
 		return
 	}
 
+	count, totalBytes := sumGeneratedImageBytes(results)
 	writeOpenAIImagesJSONResponseWithModel(w, servedModel, params.OutputFormat, results)
 	results = nil
+	logImageGenDone(reqID, "openai_images", reqPath, params.Model, servedModel, count, totalBytes, obs.capacityRetries.Load(), time.Since(start))
 }
 
 func (gs *GatewayServer) handleImagesGenerations(w http.ResponseWriter, r *http.Request, reqID int64) {
@@ -2754,7 +2955,9 @@ func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r 
 
 	servedModel := protocol.ResolveImageGenResponseModel(reqModel)
 
+	start := time.Now()
 	LogEvent("HTTP_REQ", fmt.Sprintf("REQ #%d POST /v1/chat/completions (image-gen)", reqID), map[string]any{
+		"reqId":          reqID,
 		"requestedModel": reqModel,
 		"servedModel":    servedModel,
 		"stream":         isStream,
@@ -2764,14 +2967,18 @@ func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r 
 		"refImages":      len(absPaths),
 	})
 
+	reqCtx, obs := withImageGenReqContext(r.Context(), reqID)
 	if !isStream {
-		results, imgErr := generateImageBatch(r.Context(), reqID, params, absPaths)
+		results, imgErr := generateImageBatch(reqCtx, reqID, params, absPaths)
 		if imgErr != nil {
+			logImageGenErr(reqID, "openai_chat", "/v1/chat/completions", reqModel, servedModel, imgErr, obs.capacityRetries.Load(), time.Since(start))
 			writeImageAPIError(w, r, imgErr.StatusCode, imgErr.ErrType, imgErr.ErrCode, imgErr.Message)
 			return
 		}
+		count, totalBytes := sumGeneratedImageBytes(results)
 		writeChatImageJSONResponse(w, cmplID, createdTs, servedModel, results, promptTok)
 		results = nil
+		logImageGenDone(reqID, "openai_chat", "/v1/chat/completions", reqModel, servedModel, count, totalBytes, obs.capacityRetries.Load(), time.Since(start))
 		return
 	}
 
@@ -2786,10 +2993,11 @@ func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r 
 	})
 	defer stream.StopHeartbeat()
 
-	results, imgErr := generateImageBatch(r.Context(), reqID, params, absPaths)
+	results, imgErr := generateImageBatch(reqCtx, reqID, params, absPaths)
 	stream.StopHeartbeat()
 	if imgErr != nil {
 		recordPrimaryDirectOutcome(r, imgErr.StatusCode, imgErr.ErrType, "", imgErr.Message)
+		logImageGenErr(reqID, "openai_chat", "/v1/chat/completions", reqModel, servedModel, imgErr, obs.capacityRetries.Load(), time.Since(start))
 		if imgErr.StatusCode == 499 {
 			return
 		}
@@ -2799,8 +3007,10 @@ func (gs *GatewayServer) handleChatCompletionsImageGen(w http.ResponseWriter, r 
 		return
 	}
 
+	count, totalBytes := sumGeneratedImageBytes(results)
 	stream.DoLocked(func(sw *protocol.StreamWriter) {
 		writeChatImageSSEChunks(sw, cmplID, createdTs, servedModel, results, promptTok)
 	})
 	results = nil
+	logImageGenDone(reqID, "openai_chat", "/v1/chat/completions", reqModel, servedModel, count, totalBytes, obs.capacityRetries.Load(), time.Since(start))
 }

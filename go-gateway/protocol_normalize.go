@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"hash/maphash"
 	"math"
+	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"slices"
@@ -42,8 +44,10 @@ var (
 		regexp.MustCompile(`(?i)WORKSPACE_DIR[:=\s]+([^\r\n"\\]+)`),
 		regexp.MustCompile(`(?is)<cwd>\s*([^\r\n<]+?)\s*</cwd>`),
 	}
-	softErrBlockedRe = acp.SoftErrBlockedRe
-	softErrLicenseRe = acp.SoftErrLicenseRe
+	softErrBlockedRe   = acp.SoftErrBlockedRe
+	softErrLicenseRe   = acp.SoftErrLicenseRe
+	schemaAnchorRe     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]*$`)
+	jsonNumberSyntaxRe = regexp.MustCompile(`^-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$`)
 )
 
 func isAccountQuotaOrBillingExhausted(detail string) bool {
@@ -246,7 +250,18 @@ func sanitizeFunctionEnumValue(item any) (any, bool) {
 			return nil, false
 		}
 		return ev, true
-	case bool, float64, float32, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+	case float64:
+		if math.IsNaN(ev) || math.IsInf(ev, 0) {
+			return nil, false
+		}
+		return ev, true
+	case float32:
+		f := float64(ev)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return nil, false
+		}
+		return ev, true
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
 		return ev, true
 	default:
 		return nil, false
@@ -277,6 +292,280 @@ func sanitizeFunctionEnumSlice(raw any) ([]any, bool) {
 	default:
 		return nil, false
 	}
+}
+
+func isValidSimpleSchemaType(s string) bool {
+	switch s {
+	case "array", "boolean", "integer", "null", "number", "object", "string":
+		return true
+	default:
+		return false
+	}
+}
+
+func normalizeSchemaSimpleType(raw string) (string, bool) {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	switch low {
+	case "array", "boolean", "integer", "null", "number", "object", "string":
+		return low, true
+	case "int", "int32", "int64", "uint", "uint32", "uint64", "long", "short":
+		return "integer", true
+	case "float", "float32", "float64", "double", "decimal":
+		return "number", true
+	case "bool":
+		return "boolean", true
+	case "str", "text":
+		return "string", true
+	case "dict", "map", "record", "struct":
+		return "object", true
+	case "list", "tuple", "slice":
+		return "array", true
+	default:
+		return "", false
+	}
+}
+
+func isNullOnlySchema(m map[string]any) bool {
+	if len(m) == 0 {
+		return false
+	}
+	switch t := m["type"].(type) {
+	case string:
+		return strings.EqualFold(strings.TrimSpace(t), "null")
+	case []any:
+		if len(t) == 0 {
+			return false
+		}
+		for _, item := range t {
+			s, ok := item.(string)
+			if !ok || !strings.EqualFold(strings.TrimSpace(s), "null") {
+				return false
+			}
+		}
+		return true
+	case []string:
+		if len(t) == 0 {
+			return false
+		}
+		for _, s := range t {
+			if !strings.EqualFold(strings.TrimSpace(s), "null") {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func extractFirstNonNullSubschema(raw any, depth int) map[string]any {
+	var arr []any
+	switch a := raw.(type) {
+	case []any:
+		arr = a
+	case []map[string]any:
+		arr = make([]any, len(a))
+		for i, item := range a {
+			arr[i] = item
+		}
+	default:
+		return nil
+	}
+	for _, elem := range arr {
+		sm, okM := elem.(map[string]any)
+		if !okM || isNullOnlySchema(sm) {
+			continue
+		}
+		if clean, okC := sanitizeSchemaNodeAtDepth(sm, depth).(map[string]any); okC {
+			return clean
+		}
+	}
+	return nil
+}
+
+func parseFiniteJSONNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return 0, false
+		}
+		return n, true
+	case float32:
+		f := float64(n)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	case int:
+		return float64(n), true
+	case int8:
+		return float64(n), true
+	case int16:
+		return float64(n), true
+	case int32:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	case uint:
+		return float64(n), true
+	case uint8:
+		return float64(n), true
+	case uint16:
+		return float64(n), true
+	case uint32:
+		return float64(n), true
+	case uint64:
+		return float64(n), true
+	case json.Number:
+		s := string(n)
+		if !jsonNumberSyntaxRe.MatchString(s) {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	default:
+		return 0, false
+	}
+}
+
+func isNonNegativeJSONInteger(v any) bool {
+	switch n := v.(type) {
+	case int:
+		return n >= 0
+	case int8:
+		return n >= 0
+	case int16:
+		return n >= 0
+	case int32:
+		return n >= 0
+	case int64:
+		return n >= 0
+	case uint, uint8, uint16, uint32, uint64:
+		return true
+	case float64:
+		return !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 0 && math.Trunc(n) == n
+	case float32:
+		f := float64(n)
+		return !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && math.Trunc(f) == f
+	case json.Number:
+		s := string(n)
+		if !jsonNumberSyntaxRe.MatchString(s) {
+			return false
+		}
+		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return i >= 0
+		}
+		if _, err := strconv.ParseUint(s, 10, 64); err == nil {
+			return true
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 {
+			return false
+		}
+		if r, ok := new(big.Rat).SetString(s); ok {
+			return r.Sign() >= 0 && r.IsInt()
+		}
+		return math.Trunc(f) == f
+	default:
+		return false
+	}
+}
+
+func isValidURIReference(s string) bool {
+	if s == "" || strings.TrimSpace(s) != s {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	_, err := url.Parse(s)
+	return err == nil
+}
+
+func isValidSchemaID(s string) bool {
+	if s == "#" || !isValidURIReference(s) {
+		return false
+	}
+	// Draft 2020-12: $id must match ^[^#]*#?$ (no non-empty fragment).
+	if idx := strings.IndexByte(s, '#'); idx >= 0 && idx != len(s)-1 {
+		return false
+	}
+	return true
+}
+
+func isValidAbsoluteURI(s string) bool {
+	if !isValidURIReference(s) {
+		return false
+	}
+	u, err := url.Parse(s)
+	return err == nil && u.Scheme != ""
+}
+
+func sanitizeUniqueStringSlice(raw any) ([]string, bool) {
+	switch arr := raw.(type) {
+	case []any:
+		if len(arr) == 0 {
+			return []string{}, true
+		}
+		res := make([]string, 0, len(arr))
+		seen := make(map[string]bool, len(arr))
+		for _, item := range arr {
+			if s, ok := item.(string); ok && !seen[s] {
+				seen[s] = true
+				res = append(res, s)
+			}
+		}
+		if len(res) == 0 {
+			return nil, false
+		}
+		return res, true
+	case []string:
+		if len(arr) == 0 {
+			return []string{}, true
+		}
+		res := make([]string, 0, len(arr))
+		seen := make(map[string]bool, len(arr))
+		for _, s := range arr {
+			if !seen[s] {
+				seen[s] = true
+				res = append(res, s)
+			}
+		}
+		return res, true
+	default:
+		return nil, false
+	}
+}
+
+func sanitizeSchemaMap(raw any, depth int, requireValidRegex bool) (map[string]any, bool) {
+	subMap, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	cleanSub := make(map[string]any, len(subMap))
+	for k, val := range subMap {
+		if requireValidRegex {
+			if _, err := regexp.Compile(k); err != nil {
+				continue
+			}
+		}
+		switch sv := val.(type) {
+		case map[string]any:
+			cleanSub[k] = sanitizeSchemaNodeAtDepth(sv, depth+1)
+		case bool:
+			cleanSub[k] = sv
+		}
+	}
+	if len(cleanSub) == 0 {
+		return nil, false
+	}
+	return cleanSub, true
 }
 
 func sanitizeSchemaNode(node any) any {
@@ -321,7 +610,7 @@ func sanitizeSchemaNodeAtDepth(node any, depth int) any {
 			if len(arr) > 0 {
 				var picked any
 				for _, sub := range arr {
-					if sm, okM := sub.(map[string]any); okM && sm["type"] != "null" {
+					if sm, okM := sub.(map[string]any); okM && !isNullOnlySchema(sm) {
 						picked = sub
 						break
 					}
@@ -336,6 +625,24 @@ func sanitizeSchemaNodeAtDepth(node any, depth int) any {
 				}
 			}
 		}
+		// Pre-extract first non-null subschema from prefixItems BEFORE stripping prefixItems
+		// so Zod v4 / Draft 2020-12 tuples (prefixItems:[...] + items:false or missing items)
+		// collapse deterministically regardless of map iteration order.
+		rawPrefixItems, hasPrefixItems := v["prefixItems"]
+		var prefixItemsSub map[string]any
+		if hasPrefixItems {
+			prefixItemsSub = extractFirstNonNullSubschema(rawPrefixItems, depth+1)
+		}
+		_, hadCombProps := out["properties"].(map[string]any)
+		fallbackSchemaType := func() string {
+			if _, okP := v["properties"].(map[string]any); okP {
+				return "object"
+			}
+			if _, hasRawProps := v["properties"]; !hasRawProps && hadCombProps {
+				return "object"
+			}
+			return "string"
+		}
 		_, hasExplicitType := v["type"]
 		for k, val := range v {
 			switch k {
@@ -343,47 +650,248 @@ func sanitizeSchemaNodeAtDepth(node any, depth int) any {
 				continue
 			case "anyOf", "oneOf", "allOf":
 				continue
+			case "$recursiveAnchor", "$recursiveRef":
+				// Draft 2019-09 legacy keywords; strip for Draft 2020-12 compliance.
+				continue
+			case "dependencies":
+				// Legacy Draft-04/07 keyword; migrated cleanly after loop so explicit
+				// dependentRequired/dependentSchemas take precedence deterministically.
+				continue
 			case "$ref":
 				if !hasExplicitType {
 					out["type"] = "object"
+				}
+				continue
+			case "$id":
+				if s, okS := val.(string); okS && isValidSchemaID(s) {
+					out[k] = s
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "$anchor", "$dynamicAnchor":
+				if s, okS := val.(string); okS && schemaAnchorRe.MatchString(s) {
+					out[k] = s
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "$dynamicRef":
+				if s, okS := val.(string); okS && isValidURIReference(s) {
+					out[k] = s
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "$vocabulary":
+				switch vm := val.(type) {
+				case map[string]bool:
+					valid := true
+					cleanVocab := make(map[string]any, len(vm))
+					for vk, vb := range vm {
+						if !isValidAbsoluteURI(vk) {
+							valid = false
+							break
+						}
+						cleanVocab[vk] = vb
+					}
+					if valid {
+						out[k] = cleanVocab
+					} else {
+						delete(out, k)
+					}
+				case map[string]any:
+					valid := true
+					cleanVocab := make(map[string]any, len(vm))
+					for vk, vv := range vm {
+						vb, okB := vv.(bool)
+						if !okB || !isValidAbsoluteURI(vk) {
+							valid = false
+							break
+						}
+						cleanVocab[vk] = vb
+					}
+					if valid {
+						out[k] = cleanVocab
+					} else {
+						delete(out, k)
+					}
+				default:
+					delete(out, k)
 				}
 				continue
 			case "properties", "$defs", "definitions":
 				if subMap, okM := val.(map[string]any); okM {
 					cleanSub := make(map[string]any, len(subMap))
 					for propKey, propSchema := range subMap {
-						cleanSub[propKey] = sanitizeSchemaNodeAtDepth(propSchema, depth+1)
+						switch ps := propSchema.(type) {
+						case map[string]any:
+							cleanSub[propKey] = sanitizeSchemaNodeAtDepth(ps, depth+1)
+						case bool:
+							cleanSub[propKey] = ps
+						}
 					}
+					if len(cleanSub) > 0 || len(subMap) == 0 {
+						out[k] = cleanSub
+					} else {
+						delete(out, k)
+					}
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "patternProperties":
+				if cleanSub, ok := sanitizeSchemaMap(val, depth, true); ok {
 					out[k] = cleanSub
 				} else {
-					out[k] = sanitizeSchemaNodeAtDepth(val, depth+1)
+					delete(out, k)
+				}
+				continue
+			case "dependentSchemas":
+				if cleanSub, ok := sanitizeSchemaMap(val, depth, false); ok {
+					out[k] = cleanSub
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "dependentRequired":
+				cleanDepReq := make(map[string]any)
+				switch dm := val.(type) {
+				case map[string][]string:
+					for dk, dv := range dm {
+						if uniq, okU := sanitizeUniqueStringSlice(dv); okU {
+							cleanDepReq[dk] = uniq
+						}
+					}
+				case map[string]any:
+					for dk, dv := range dm {
+						if uniq, okU := sanitizeUniqueStringSlice(dv); okU {
+							cleanDepReq[dk] = uniq
+						}
+					}
+				}
+				if len(cleanDepReq) > 0 {
+					out[k] = cleanDepReq
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "not", "if", "then", "else", "contains", "unevaluatedItems", "contentSchema":
+				switch sub := val.(type) {
+				case map[string]any:
+					out[k] = sanitizeSchemaNodeAtDepth(sub, depth+1)
+				case bool:
+					out[k] = sub
+				default:
+					delete(out, k)
+				}
+				continue
+			case "items":
+				switch iv := val.(type) {
+				case map[string]any:
+					out["items"] = sanitizeSchemaNodeAtDepth(iv, depth+1)
+				case []any, []map[string]any:
+					if sub := extractFirstNonNullSubschema(iv, depth+1); sub != nil {
+						out["items"] = sub
+					} else {
+						out["items"] = map[string]any{"type": "string"}
+					}
+				case bool:
+					if iv {
+						out["items"] = true
+					} else if prefixItemsSub != nil {
+						out["items"] = prefixItemsSub
+					} else if hasPrefixItems {
+						out["items"] = map[string]any{"type": "string"}
+					} else {
+						delete(out, "items")
+					}
+				default:
+					delete(out, "items")
 				}
 				continue
 			case "type":
-				if tArr, okA := val.([]any); okA {
-					nonNull := "string"
-					for _, tItem := range tArr {
-						if ts, okS := tItem.(string); okS && ts != "null" {
-							nonNull = ts
+				resolved := ""
+				switch tv := val.(type) {
+				case string:
+					if norm, okN := normalizeSchemaSimpleType(tv); okN {
+						resolved = norm
+					}
+				case []any:
+					for _, tItem := range tv {
+						if ts, okS := tItem.(string); okS {
+							if norm, okN := normalizeSchemaSimpleType(ts); okN && norm != "null" {
+								resolved = norm
+								break
+							}
+						}
+					}
+				case []string:
+					for _, ts := range tv {
+						if norm, okN := normalizeSchemaSimpleType(ts); okN && norm != "null" {
+							resolved = norm
 							break
 						}
 					}
-					out["type"] = nonNull
-					continue
 				}
+				if resolved != "" {
+					out["type"] = resolved
+				} else if existing, okE := out["type"].(string); !okE || !isValidSimpleSchemaType(existing) {
+					out["type"] = fallbackSchemaType()
+				}
+				continue
+			case "multipleOf":
+				if f, okN := parseFiniteJSONNumber(val); okN && f > 0 {
+					out[k] = val
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum":
+				if _, okN := parseFiniteJSONNumber(val); okN {
+					out[k] = val
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties", "minContains", "maxContains":
+				if isNonNegativeJSONInteger(val) {
+					out[k] = val
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "uniqueItems", "deprecated", "readOnly", "writeOnly":
+				if b, okB := val.(bool); okB {
+					out[k] = b
+				} else {
+					delete(out, k)
+				}
+				continue
+			case "description", "format", "$comment", "contentEncoding", "contentMediaType":
+				if s, okS := val.(string); okS {
+					out[k] = s
+				} else {
+					delete(out, k)
+				}
+				continue
 			case "enum":
 				if filtered, handled := sanitizeFunctionEnumSlice(val); handled {
 					if len(filtered) > 0 {
 						out["enum"] = filtered
 					} else {
 						hadEmptyEnum = true
+						delete(out, "enum")
 					}
-					continue
+				} else {
+					hadEmptyEnum = true
+					delete(out, "enum")
 				}
+				continue
 			case "required":
+				var reqs []string
 				switch rArr := val.(type) {
 				case []any:
-					var reqs []string
 					seenReq := make(map[string]bool, len(rArr))
 					for _, item := range rArr {
 						if rs, okS := item.(string); okS && !seenReq[rs] {
@@ -391,11 +899,7 @@ func sanitizeSchemaNodeAtDepth(node any, depth int) any {
 							reqs = append(reqs, rs)
 						}
 					}
-					sort.Strings(reqs)
-					out["required"] = reqs
-					continue
 				case []string:
-					var reqs []string
 					seenReq := make(map[string]bool, len(rArr))
 					for _, rs := range rArr {
 						if !seenReq[rs] {
@@ -403,12 +907,57 @@ func sanitizeSchemaNodeAtDepth(node any, depth int) any {
 							reqs = append(reqs, rs)
 						}
 					}
+				}
+				if len(reqs) > 0 {
 					sort.Strings(reqs)
 					out["required"] = reqs
-					continue
+				} else {
+					delete(out, "required")
 				}
+				continue
 			}
 			out[k] = sanitizeSchemaNodeAtDepth(val, depth+1)
+		}
+		// Cleanly convert legacy Draft-04/07 "dependencies" into Draft 2020-12
+		// dependentRequired / dependentSchemas without overwriting explicit keys.
+		if rawDeps, hasDeps := v["dependencies"]; hasDeps {
+			if depMap, okM := rawDeps.(map[string]any); okM {
+				depReq, _ := out["dependentRequired"].(map[string]any)
+				depSchemas, _ := out["dependentSchemas"].(map[string]any)
+				for dk, dv := range depMap {
+					switch tv := dv.(type) {
+					case []any, []string:
+						if uniq, okU := sanitizeUniqueStringSlice(tv); okU {
+							if depReq == nil {
+								depReq = make(map[string]any)
+							}
+							if _, exists := depReq[dk]; !exists {
+								depReq[dk] = uniq
+							}
+						}
+					case map[string]any:
+						if depSchemas == nil {
+							depSchemas = make(map[string]any)
+						}
+						if _, exists := depSchemas[dk]; !exists {
+							depSchemas[dk] = sanitizeSchemaNodeAtDepth(tv, depth+1)
+						}
+					case bool:
+						if depSchemas == nil {
+							depSchemas = make(map[string]any)
+						}
+						if _, exists := depSchemas[dk]; !exists {
+							depSchemas[dk] = tv
+						}
+					}
+				}
+				if len(depReq) > 0 {
+					out["dependentRequired"] = depReq
+				}
+				if len(depSchemas) > 0 {
+					out["dependentSchemas"] = depSchemas
+				}
+			}
 		}
 		if depth > 0 {
 			if rawReq, hasReq := out["required"]; hasReq {
@@ -448,7 +997,11 @@ func sanitizeSchemaNodeAtDepth(node any, depth int) any {
 			out["type"] = "string"
 		}
 		if out["type"] == "array" && out["items"] == nil {
-			out["items"] = map[string]any{"type": "string"}
+			if prefixItemsSub != nil {
+				out["items"] = prefixItemsSub
+			} else {
+				out["items"] = map[string]any{"type": "string"}
+			}
 		}
 		if desc, ok := out["description"].(string); ok {
 			d := strings.TrimSpace(SanitizeOutboundText(desc))

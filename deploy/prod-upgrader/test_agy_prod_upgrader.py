@@ -4303,6 +4303,236 @@ class UpgraderTest(unittest.TestCase):
         self.assertEqual(len(exec_calls), 1, f"expected 1 batched docker exec call, got {len(exec_calls)}")
         self.assertEqual(self.m.redact_secrets("key=batch-file-key-77"), "key=***")
 
+    def test_gateway_release_syntax_container_drift_and_openresty_body_limit(self):
+        import re
+        import subprocess
+
+        rel_path = HERE / "gateway_release.sh"
+        for shell_bin in ("bash", "sh"):
+            cp = subprocess.run([shell_bin, "-n", str(rel_path)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(cp.returncode, 0, f"{shell_bin} -n failed: {cp.stderr}")
+
+        rel_sh = rel_path.read_text(encoding="utf-8")
+        self.assertIn("CONTAINER=${AGY_PROD_CONTAINER:-agy-acp-gateway}", rel_sh)
+        rb_match = re.search(r"rollback\(\)\s*\{.*?\n\}", rel_sh, re.S)
+        self.assertIsNotNone(rb_match, "rollback() function not found")
+        self.assertIn("set +e", rb_match.group(0))
+        self.assertIn("ROLLBACK_FAILED", rb_match.group(0))
+
+        # No hardcoded container name in docker compose / docker exec / docker inspect invocations.
+        drift_patterns = [
+            r"\bdocker\s+compose\b[^\n]*(?<![/:])\bagy-acp-gateway\b",
+            r"\bdocker\s+exec\b[^\n]*(?<![/:])\bagy-acp-gateway\b(?!['\"/])",
+            r"\bdocker\s+inspect\b[^\n]*(?<![/:])\bagy-acp-gateway\b",
+            r'"docker"\s*,\s*"exec"\s*,\s*"agy-acp-gateway"',
+        ]
+        for pat in drift_patterns:
+            hits = re.findall(pat, rel_sh)
+            self.assertEqual(hits, [], f"hardcoded container name drift matched {pat!r}: {hits}")
+
+        # OpenResty reverse-proxy snippet aligns 64m body limit inside location ^~ /acp/.
+        nginx_conf = (HERE.parent / "openresty-acp.conf").read_text(encoding="utf-8")
+        loc_match = re.search(r"location\s+\^~\s+/acp/\s*\{[^}]*\}", nginx_conf, re.S)
+        self.assertIsNotNone(loc_match, "location ^~ /acp/ block not found in openresty-acp.conf")
+        self.assertIn("client_max_body_size 64m;", loc_match.group(0))
+
+    def test_gateway_release_safe_rollback_without_previous_gateway_and_rollback_failed(self):
+        import http.server
+        import subprocess
+        import threading
+
+        prod_root = self.root / "prod-rb-safe"
+        prod_root.mkdir(parents=True)
+        (prod_root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+        (prod_root / "data" / "agy" / "1.5.20-aaaa").mkdir(parents=True)
+        (prod_root / "data" / "agy" / "1.5.20-aaaa" / "agy-acp-900k").write_text("agy-bin", encoding="utf-8")
+        (prod_root / "data" / "agy" / "current").symlink_to("1.5.20-aaaa")
+        # Intentionally omit prod_root/bin and prod_root/bin/agy-acp-gateway for case (a).
+
+        shim_dir = self.root / "shims-rb-safe"
+        shim_dir.mkdir()
+        docker_log = self.root / "docker-rb-safe.jsonl"
+        curl_log = self.root / "curl-rb-safe.jsonl"
+        sim_cfg = self.root / "sim-rb-safe.json"
+        sim_state = self.root / "sim-rb-state.json"
+
+        (shim_dir / "sha256sum").write_text(
+            "#!/usr/bin/env python3\nimport hashlib, pathlib, sys\n"
+            "p = pathlib.Path(sys.argv[1])\n"
+            "print(hashlib.sha256(p.read_bytes()).hexdigest() + '  ' + sys.argv[1])\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "sha256sum").chmod(0o755)
+
+        (shim_dir / "curl").write_text(
+            "#!/usr/bin/env python3\nimport json, pathlib, sys\n"
+            "args = sys.argv[1:]\n"
+            "url = [a for a in args if a.startswith('http://')][-1]\n"
+            f"cfg = json.loads(pathlib.Path({str(sim_cfg)!r}).read_text(encoding='utf-8'))\n"
+            f"st = json.loads(pathlib.Path({str(sim_state)!r}).read_text(encoding='utf-8'))\n"
+            f"with open({str(curl_log)!r}, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'url': url, 'up_count': st.get('up_count', 0)}) + '\\n')\n"
+            "if url.endswith('/healthz'):\n"
+            "    if st.get('up_count', 0) >= 2 and cfg.get('fail_healthz_on_rollback'):\n"
+            "        sys.exit(7)\n"
+            "    sys.stdout.write('{\"ok\":true}')\n"
+            "    sys.exit(0)\n"
+            "if '%{http_code}' in args:\n"
+            "    sys.stdout.write('401')\n"
+            "elif url.endswith('/v1/models'):\n"
+            "    sys.stdout.write('{\"data\":[{\"id\":\"gemini-4-hydrogen\"}]}')\n"
+            "elif url.endswith('/v1beta/models'):\n"
+            "    sys.stdout.write('{\"models\":[{\"name\":\"models/gemini-4-hydrogen\"}]}')\n"
+            "elif url.endswith('/api/dashboard'):\n"
+            "    sys.stdout.write('{\"geminiPool\":{}}')\n"
+            "elif url.endswith('/api/upgrade'):\n"
+            "    sys.stdout.write('{\"enabled\":true}')\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "curl").chmod(0o755)
+
+        (shim_dir / "docker").write_text(
+            "#!/usr/bin/env python3\nimport json, os, pathlib, subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            f"cfg = json.loads(pathlib.Path({str(sim_cfg)!r}).read_text(encoding='utf-8'))\n"
+            f"st_path = pathlib.Path({str(sim_state)!r})\n"
+            "st = json.loads(st_path.read_text(encoding='utf-8'))\n"
+            f"with open({str(docker_log)!r}, 'a', encoding='utf-8') as lf:\n"
+            "    lf.write(json.dumps(args) + '\\n')\n"
+            "if args[:2] == ['compose', 'up']:\n"
+            "    st['up_count'] = st.get('up_count', 0) + 1\n"
+            "    st_path.write_text(json.dumps(st), encoding='utf-8')\n"
+            "    if st['up_count'] >= 2 and cfg.get('fail_compose_up_on_rollback'):\n"
+            "        sys.stderr.write('simulated compose up failure\\n')\n"
+            "        sys.exit(1)\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['image', 'inspect']:\n"
+            "    if cfg.get('fail_image_restore'):\n"
+            "        sys.exit(1)\n"
+            "    sys.exit(0)\n"
+            "if args[:2] == ['run', '--rm'] and 'sha256sum' in args:\n"
+            "    print(cfg['cand_sha'] + '  /app/bin/agy-acp-gateway')\n"
+            "elif args and args[0] == 'exec':\n"
+            "    env = dict(os.environ, AGY_API_KEYS='k-rb-test')\n"
+            "    i = 1\n"
+            "    while i < len(args) and args[i] == '-e':\n"
+            "        k, v = args[i + 1].split('=', 1); env[k] = v; i += 2\n"
+            "    i += 1; cmd = args[i:]\n"
+            "    if cmd[:2] == ['sha256sum', '/app/bin/agy-acp-gateway']:\n"
+            "        print(cfg['cand_sha'] + '  /app/bin/agy-acp-gateway')\n"
+            "    else:\n"
+            "        sys.exit(subprocess.run(cmd, env=env).returncode)\n"
+            "elif args and args[0] == 'inspect':\n"
+            "    if '{{.Image}}' in args:\n"
+            "        print('sha256:' + 'b' * 64)\n"
+            "    else:\n"
+            "        print('startedAt=now image=local health=healthy restarts=0')\n",
+            encoding="utf-8",
+        )
+        (shim_dir / "docker").chmod(0o755)
+
+        class FailSmokeSrv(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                b = json.dumps({"error": "simulated smoke failure"}).encode()
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), FailSmokeSrv)
+        gw_port = srv.server_port
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+        custom_ctr = "custom-gw-ctr"
+
+        def stage_rel(rel_name):
+            rel = prod_root / "releases" / rel_name
+            (rel / "bin").mkdir(parents=True)
+            (rel / "bin" / "agy-acp-gateway").write_text(f"cand-{rel_name}", encoding="utf-8")
+            sha = self.m.sha256(rel / "bin" / "agy-acp-gateway")
+            (rel / "manifest.json").write_text(json.dumps({"artifacts": {"gateway": sha}}), encoding="utf-8")
+            rsh = rel / "release.sh"
+            rsh.write_text((HERE / "gateway_release.sh").read_text(encoding="utf-8"), encoding="utf-8")
+            rsh.chmod(0o755)
+            return rel, sha
+
+        try:
+            base_env = dict(
+                os.environ,
+                PATH=f"{shim_dir}:{os.environ.get('PATH', '')}",
+                AGY_PROD_ROOT=str(prod_root),
+                AGY_PROD_CONTAINER=custom_ctr,
+                AGY_GW_PORT=str(gw_port),
+                AGY_DASH_PORT=str(gw_port + 1),
+                AGY_ROLLBACK_HEALTH_WAIT="2",
+            )
+
+            # (a) Missing host previous-gateway binary: rollback MUST NOT crash, brings up custom container,
+            #     polls /healthz, and records ROLLED_BACK.
+            self.assertFalse((prod_root / "bin").exists())
+            rel_a, sha_a = stage_rel("20261210-rb-nobin")
+            docker_log.write_text("", encoding="utf-8")
+            curl_log.write_text("", encoding="utf-8")
+            sim_state.write_text(json.dumps({"up_count": 0}), encoding="utf-8")
+            sim_cfg.write_text(json.dumps({"cand_sha": sha_a}), encoding="utf-8")
+            ra = subprocess.run(["sh", str(rel_a / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(ra.returncode, 0)
+            self.assertFalse((rel_a / "previous-gateway").exists())
+            self.assertFalse((prod_root / "bin" / "agy-acp-gateway").exists(), "rollback without previous-gateway must remove candidate host binary")
+            self.assertEqual((rel_a / "result").read_text(encoding="utf-8").strip(), "ROLLED_BACK")
+            calls_a = [json.loads(ln) for ln in docker_log.read_text(encoding="utf-8").splitlines()]
+            up_calls_a = [c for c in calls_a if c[:2] == ["compose", "up"]]
+            self.assertEqual(len(up_calls_a), 2, f"expected cutover + rollback compose up, got {up_calls_a}")
+            for c in calls_a:
+                if c and c[0] in ("compose", "exec", "inspect"):
+                    self.assertIn(custom_ctr, c, f"docker {c[0]} missed custom CONTAINER: {c}")
+                    self.assertNotIn("agy-acp-gateway", c, f"docker {c[0]} used hardcoded container name: {c}")
+            curls_a = [json.loads(ln) for ln in curl_log.read_text(encoding="utf-8").splitlines()]
+            rb_healthz_a = [c for c in curls_a if c["url"].endswith("/healthz") and c["up_count"] >= 2]
+            self.assertGreaterEqual(len(rb_healthz_a), 1, "rollback must poll /healthz after compose up")
+
+            # (b1) Rollback docker compose up failure -> writes ROLLBACK_FAILED
+            rel_b1, sha_b1 = stage_rel("20261210-rb-upfail")
+            docker_log.write_text("", encoding="utf-8")
+            curl_log.write_text("", encoding="utf-8")
+            sim_state.write_text(json.dumps({"up_count": 0}), encoding="utf-8")
+            sim_cfg.write_text(json.dumps({"cand_sha": sha_b1, "fail_compose_up_on_rollback": True}), encoding="utf-8")
+            rb1 = subprocess.run(["sh", str(rel_b1 / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(rb1.returncode, 0)
+            self.assertEqual((rel_b1 / "result").read_text(encoding="utf-8").strip(), "ROLLBACK_FAILED")
+
+            # (b2) Rollback /healthz failure after compose up -> writes ROLLBACK_FAILED
+            rel_b2, sha_b2 = stage_rel("20261210-rb-healthfail")
+            docker_log.write_text("", encoding="utf-8")
+            curl_log.write_text("", encoding="utf-8")
+            sim_state.write_text(json.dumps({"up_count": 0}), encoding="utf-8")
+            sim_cfg.write_text(json.dumps({"cand_sha": sha_b2, "fail_healthz_on_rollback": True}), encoding="utf-8")
+            rb2 = subprocess.run(["sh", str(rel_b2 / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(rb2.returncode, 0)
+            self.assertEqual((rel_b2 / "result").read_text(encoding="utf-8").strip(), "ROLLBACK_FAILED")
+            curls_b2 = [json.loads(ln) for ln in curl_log.read_text(encoding="utf-8").splitlines()]
+            rb_healthz_b2 = [c for c in curls_b2 if c["url"].endswith("/healthz") and c["up_count"] >= 2]
+            self.assertEqual(len(rb_healthz_b2), 2, f"expected bounded 2 healthz retries, got {rb_healthz_b2}")
+
+            # (b3) Rollback image tag unavailable -> set +e still invokes compose up, records ROLLBACK_FAILED
+            rel_b3, sha_b3 = stage_rel("20261210-rb-imgfail")
+            docker_log.write_text("", encoding="utf-8")
+            curl_log.write_text("", encoding="utf-8")
+            sim_state.write_text(json.dumps({"up_count": 0}), encoding="utf-8")
+            sim_cfg.write_text(json.dumps({"cand_sha": sha_b3, "fail_image_restore": True}), encoding="utf-8")
+            rb3 = subprocess.run(["sh", str(rel_b3 / "release.sh")], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(rb3.returncode, 0)
+            calls_b3 = [json.loads(ln) for ln in docker_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len([c for c in calls_b3 if c[:2] == ["compose", "up"]]), 2)
+            self.assertEqual((rel_b3 / "result").read_text(encoding="utf-8").strip(), "ROLLBACK_FAILED")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
