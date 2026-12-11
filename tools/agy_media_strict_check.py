@@ -68,7 +68,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = os.path.normpath(os.path.join(HERE, "..", "third_party", "agy-context-unlock", "agy-patch.py"))
 
-SPEC_VERSION = 3
+SPEC_VERSION = 4
 
 SYM_PERMISSION_GRANTS_FOR = "backend.PermissionGrantsFor"
 SYM_POPULATE_PERMISSION_CONFIG = "backend.(*ServerBackend).populatePermissionConfig"
@@ -76,24 +76,36 @@ SYM_APPLY_SETTINGS = "server.(*Server).applySettings"
 SYM_SETTINGS_PERMISSION_GRANTS = "server.(*settingsProvider).PermissionGrants"
 SYM_CHECK_SINGLE_TARGET = "permissions.(*permissionManager).checkSingleTarget"
 SYM_CHECK_SINGLE_TARGET_WITH_ERR = "permissions.(*permissionManager).checkSingleTargetWithErr"
+SYM_CHECK_SINGLE_TARGET_WITH_CANONICAL = "permissions.(*permissionManager).checkSingleTargetWithCanonical"
 SYM_CHECK_SINGLE_TARGET_ONCE = "permissions.(*permissionManager).checkSingleTargetOnce"
 SYM_CHECK_SINGLE_TARGET_ONCE_IMPL = "permissions.(*permissionManager).checkSingleTargetOnceImpl"
 PM_METHOD_PREFIX = "permissions.(*permissionManager)."
 PM_SINGLE_TARGET_PREFERRED_CALLERS = (
     SYM_CHECK_SINGLE_TARGET,
     SYM_CHECK_SINGLE_TARGET_WITH_ERR,
+    SYM_CHECK_SINGLE_TARGET_WITH_CANONICAL,
 )
-PM_ENSURE_REACH_MAX_DEPTH = 5
+PM_ENSURE_REACH_MAX_DEPTH = 8
 SYM_LOOKUP_EFFECTIVE_GRANT = "permissions.(*permissionManager).lookupEffectiveGrant"
+SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES = "permissions.(*permissionManager).lookupEffectiveGrantForAliases"
 SYM_GET_HARDCODED_GRANTS = "permissions.getHardcodedGrants"
 SYM_NEW_PM_WITH_CONV_GRANTS = "permissions.NewPermissionManagerWithConversationGrants"
 SYM_NEW_GRANT_STORE = "permissions.NewPermissionGrantStore"
 SYM_STORE_LOOKUP_EFFECTIVE = "permissions.(*PermissionGrantStore).LookupEffective"
 SYM_STORE_LOOKUP_DEFAULT = "permissions.(*PermissionGrantStore).LookupDefault"
+SYM_STORE_LOOKUP_DEFAULT_FM = "permissions.(*PermissionGrantStore).LookupDefault-fm"
 SYM_IS_FILE_PATH_ALLOWED = "permissions.(*permissionManager).isFilePathAllowed"
 SYM_READ_FILE_REQUIRED_PERMS = "tools.(*ReadFileTool).RequiredPermissions"
 SYM_FILE_REQUIRED_PERMS = "tools.fileRequiredPermissions"
 SYM_RESOLVE_SYMLINK = "fs.ResolveSymlink"
+SYM_PATH_REAL_PATH = "fs.Path.RealPath"
+SYMLINK_RESOLVE_TARGETS = (
+    SYM_RESOLVE_SYMLINK,
+    SYM_PATH_REAL_PATH,
+    "fs.(*Path).RealPath",
+)
+SYMLINK_REACH_PREFIXES = ("tools.", "fs.")
+SYMLINK_REACH_MAX_DEPTH = 4
 SYM_ENSURE_PERMISSIONS = "permissions.(*permissionManager).EnsurePermissions"
 SYM_RESOLVE_TOOL_PERMISSION = "server.(*Server).resolveToolPermission"
 SYM_REQUEST_PERMISSION_FROM_CLIENT = "server.(*Server).requestPermissionFromClient"
@@ -278,13 +290,76 @@ def find_direct_callees_in_map(data, text_va, text_off, arch, caller_entryoff, c
     return sorted(hits)
 
 
+def find_func_addr_ref_offsets(data, text_va, text_off, arch, caller_entryoff, caller_size, target_va):
+    """Return sorted byte offsets within `caller` that materialize `target_va` (e.g. Go -fm method value)."""
+    caller_off = text_off + caller_entryoff
+    caller_va = text_va + caller_entryoff
+    if caller_off < 0 or caller_size <= 0 or caller_off + caller_size > len(data):
+        return []
+    body = data[caller_off:caller_off + caller_size]
+    hits = []
+    if arch == "x86-64":
+        limit = len(body) - 7
+        i = 0
+        while i <= limit:
+            b0 = body[i]
+            if (b0 == 0x48 or b0 == 0x4C) and body[i + 1] == 0x8D and (body[i + 2] & 0xC7) == 0x05:
+                disp32 = struct.unpack_from("<i", body, i + 3)[0]
+                if caller_va + i + 7 + disp32 == target_va:
+                    hits.append(i)
+            i += 1
+        return sorted(set(hits))
+    if arch == "arm64":
+        adrp_pages = {}
+        for i in range(0, len(body) - 3, 4):
+            w = struct.unpack_from("<I", body, i)[0]
+            pc = caller_va + i
+            if (w & 0x9F000000) == 0x90000000:
+                rd = w & 0x1F
+                immlo = (w >> 29) & 0x3
+                immhi = (w >> 5) & 0x7FFFF
+                imm21 = (immhi << 2) | immlo
+                if imm21 & (1 << 20):
+                    imm21 -= 1 << 21
+                page = (pc & ~0xFFF) + (imm21 << 12)
+                adrp_pages[rd] = (i, page)
+                if page == target_va:
+                    hits.append(i)
+                continue
+            if (w & 0xFFC00000) == 0x91000000:
+                rd = w & 0x1F
+                rn = (w >> 5) & 0x1F
+                imm12 = (w >> 10) & 0xFFF
+                base = adrp_pages.get(rn)
+                if base is not None and (i - base[0]) <= 32 and base[1] + imm12 == target_va:
+                    hits.append(i)
+                if rd != rn:
+                    adrp_pages.pop(rd, None)
+                continue
+            if (w & 0xFC000000) == 0x94000000:
+                adrp_pages.clear()
+        return sorted(set(hits))
+    return []
+
+
 def _find_pm_call_path(data, funcs, text_va, text_off, arch, roots, target_sym, max_depth=PM_ENSURE_REACH_MAX_DEPTH):
-    """Bounded BFS inside permissions.(*permissionManager).* from `roots` to `target_sym`."""
+    """Bounded BFS inside permissions.(*permissionManager).* (including Go closures) from `roots` to `target_sym`."""
     va_to_name = {
         text_va + eo: name
         for name, (eo, _) in funcs.items()
         if name.startswith(PM_METHOD_PREFIX)
     }
+    pm_names = sorted(va_to_name.values())
+
+    def _neighbors(sym):
+        eo, sz = funcs[sym]
+        out = [c for c in find_direct_callees_in_map(data, text_va, text_off, arch, eo, sz, va_to_name) if c != sym]
+        closure_prefix = sym + ".func"
+        for name in pm_names:
+            if name.startswith(closure_prefix) and "." not in name[len(closure_prefix):]:
+                out.append(name)
+        return sorted(set(out))
+
     queue = deque()
     visited = set()
     has_any_root_edge = False
@@ -293,8 +368,7 @@ def _find_pm_call_path(data, funcs, text_va, text_off, arch, roots, target_sym, 
             continue
         if root == target_sym:
             return [root], True
-        eo, sz = funcs[root]
-        callees = [c for c in find_direct_callees_in_map(data, text_va, text_off, arch, eo, sz, va_to_name) if c != root]
+        callees = _neighbors(root)
         if callees:
             has_any_root_edge = True
         visited.add(root)
@@ -308,14 +382,39 @@ def _find_pm_call_path(data, funcs, text_va, text_off, arch, roots, target_sym, 
         cur, path = queue.popleft()
         if len(path) - 1 >= max_depth:
             continue
-        cur_eo, cur_sz = funcs[cur]
-        for nxt in find_direct_callees_in_map(data, text_va, text_off, arch, cur_eo, cur_sz, va_to_name):
+        for nxt in _neighbors(cur):
             if nxt == target_sym:
                 return path + [target_sym], has_any_root_edge
             if nxt not in visited:
                 visited.add(nxt)
                 queue.append((nxt, path + [nxt]))
     return None, has_any_root_edge
+
+
+def _find_symlink_resolve_path(data, funcs, text_va, text_off, arch, start_sym, max_depth=SYMLINK_REACH_MAX_DEPTH):
+    """Bounded BFS inside tools.*/fs.* from `start_sym` to any canonical symlink-resolution symbol."""
+    target_set = {s for s in SYMLINK_RESOLVE_TARGETS if s in funcs}
+    if not target_set or start_sym not in funcs:
+        return None
+    va_to_name = {
+        text_va + eo: name
+        for name, (eo, _) in funcs.items()
+        if name in target_set or any(name.startswith(pref) for pref in SYMLINK_REACH_PREFIXES)
+    }
+    queue = deque([(start_sym, [start_sym])])
+    visited = {start_sym}
+    while queue:
+        cur, path = queue.popleft()
+        if len(path) - 1 >= max_depth:
+            continue
+        cur_eo, cur_sz = funcs[cur]
+        for nxt in find_direct_callees_in_map(data, text_va, text_off, arch, cur_eo, cur_sz, va_to_name):
+            if nxt in target_set:
+                return path + [nxt]
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append((nxt, path + [nxt]))
+    return None
 
 
 def find_referenced_strings(data, va_to_off, text_va, text_off, arch, fn_entryoff, fn_size, needles):
@@ -605,11 +704,40 @@ def inspect_binary_data(data, up=None):
                         ensure_reach_failed = True
                     else:
                         ensure_reach_path = path
-        chk_eo, _ = funcs[check_sym]
+        chk_eo, chk_sz = funcs[check_sym]
         chk_va = text_va + chk_eo
+        eff_sym = SYM_LOOKUP_EFFECTIVE_GRANT
         eff_offs = calls(check_sym, SYM_LOOKUP_EFFECTIVE_GRANT)
+        if not eff_offs:
+            # agy >= 1.5.29: checkSingleTargetOnceImpl calls an alias wrapper
+            # (e.g. lookupEffectiveGrantForAliases) that directly calls lookupEffectiveGrant.
+            eff_candidates = []
+            if SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES in funcs:
+                eff_candidates.append(SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES)
+            eff_candidates.extend(
+                sorted(
+                    s for s in funcs
+                    if s.startswith(PM_METHOD_PREFIX + "lookupEffective")
+                    and s not in (SYM_LOOKUP_EFFECTIVE_GRANT, SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES)
+                )
+            )
+            for cand_eff in eff_candidates:
+                cand_offs = calls(check_sym, cand_eff)
+                if cand_offs and calls(cand_eff, SYM_LOOKUP_EFFECTIVE_GRANT):
+                    eff_sym = cand_eff
+                    eff_offs = cand_offs
+                    break
+
         hc_offs = calls(check_sym, SYM_GET_HARDCODED_GRANTS)
+        def_sym = SYM_STORE_LOOKUP_DEFAULT
         def_offs = calls(check_sym, SYM_STORE_LOOKUP_DEFAULT)
+        if not def_offs and SYM_STORE_LOOKUP_DEFAULT_FM in funcs and calls(SYM_STORE_LOOKUP_DEFAULT_FM, SYM_STORE_LOOKUP_DEFAULT):
+            # agy >= 1.5.29: PermissionGrantStore.LookupDefault-fm method value passed into combineAliasGrantLookup.
+            fm_eo, _ = funcs[SYM_STORE_LOOKUP_DEFAULT_FM]
+            fm_refs = find_func_addr_ref_offsets(raw, text_va, text_off, arch, chk_eo, chk_sz, text_va + fm_eo)
+            if fm_refs:
+                def_sym = SYM_STORE_LOOKUP_DEFAULT_FM
+                def_offs = fm_refs
         fpa_offs = calls(check_sym, SYM_IS_FILE_PATH_ALLOWED)
 
         if check_sym == SYM_CHECK_SINGLE_TARGET_ONCE_IMPL and not check_caller_offs:
@@ -725,7 +853,9 @@ def inspect_binary_data(data, up=None):
                     "mode": "grant_store_defaults",
                     "check_symbol": check_sym,
                     "check_va": hex(chk_va),
+                    "lookup_effective_symbol": eff_sym,
                     "lookup_effective_vas": [hex(chk_va + o) for o in eff_offs],
+                    "lookup_default_symbol": def_sym,
                     "lookup_default_vas": [hex(chk_va + o) for o in def_offs],
                     "is_file_path_allowed_vas": [hex(chk_va + o) for o in fpa_offs],
                 }
@@ -756,9 +886,7 @@ def inspect_binary_data(data, up=None):
         rf_eo, rf_sz = funcs[SYM_READ_FILE_REQUIRED_PERMS]
         rf_va = text_va + rf_eo
         rf_refs = find_referenced_strings(raw, va_to_off, text_va, text_off, arch, rf_eo, rf_sz, (b"read_file",))
-        direct_symlink = calls(SYM_READ_FILE_REQUIRED_PERMS, SYM_RESOLVE_SYMLINK)
-        helper_calls = calls(SYM_READ_FILE_REQUIRED_PERMS, SYM_FILE_REQUIRED_PERMS)
-        helper_symlink = calls(SYM_FILE_REQUIRED_PERMS, SYM_RESOLVE_SYMLINK) if helper_calls else []
+        symlink_path = _find_symlink_resolve_path(raw, funcs, text_va, text_off, arch, SYM_READ_FILE_REQUIRED_PERMS)
         if rf_sz < 16:
             fail(
                 "read_file_required_permissions",
@@ -771,22 +899,25 @@ def inspect_binary_data(data, up=None):
                 f"{SYM_READ_FILE_REQUIRED_PERMS} does not reference 'read_file' action string",
                 {"va": hex(rf_va), "size": rf_sz},
             )
-        elif not direct_symlink and not (helper_calls and helper_symlink):
+        elif not symlink_path:
             fail(
                 "read_file_required_permissions",
-                f"{SYM_READ_FILE_REQUIRED_PERMS} does not resolve symlinks via {SYM_RESOLVE_SYMLINK}",
+                f"{SYM_READ_FILE_REQUIRED_PERMS} does not reach symlink resolution ({', '.join(SYMLINK_RESOLVE_TARGETS)}) "
+                f"within depth {SYMLINK_REACH_MAX_DEPTH}",
                 {"va": hex(rf_va), "size": rf_sz},
             )
         else:
+            sym_res = "direct" if len(symlink_path) == 2 else " -> ".join(symlink_path[1:])
             ok(
                 "read_file_required_permissions",
                 f"{SYM_READ_FILE_REQUIRED_PERMS} references 'read_file' and resolves symlinks "
-                + ("directly" if direct_symlink else f"via {SYM_FILE_REQUIRED_PERMS}"),
+                + ("directly" if len(symlink_path) == 2 else f"via {sym_res}"),
                 {
                     "va": hex(rf_va),
                     "size": rf_sz,
                     "read_file_refs": [hex(a) for a in rf_refs[b"read_file"]],
-                    "symlink_resolution": "direct" if direct_symlink else SYM_FILE_REQUIRED_PERMS,
+                    "symlink_resolution": sym_res,
+                    "symlink_path": symlink_path,
                 },
             )
 

@@ -1273,6 +1273,9 @@ class UpgradeGateTests(unittest.TestCase):
             drop_check_target_call=False,
             caller_sym=None,
             ensure_chain=None,
+            use_v1529_layout=False,
+            break_alias_eff_call=False,
+            break_default_fm_call=False,
         ):
             ro_off = 0x200
             ro_va = 0x400200 if with_elf_headers else (text_va - text_off + ro_off)
@@ -1322,6 +1325,15 @@ class UpgradeGateTests(unittest.TestCase):
                 for extra_sym in ensure_chain:
                     if extra_sym not in sym_order:
                         sym_order.append(extra_sym)
+            if use_v1529_layout:
+                for extra_sym in (
+                    g5.SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES,
+                    g5.SYM_STORE_LOOKUP_DEFAULT_FM,
+                    "tools.filePermissionResource",
+                    g5.SYM_PATH_REAL_PATH,
+                ):
+                    if extra_sym not in sym_order:
+                        sym_order.append(extra_sym)
             span = 0x80
             rel_map = {}
             funcs = {}
@@ -1352,6 +1364,13 @@ class UpgradeGateTests(unittest.TestCase):
                 if arch_name == "x86-64":
                     return encode_x64_call(buf, fo, fv, pos, tva)
                 return encode_arm64_bl(buf, fo, fv, pos, tva)
+
+            def emit_func_ref(caller, pos, target, rd=3):
+                fo, fv = fn_base(caller)
+                tva = text_va + rel_map[target]
+                if arch_name == "x86-64":
+                    return encode_x64_lea_rip(buf, fo, fv, pos, tva)
+                return encode_arm64_adrp_add(buf, fo, fv, pos, rd, tva)
 
             # 1. PermissionGrantsFor + populatePermissionConfig
             p = emit_str(g5.SYM_PERMISSION_GRANTS_FOR, 4, "read_file(/)", rd=1)
@@ -1385,6 +1404,9 @@ class UpgradeGateTests(unittest.TestCase):
                 emit_call(effective_caller_sym, 12, check_sym)
             if ensure_chain and len(ensure_chain) >= 2:
                 for a, b in zip(ensure_chain, ensure_chain[1:]):
+                    # Go compiler closures (`a.func1`) are discovered structurally via symbol name, not direct CALL.
+                    if b.startswith(a + ".func"):
+                        continue
                     emit_call(a, 16, b)
             if not unrecognized_order:
                 if mode == "direct_hardcoded":
@@ -1395,6 +1417,24 @@ class UpgradeGateTests(unittest.TestCase):
                     )
                     emit_call(check_sym, 12, first)
                     emit_call(check_sym, 40, second)
+                elif use_v1529_layout:
+                    emit_call(g5.SYM_LOOKUP_EFFECTIVE_GRANT, 8, g5.SYM_STORE_LOOKUP_EFFECTIVE)
+                    if not break_alias_eff_call:
+                        emit_call(g5.SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES, 8, g5.SYM_LOOKUP_EFFECTIVE_GRANT)
+                    if not break_default_fm_call:
+                        emit_call(g5.SYM_STORE_LOOKUP_DEFAULT_FM, 8, g5.SYM_STORE_LOOKUP_DEFAULT)
+                    emit_call(g5.SYM_NEW_PM_WITH_CONV_GRANTS, 8, g5.SYM_GET_HARDCODED_GRANTS)
+                    emit_call(g5.SYM_NEW_PM_WITH_CONV_GRANTS, 28, g5.SYM_NEW_GRANT_STORE)
+                    if flip_is_file_allowed:
+                        emit_call(check_sym, 4, g5.SYM_IS_FILE_PATH_ALLOWED)
+                    if flip_order:
+                        emit_func_ref(check_sym, 16, g5.SYM_STORE_LOOKUP_DEFAULT_FM, rd=3)
+                        emit_call(check_sym, 44, g5.SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES)
+                    else:
+                        emit_call(check_sym, 16, g5.SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES)
+                        emit_func_ref(check_sym, 44, g5.SYM_STORE_LOOKUP_DEFAULT_FM, rd=3)
+                    if not flip_is_file_allowed:
+                        emit_call(check_sym, 68, g5.SYM_IS_FILE_PATH_ALLOWED)
                 else:
                     emit_call(g5.SYM_LOOKUP_EFFECTIVE_GRANT, 8, g5.SYM_STORE_LOOKUP_EFFECTIVE)
                     emit_call(g5.SYM_NEW_PM_WITH_CONV_GRANTS, 8, g5.SYM_GET_HARDCODED_GRANTS)
@@ -1415,7 +1455,11 @@ class UpgradeGateTests(unittest.TestCase):
             if not stub_read_file_perms:
                 p = emit_str(g5.SYM_READ_FILE_REQUIRED_PERMS, 4, "read_file", rd=1)
                 if not omit_symlink_call:
-                    if mode == "direct_hardcoded":
+                    if use_v1529_layout:
+                        emit_call(g5.SYM_READ_FILE_REQUIRED_PERMS, p + 8, g5.SYM_FILE_REQUIRED_PERMS)
+                        emit_call(g5.SYM_FILE_REQUIRED_PERMS, 8, "tools.filePermissionResource")
+                        emit_call("tools.filePermissionResource", 8, g5.SYM_PATH_REAL_PATH)
+                    elif mode == "direct_hardcoded":
                         emit_call(g5.SYM_READ_FILE_REQUIRED_PERMS, p + 8, g5.SYM_RESOLVE_SYMLINK)
                     else:
                         emit_call(g5.SYM_READ_FILE_REQUIRED_PERMS, p + 8, g5.SYM_FILE_REQUIRED_PERMS)
@@ -1496,6 +1540,57 @@ class UpgradeGateTests(unittest.TestCase):
                             chk.get("ensure_reachability_path"),
                             chain + [g5.SYM_CHECK_SINGLE_TARGET_ONCE_IMPL],
                         )
+
+            # 1c. agy 1.5.29 canonical layout: EnsurePermissions -> ensurePermissionsWithCanonical -> .func1 closure ->
+            #     checkWithCanonical -> checkLocal -> checkSingleTargetWithCanonical -> checkSingleTargetOnceImpl,
+            #     lookupEffectiveGrantForAliases + LookupDefault-fm method value, and fs.Path.RealPath symlink resolution.
+            v29_chain = [
+                g5.SYM_ENSURE_PERMISSIONS,
+                "permissions.(*permissionManager).ensurePermissionsWithCanonical",
+                "permissions.(*permissionManager).ensurePermissionsWithCanonical.func1",
+                "permissions.(*permissionManager).checkWithCanonical",
+                "permissions.(*permissionManager).checkLocal",
+                g5.SYM_CHECK_SINGLE_TARGET_WITH_CANONICAL,
+            ]
+            buf_29, up_29 = make_synthetic_g5(
+                arch_name,
+                mode="grant_store_defaults",
+                use_impl_sym=True,
+                caller_sym=g5.SYM_CHECK_SINGLE_TARGET_WITH_CANONICAL,
+                ensure_chain=v29_chain,
+                use_v1529_layout=True,
+            )
+            res_29 = g5.inspect_binary_data(buf_29, up=up_29)
+            self.assertTrue(res_29["ok"], f"1.5.29 layout ({arch_name}) failed: {res_29['errors']}")
+            chk_29 = res_29["checks"]["check_single_target_order"]
+            self.assertEqual(chk_29.get("lookup_effective_symbol"), g5.SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES)
+            self.assertEqual(chk_29.get("lookup_default_symbol"), g5.SYM_STORE_LOOKUP_DEFAULT_FM)
+            self.assertEqual(chk_29.get("ensure_reachability_path"), v29_chain + [g5.SYM_CHECK_SINGLE_TARGET_ONCE_IMPL])
+            self.assertEqual(
+                res_29["checks"]["read_file_required_permissions"].get("symlink_path"),
+                [g5.SYM_READ_FILE_REQUIRED_PERMS, g5.SYM_FILE_REQUIRED_PERMS, "tools.filePermissionResource", g5.SYM_PATH_REAL_PATH],
+            )
+
+            # Fail-closed on 1.5.29 regressions: flipped LookupDefault-fm order, unwired alias wrapper, unwired -fm wrapper
+            for neg29_label, neg29_kw in (
+                ("v1529_flip_order", {"flip_order": True}),
+                ("v1529_flip_is_file_allowed", {"flip_is_file_allowed": True}),
+                ("v1529_break_alias_eff", {"break_alias_eff_call": True}),
+                ("v1529_break_default_fm", {"break_default_fm_call": True}),
+            ):
+                with self.subTest(arch=arch_name, case=neg29_label):
+                    b_neg, u_neg = make_synthetic_g5(
+                        arch_name,
+                        mode="grant_store_defaults",
+                        use_impl_sym=True,
+                        caller_sym=g5.SYM_CHECK_SINGLE_TARGET_WITH_CANONICAL,
+                        ensure_chain=v29_chain,
+                        use_v1529_layout=True,
+                        **neg29_kw,
+                    )
+                    r_neg = g5.inspect_binary_data(b_neg, up=u_neg)
+                    self.assertFalse(r_neg["ok"], f"{neg29_label} ({arch_name}) unexpectedly passed")
+                    self.assertFalse(r_neg["checks"]["check_single_target_order"]["ok"])
 
             # Fail-closed: EnsurePermissions closure has live calls that do NOT reach checkSingleTargetOnceImpl
             buf_disc, up_disc = make_synthetic_g5(
