@@ -238,7 +238,7 @@ class UpgradeGateTests(unittest.TestCase):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
 
-        self.assertEqual(mod.SPEC_VERSION, 5)
+        self.assertEqual(mod.SPEC_VERSION, 6)
         up = mod.load_upstream()
 
         # --- 1. Synthetic x86-64 tests: vanilla -> patch -> idempotent + %rsi liveness fail-closed ---
@@ -447,8 +447,15 @@ class UpgradeGateTests(unittest.TestCase):
         self.assertEqual(signed_calls, [(str(bin_file), str(bin_file), False)])
 
         # --- 3b. Synthetic agy >= 1.5.14 native SessionID pipeline (1.5.14, 1.5.15-1.5.16 & 1.5.17+, x86-64 & arm64 + fail-closed) ---
-        def make_native_buf(arch_name, *, profiles=("1.5.17+",), drop_sym=None, break_edge=None):
-            nb = bytearray(0x4000)
+        def make_native_buf(
+            arch_name,
+            *,
+            profiles=("1.5.17+",),
+            drop_sym=None,
+            break_edge=None,
+            bridge_chain=("ccpa.BuildRequest",),
+        ):
+            nb = bytearray(0x6000)
             nfuncs = {}
             if arch_name == "x86-64":
                 n_ckpt = bytes.fromhex("49 3b 66 10 90 90 31 c0 31 db 31 c9 c9 c3")
@@ -459,6 +466,14 @@ class UpgradeGateTests(unittest.TestCase):
 
             ordered_syms = list(mod.NATIVE_SESSION_ID_COMMON_FUNCS)
             active_edges = list(mod.NATIVE_SESSION_ID_COMMON_CALL_EDGES)
+            if bridge_chain is not None:
+                chain_nodes = [mod.NATIVE_SESSION_ID_BRIDGE_START, *bridge_chain, mod.NATIVE_SESSION_ID_BRIDGE_TARGET]
+                for sym in bridge_chain:
+                    if sym not in ordered_syms:
+                        ordered_syms.append(sym)
+                for a, b in zip(chain_nodes, chain_nodes[1:]):
+                    if (a, b) not in active_edges:
+                        active_edges.append((a, b))
             for pname in profiles:
                 prof = mod.NATIVE_SESSION_ID_PROFILES[pname]
                 for sym in prof["funcs"]:
@@ -543,6 +558,29 @@ class UpgradeGateTests(unittest.TestCase):
                 ren_map["codeassist-per-trajectory-session-id"][0]["note"],
                 "native upstream ccpa.HashSessionID [core-invariants]",
             )
+
+            # Bridge resilience: agy 1.5.28+ unexported ccpa.buildRequest, renamed helper, depth-3 chain, and inlined depth-1
+            for chain, expected_anchor in (
+                (("ccpa.buildRequest",), "ccpa.buildRequest"),
+                (("ccpa.buildCustomRequestV3",), "ccpa.buildCustomRequestV3"),
+                (("codeassistclient.(*CodeAssistClient).prepareCCPA", "ccpa.buildRequest"), "ccpa.buildRequest"),
+                ((), mod.NATIVE_SESSION_ID_BRIDGE_START),
+            ):
+                b_buf, b_up = make_native_buf(native_arch, profiles=("1.5.17+",), bridge_chain=chain)
+                _, b_res = mod.inspect(b_buf, b_up)
+                b_map = {p["id"]: (layout, st) for p, layout, _o, _v, st in b_res}
+                self.assertEqual(b_map["codeassist-per-trajectory-session-id"][1], "native")
+                self.assertEqual(b_map["codeassist-per-trajectory-session-id"][0]["func_label"], expected_anchor)
+
+            # Bridge fail-closed: disconnected, disallowed foreign package, or depth > max_depth
+            for bad_chain in (
+                None,
+                ("foreignpkg.buildRequest",),
+                ("ccpa.hop1", "ccpa.hop2", "ccpa.hop3"),
+            ):
+                bad_b_buf, bad_b_up = make_native_buf(native_arch, profiles=("1.5.17+",), bridge_chain=bad_chain)
+                with self.assertRaisesRegex(mod.ExtraPatchError, "call-path verification failed"):
+                    mod.inspect(bad_b_buf, bad_b_up)
 
             # disable-internal-checkpoint MUST remain strictly fail-closed even on native 1.5.19+
             bad_ckpt_buf = bytearray(ren_buf)
@@ -1233,10 +1271,12 @@ class UpgradeGateTests(unittest.TestCase):
             with_elf_headers=False,
             use_impl_sym=False,
             drop_check_target_call=False,
+            caller_sym=None,
+            ensure_chain=None,
         ):
             ro_off = 0x200
             ro_va = 0x400200 if with_elf_headers else (text_va - text_off + ro_off)
-            buf = bytearray(0x4000)
+            buf = bytearray(0x6000)
 
             lits = {
                 "read_file(/)": ro_off + 0x00,
@@ -1256,12 +1296,13 @@ class UpgradeGateTests(unittest.TestCase):
             lit_vas = {k: ro_va + (off - ro_off) for k, off in lits.items()}
 
             check_sym = g5.SYM_CHECK_SINGLE_TARGET_ONCE_IMPL if use_impl_sym else g5.SYM_CHECK_SINGLE_TARGET_ONCE
+            effective_caller_sym = caller_sym or g5.SYM_CHECK_SINGLE_TARGET
             sym_order = [
                 g5.SYM_PERMISSION_GRANTS_FOR,
                 g5.SYM_POPULATE_PERMISSION_CONFIG,
                 g5.SYM_APPLY_SETTINGS,
                 g5.SYM_SETTINGS_PERMISSION_GRANTS,
-                g5.SYM_CHECK_SINGLE_TARGET,
+                effective_caller_sym,
                 check_sym,
                 g5.SYM_LOOKUP_EFFECTIVE_GRANT,
                 g5.SYM_GET_HARDCODED_GRANTS,
@@ -1277,6 +1318,10 @@ class UpgradeGateTests(unittest.TestCase):
                 g5.SYM_RESOLVE_TOOL_PERMISSION,
                 g5.SYM_REQUEST_PERMISSION_FROM_CLIENT,
             ]
+            if ensure_chain:
+                for extra_sym in ensure_chain:
+                    if extra_sym not in sym_order:
+                        sym_order.append(extra_sym)
             span = 0x80
             rel_map = {}
             funcs = {}
@@ -1335,9 +1380,12 @@ class UpgradeGateTests(unittest.TestCase):
             if not drop_provider_call:
                 emit_call(g5.SYM_SETTINGS_PERMISSION_GRANTS, 32, g5.SYM_PERMISSION_GRANTS_FOR)
 
-            # 3. Single-target checker order (checkSingleTargetOnce or checkSingleTarget -> checkSingleTargetOnceImpl)
+            # 3. Single-target checker order (checkSingleTargetOnce or wrapper -> checkSingleTargetOnceImpl)
             if use_impl_sym and not drop_check_target_call:
-                emit_call(g5.SYM_CHECK_SINGLE_TARGET, 12, check_sym)
+                emit_call(effective_caller_sym, 12, check_sym)
+            if ensure_chain and len(ensure_chain) >= 2:
+                for a, b in zip(ensure_chain, ensure_chain[1:]):
+                    emit_call(a, 16, b)
             if not unrecognized_order:
                 if mode == "direct_hardcoded":
                     first, second = (
@@ -1416,6 +1464,53 @@ class UpgradeGateTests(unittest.TestCase):
                         )
                         if use_impl_sym:
                             self.assertTrue(chk.get("check_caller_offsets"))
+
+            # 1b. agy 1.5.28+ renamed wrapper (checkSingleTargetWithErr) & arbitrary permissionManager wrapper + EnsurePermissions reachability
+            for caller_name, chain in (
+                (g5.SYM_CHECK_SINGLE_TARGET_WITH_ERR, None),
+                ("permissions.(*permissionManager).checkSingleTargetV3", None),
+                (
+                    g5.SYM_CHECK_SINGLE_TARGET_WITH_ERR,
+                    [
+                        "permissions.(*permissionManager).EnsurePermissions.func1",
+                        "permissions.(*permissionManager).check",
+                        "permissions.(*permissionManager).checkLocal",
+                        g5.SYM_CHECK_SINGLE_TARGET_WITH_ERR,
+                    ],
+                ),
+            ):
+                with self.subTest(arch=arch_name, caller=caller_name, has_chain=bool(chain)):
+                    buf, fake_up = make_synthetic_g5(
+                        arch_name,
+                        mode="grant_store_defaults",
+                        use_impl_sym=True,
+                        caller_sym=caller_name,
+                        ensure_chain=chain,
+                    )
+                    res = g5.inspect_binary_data(buf, up=fake_up)
+                    self.assertTrue(res["ok"], f"expected ok=True for {caller_name}, got errors={res['errors']}")
+                    chk = res["checks"]["check_single_target_order"]
+                    self.assertEqual(chk.get("check_caller"), caller_name)
+                    if chain:
+                        self.assertEqual(
+                            chk.get("ensure_reachability_path"),
+                            chain + [g5.SYM_CHECK_SINGLE_TARGET_ONCE_IMPL],
+                        )
+
+            # Fail-closed: EnsurePermissions closure has live calls that do NOT reach checkSingleTargetOnceImpl
+            buf_disc, up_disc = make_synthetic_g5(
+                arch_name,
+                mode="grant_store_defaults",
+                use_impl_sym=True,
+                caller_sym=g5.SYM_CHECK_SINGLE_TARGET_WITH_ERR,
+                ensure_chain=[
+                    "permissions.(*permissionManager).EnsurePermissions.func1",
+                    "permissions.(*permissionManager).check",
+                ],
+            )
+            res_disc = g5.inspect_binary_data(buf_disc, up=up_disc)
+            self.assertFalse(res_disc["ok"])
+            self.assertFalse(res_disc["checks"]["check_single_target_order"]["ok"])
 
         # 2. Negative tests: every regression MUST fail closed!
         neg_cases = [

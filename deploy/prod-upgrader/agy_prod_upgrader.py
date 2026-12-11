@@ -2311,7 +2311,12 @@ def cmd_check(args):
         save_state(st)
         prune_candidates(st)
         return 0 if ok else 1
-    if cand and cand.get("state") in ("ready", "approved", "applying") and not args.force:
+    if cand and cand.get("state") in ("approved", "applying") and not args.force:
+        log(f"candidate {cand['id']} is {cand['state']}; nothing to check")
+        save_state(st)
+        prune_candidates(st)
+        return 0
+    if cand and cand.get("kind") == "gateway" and cand.get("state") == "ready" and not args.force:
         log(f"candidate {cand['id']} is {cand['state']}; nothing to check")
         save_state(st)
         prune_candidates(st)
@@ -2329,10 +2334,29 @@ def cmd_check(args):
         save_state(st)
         prune_candidates(st)
         return 0
-    rel = latest_release()
+    ready_agy_cand = (
+        cand
+        if (cand and cand.get("kind") == "agy" and cand.get("state") == "ready" and not args.force)
+        else None
+    )
+    if ready_agy_cand is not None:
+        try:
+            rel = latest_release()
+        except Exception as exc:  # noqa: BLE001 - preserve already-ready candidate on transient lookup failure
+            log(f"candidate {ready_agy_cand['id']} is ready (latest lookup failed: {exc}); preserving ready candidate")
+            save_state(st)
+            prune_candidates(st)
+            return 0
+    else:
+        rel = latest_release()
     tag = _normalize_agy_version(rel["tag_name"])
     blocked_reason = blocked_agy_reason(tag, blocked, agent_mode_config=live_mode)
     if blocked_reason:
+        if ready_agy_cand is not None:
+            log(f"candidate {ready_agy_cand['id']} is ready (latest {tag} is blocked: {blocked_reason}); preserving ready candidate")
+            save_state(st)
+            prune_candidates(st)
+            return 0
         note = f"skipping blocked agy {tag}: {blocked_reason}"
         log(note)
         st["lastCheckNote"] = note
@@ -2347,6 +2371,13 @@ def cmd_check(args):
         save_state(st)
         prune_candidates(st)
         return 0
+    if ready_agy_cand is not None:
+        if semver(tag) <= semver(ready_agy_cand.get("version", "0")):
+            log(f"candidate {ready_agy_cand['id']} is ready (latest {tag}); nothing to check")
+            save_state(st)
+            prune_candidates(st)
+            return 0
+        log(f"superseding ready candidate {ready_agy_cand['id']} ({ready_agy_cand.get('version')}) with newer agy {tag}")
     cur = current_versions().get("agy", "0")
     if semver(tag) <= semver(cur) and not args.force:
         log(f"agy {cur} is current (latest {tag})")

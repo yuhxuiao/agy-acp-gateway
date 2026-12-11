@@ -56,6 +56,7 @@ Exit codes:
 """
 
 import argparse
+from collections import deque
 import importlib.util
 import json
 import os
@@ -67,15 +68,22 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = os.path.normpath(os.path.join(HERE, "..", "third_party", "agy-context-unlock", "agy-patch.py"))
 
-SPEC_VERSION = 2
+SPEC_VERSION = 3
 
 SYM_PERMISSION_GRANTS_FOR = "backend.PermissionGrantsFor"
 SYM_POPULATE_PERMISSION_CONFIG = "backend.(*ServerBackend).populatePermissionConfig"
 SYM_APPLY_SETTINGS = "server.(*Server).applySettings"
 SYM_SETTINGS_PERMISSION_GRANTS = "server.(*settingsProvider).PermissionGrants"
 SYM_CHECK_SINGLE_TARGET = "permissions.(*permissionManager).checkSingleTarget"
+SYM_CHECK_SINGLE_TARGET_WITH_ERR = "permissions.(*permissionManager).checkSingleTargetWithErr"
 SYM_CHECK_SINGLE_TARGET_ONCE = "permissions.(*permissionManager).checkSingleTargetOnce"
 SYM_CHECK_SINGLE_TARGET_ONCE_IMPL = "permissions.(*permissionManager).checkSingleTargetOnceImpl"
+PM_METHOD_PREFIX = "permissions.(*permissionManager)."
+PM_SINGLE_TARGET_PREFERRED_CALLERS = (
+    SYM_CHECK_SINGLE_TARGET,
+    SYM_CHECK_SINGLE_TARGET_WITH_ERR,
+)
+PM_ENSURE_REACH_MAX_DEPTH = 5
 SYM_LOOKUP_EFFECTIVE_GRANT = "permissions.(*permissionManager).lookupEffectiveGrant"
 SYM_GET_HARDCODED_GRANTS = "permissions.getHardcodedGrants"
 SYM_NEW_PM_WITH_CONV_GRANTS = "permissions.NewPermissionManagerWithConversationGrants"
@@ -233,6 +241,81 @@ def find_direct_call_offsets(data, text_va, text_off, arch, caller_entryoff, cal
                 hits.append(i)
         return hits
     return []
+
+
+def find_direct_callees_in_map(data, text_va, text_off, arch, caller_entryoff, caller_size, va_to_name):
+    """Return sorted distinct symbol names in `va_to_name` directly called/jumped to by `caller`."""
+    caller_off = text_off + caller_entryoff
+    caller_va = text_va + caller_entryoff
+    if caller_off < 0 or caller_size <= 0 or caller_off + caller_size > len(data):
+        return []
+    body = data[caller_off:caller_off + caller_size]
+    hits = set()
+    if arch == "x86-64":
+        limit = len(body) - 5
+        for opcode in (b"\xe8", b"\xe9"):
+            pos = 0
+            while pos <= limit:
+                idx = body.find(opcode, pos)
+                if idx == -1 or idx > limit:
+                    break
+                rel32 = struct.unpack_from("<i", body, idx + 1)[0]
+                callee = va_to_name.get(caller_va + idx + 5 + rel32)
+                if callee is not None:
+                    hits.add(callee)
+                pos = idx + 1
+    elif arch == "arm64":
+        for i in range(0, len(body) - 3, 4):
+            w = struct.unpack_from("<I", body, i)[0]
+            if (w & 0xFC000000) not in (0x94000000, 0x14000000):
+                continue
+            imm26 = w & 0x3FFFFFF
+            if imm26 & 0x2000000:
+                imm26 -= 0x4000000
+            callee = va_to_name.get(caller_va + i + imm26 * 4)
+            if callee is not None:
+                hits.add(callee)
+    return sorted(hits)
+
+
+def _find_pm_call_path(data, funcs, text_va, text_off, arch, roots, target_sym, max_depth=PM_ENSURE_REACH_MAX_DEPTH):
+    """Bounded BFS inside permissions.(*permissionManager).* from `roots` to `target_sym`."""
+    va_to_name = {
+        text_va + eo: name
+        for name, (eo, _) in funcs.items()
+        if name.startswith(PM_METHOD_PREFIX)
+    }
+    queue = deque()
+    visited = set()
+    has_any_root_edge = False
+    for root in sorted(roots):
+        if root not in funcs:
+            continue
+        if root == target_sym:
+            return [root], True
+        eo, sz = funcs[root]
+        callees = [c for c in find_direct_callees_in_map(data, text_va, text_off, arch, eo, sz, va_to_name) if c != root]
+        if callees:
+            has_any_root_edge = True
+        visited.add(root)
+        for nxt in callees:
+            if nxt == target_sym:
+                return [root, nxt], True
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append((nxt, [root, nxt]))
+    while queue:
+        cur, path = queue.popleft()
+        if len(path) - 1 >= max_depth:
+            continue
+        cur_eo, cur_sz = funcs[cur]
+        for nxt in find_direct_callees_in_map(data, text_va, text_off, arch, cur_eo, cur_sz, va_to_name):
+            if nxt == target_sym:
+                return path + [target_sym], has_any_root_edge
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append((nxt, path + [nxt]))
+    return None, has_any_root_edge
 
 
 def find_referenced_strings(data, va_to_off, text_va, text_off, arch, fn_entryoff, fn_size, needles):
@@ -473,9 +556,12 @@ def inspect_binary_data(data, up=None):
 
     # 3. Single-target checker evaluates lookupEffectiveGrant strictly BEFORE hardcoded/default allow grants.
     #    agy <= 1.5.23: permissions.(*permissionManager).checkSingleTargetOnce
-    #    agy >= 1.5.24: permissions.(*permissionManager).checkSingleTarget -> checkSingleTargetOnceImpl
+    #    agy >= 1.5.24: permissions.(*permissionManager).* (e.g. checkSingleTarget / checkSingleTargetWithErr)
+    #                   -> checkSingleTargetOnceImpl
     check_sym = None
+    check_caller_sym = None
     check_caller_offs = []
+    ensure_reach_path = None
     if SYM_CHECK_SINGLE_TARGET_ONCE in funcs:
         check_sym = SYM_CHECK_SINGLE_TARGET_ONCE
     elif SYM_CHECK_SINGLE_TARGET_ONCE_IMPL in funcs:
@@ -487,14 +573,38 @@ def inspect_binary_data(data, up=None):
     ]
     if check_sym is None:
         missing_order_syms.insert(0, f"{SYM_CHECK_SINGLE_TARGET_ONCE} (or {SYM_CHECK_SINGLE_TARGET_ONCE_IMPL})")
-    elif check_sym == SYM_CHECK_SINGLE_TARGET_ONCE_IMPL and SYM_CHECK_SINGLE_TARGET not in funcs:
-        missing_order_syms.insert(0, SYM_CHECK_SINGLE_TARGET)
 
     if missing_order_syms:
         fail("check_single_target_order", f"missing symbol(s): {', '.join(missing_order_syms)}")
     else:
+        ensure_reach_failed = False
         if check_sym == SYM_CHECK_SINGLE_TARGET_ONCE_IMPL:
-            check_caller_offs = calls(SYM_CHECK_SINGLE_TARGET, SYM_CHECK_SINGLE_TARGET_ONCE_IMPL)
+            preferred = [s for s in PM_SINGLE_TARGET_PREFERRED_CALLERS if s in funcs]
+            others = sorted(
+                s for s in funcs
+                if s.startswith(PM_METHOD_PREFIX)
+                and s != check_sym
+                and s not in PM_SINGLE_TARGET_PREFERRED_CALLERS
+            )
+            for cand_caller in preferred + others:
+                offs = calls(cand_caller, SYM_CHECK_SINGLE_TARGET_ONCE_IMPL)
+                if offs:
+                    check_caller_sym = cand_caller
+                    check_caller_offs = offs
+                    break
+            if check_caller_offs:
+                ensure_roots = [
+                    s for s in funcs
+                    if s == SYM_ENSURE_PERMISSIONS or s.startswith(SYM_ENSURE_PERMISSIONS + ".func")
+                ]
+                if ensure_roots:
+                    path, has_root_edges = _find_pm_call_path(
+                        raw, funcs, text_va, text_off, arch, ensure_roots, check_sym
+                    )
+                    if has_root_edges and path is None:
+                        ensure_reach_failed = True
+                    else:
+                        ensure_reach_path = path
         chk_eo, _ = funcs[check_sym]
         chk_va = text_va + chk_eo
         eff_offs = calls(check_sym, SYM_LOOKUP_EFFECTIVE_GRANT)
@@ -505,8 +615,14 @@ def inspect_binary_data(data, up=None):
         if check_sym == SYM_CHECK_SINGLE_TARGET_ONCE_IMPL and not check_caller_offs:
             fail(
                 "check_single_target_order",
-                f"{SYM_CHECK_SINGLE_TARGET} does not call {SYM_CHECK_SINGLE_TARGET_ONCE_IMPL}",
+                f"no {PM_METHOD_PREFIX}* caller directly invokes {SYM_CHECK_SINGLE_TARGET_ONCE_IMPL}",
                 {"check_symbol": check_sym, "va": hex(chk_va)},
+            )
+        elif ensure_reach_failed:
+            fail(
+                "check_single_target_order",
+                f"{SYM_ENSURE_PERMISSIONS} (and closures) cannot reach {check_sym} within depth {PM_ENSURE_REACH_MAX_DEPTH}",
+                {"check_symbol": check_sym, "check_caller": check_caller_sym, "va": hex(chk_va)},
             )
         elif not eff_offs:
             fail(
@@ -551,8 +667,12 @@ def inspect_binary_data(data, up=None):
                     "hardcoded_grants_vas": [hex(chk_va + o) for o in hc_offs],
                     "is_file_path_allowed_vas": [hex(chk_va + o) for o in fpa_offs],
                 }
+                if check_caller_sym:
+                    extra["check_caller"] = check_caller_sym
                 if check_caller_offs:
                     extra["check_caller_offsets"] = [hex(o) for o in check_caller_offs]
+                if ensure_reach_path:
+                    extra["ensure_reachability_path"] = ensure_reach_path
                 ok(
                     "check_single_target_order",
                     f"lookupEffectiveGrant ({hex(chk_va + eff_offs[0])}) precedes getHardcodedGrants ({hex(chk_va + hc_offs[0])})",
@@ -609,8 +729,12 @@ def inspect_binary_data(data, up=None):
                     "lookup_default_vas": [hex(chk_va + o) for o in def_offs],
                     "is_file_path_allowed_vas": [hex(chk_va + o) for o in fpa_offs],
                 }
+                if check_caller_sym:
+                    extra["check_caller"] = check_caller_sym
                 if check_caller_offs:
                     extra["check_caller_offsets"] = [hex(o) for o in check_caller_offs]
+                if ensure_reach_path:
+                    extra["ensure_reachability_path"] = ensure_reach_path
                 ok(
                     "check_single_target_order",
                     f"lookupEffectiveGrant ({hex(chk_va + eff_offs[0])}) precedes LookupDefault ({hex(chk_va + def_offs[0])})"

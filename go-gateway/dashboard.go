@@ -1169,11 +1169,6 @@ func InvalidatePrimaryQuotaTierCache(overrideTier string) {
 	dashStepsCacheMu.Unlock()
 }
 
-func hasNonNullJSON(raw json.RawMessage) bool {
-	s := strings.TrimSpace(string(raw))
-	return s != "" && s != "null"
-}
-
 func fetchOfficialQuotaDo() QuotaSnapshot {
 	return fetchOfficialQuotaDoWithHome(quotaAgyBin(), quotaCmdEnv(os.Environ()), PureApiHome)
 }
@@ -1310,14 +1305,13 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 					Name        string `json:"name"`
 					Description string `json:"description"`
 					Buckets     []struct {
-						ID                string          `json:"id"`
-						Name              string          `json:"name"`
-						Description       string          `json:"description"`
-						Window            string          `json:"window"`
-						Disabled          bool            `json:"disabled"`
-						RemainingFraction *float64        `json:"remaining_fraction"`
-						RemainingAmount   json.RawMessage `json:"remaining_amount"`
-						ResetTime         string          `json:"reset_time"`
+						ID                string   `json:"id"`
+						Name              string   `json:"name"`
+						Description       string   `json:"description"`
+						Window            string   `json:"window"`
+						Disabled          bool     `json:"disabled"`
+						RemainingFraction *float64 `json:"remaining_fraction"`
+						ResetTime         string   `json:"reset_time"`
 					} `json:"buckets"`
 				} `json:"groups"`
 			} `json:"data"`
@@ -1368,13 +1362,12 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 	for _, g := range raw.Command.Data.Groups {
 		var bkts []QuotaBucket
 		for _, b := range g.Buckets {
-			if b.Disabled || (b.RemainingFraction == nil && hasNonNullJSON(b.RemainingAmount)) {
+			// Skip disabled, count-only, and agy >= 1.5.28 unavailable buckets whose
+			// remaining_fraction is omitted (nil); truly exhausted buckets emit 0.
+			if b.Disabled || b.RemainingFraction == nil {
 				continue
 			}
-			rem := 0.0
-			if b.RemainingFraction != nil {
-				rem = *b.RemainingFraction
-			}
+			rem := *b.RemainingFraction
 			used := math.Max(0, 1.0-rem)
 			bkts = append(bkts, QuotaBucket{
 				ID:                b.ID,

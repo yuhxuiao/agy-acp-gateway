@@ -1003,6 +1003,8 @@ func TestFetchOfficialQuotaSkipsDisabledAndCountOnlyBuckets(t *testing.T) {
 	payload := `{"command":{"data":{"description":"Google AI Pro","groups":[{"name":"Gemini Models","buckets":[` +
 		`{"id":"b-disabled","name":"Disabled 5h","window":"5h","disabled":true,"remaining_fraction":0.0,"reset_time":"` + reset + `"},` +
 		`{"id":"b-count","name":"Count-only 5h","window":"5h","remaining_amount":42,"reset_time":"` + reset + `"},` +
+		`{"id":"b-unavail","name":"Unavailable 5h","window":"5h","reset_time":"` + reset + `"},` +
+		`{"id":"b-zero","name":"Exhausted 5h","window":"5h","remaining_fraction":0,"reset_time":"` + reset + `"},` +
 		`{"id":"b-weekly","name":"Weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"` + reset + `"}` +
 		`]}]}}}`
 	if err := os.WriteFile(mockBin, []byte("#!/bin/sh\necho '"+payload+"'\n"), 0o755); err != nil {
@@ -1015,8 +1017,10 @@ func TestFetchOfficialQuotaSkipsDisabledAndCountOnlyBuckets(t *testing.T) {
 		t.Fatalf("expected ok snapshot with 1 group, got %+v", snap)
 	}
 	bkts := snap.Groups[0].Buckets
-	if len(bkts) != 1 || bkts[0].ID != "b-weekly" || bkts[0].RemainingFraction != 0.75 {
-		t.Fatalf("expected disabled & count-only buckets to be skipped (not fabricated as 100%% used), got %+v", bkts)
+	if len(bkts) != 2 ||
+		bkts[0].ID != "b-zero" || bkts[0].RemainingFraction != 0.0 || bkts[0].UsedFraction != 1.0 ||
+		bkts[1].ID != "b-weekly" || bkts[1].RemainingFraction != 0.75 {
+		t.Fatalf("expected disabled/count-only/unavailable buckets skipped while explicit 0%% exhausted bucket is preserved, got %+v", bkts)
 	}
 }
 

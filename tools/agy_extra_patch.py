@@ -34,6 +34,7 @@ Usage:
 """
 
 import argparse
+from collections import deque
 import hashlib
 import importlib.util
 import os
@@ -43,18 +44,22 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 UPSTREAM = os.path.normpath(os.path.join(HERE, "..", "third_party", "agy-context-unlock", "agy-patch.py"))
 
-SPEC_VERSION = 5
+SPEC_VERSION = 6
 
 TRAJ_CALLER_FUNC = "codeassistclient.(*CodeAssistClient).GetChatMessage.func3"
 TRAJ_CALLEE_FUNC = "codeassistclient.(*CodeAssistClient).getStreamingTextCompletion"
 
-NATIVE_SESSION_ID_ANCHOR_FUNC = "ccpa.BuildRequest"
+NATIVE_SESSION_ID_BRIDGE_START = "codeassistclient.(*CodeAssistClient).GenerateStream"
+NATIVE_SESSION_ID_BRIDGE_TARGET = "ccpa.HashSessionID"
+NATIVE_SESSION_ID_BRIDGE_CANDIDATES = ("ccpa.BuildRequest", "ccpa.buildRequest")
+NATIVE_SESSION_ID_BRIDGE_PREFIXES = ("codeassistclient.", "ccpa.", "ccpahttp.", "modelapiccpa.")
+NATIVE_SESSION_ID_BRIDGE_MAX_DEPTH = 3
+
 NATIVE_SESSION_ID_COMMON_FUNCS = (
     "core.NewAgent",
     "modelapiccpa.(*Client).Generate",
     "modelapiccpa.(*Client).buildGenerateStreamRequest",
     "codeassistclient.(*CodeAssistClient).GenerateStream",
-    "ccpa.BuildRequest",
     "ccpa.HashSessionID",
     "ccpahttp.MarshalRequest",
     "strconv.FormatInt",
@@ -62,8 +67,6 @@ NATIVE_SESSION_ID_COMMON_FUNCS = (
 NATIVE_SESSION_ID_COMMON_CALL_EDGES = (
     ("modelapiccpa.(*Client).Generate", "modelapiccpa.(*Client).buildGenerateStreamRequest"),
     ("modelapiccpa.(*Client).Generate", "codeassistclient.(*CodeAssistClient).GenerateStream"),
-    ("codeassistclient.(*CodeAssistClient).GenerateStream", "ccpa.BuildRequest"),
-    ("ccpa.BuildRequest", "ccpa.HashSessionID"),
     ("ccpa.HashSessionID", "strconv.FormatInt"),
 )
 # Optional known-release diagnostics profiles. Core invariants above are strictly
@@ -1015,6 +1018,85 @@ def _func_calls_target(data, text_va, text_off, arch, caller_entryoff, caller_si
     return False
 
 
+def _direct_callees_in_map(data, text_va, text_off, arch, caller_entryoff, caller_size, va_to_name):
+    """Return sorted distinct symbol names in `va_to_name` directly called/jumped to by `caller`."""
+    caller_off = text_off + caller_entryoff
+    caller_va = text_va + caller_entryoff
+    body = data[caller_off:caller_off + caller_size]
+    hits = set()
+    if arch == "x86-64":
+        limit = len(body) - 5
+        for opcode in (b"\xe8", b"\xe9"):
+            pos = 0
+            while pos <= limit:
+                idx = body.find(opcode, pos)
+                if idx == -1 or idx > limit:
+                    break
+                rel32 = struct.unpack_from("<i", body, idx + 1)[0]
+                callee = va_to_name.get(caller_va + idx + 5 + rel32)
+                if callee is not None:
+                    hits.add(callee)
+                pos = idx + 1
+    elif arch == "arm64":
+        for i in range(0, len(body) - 3, 4):
+            w = struct.unpack_from("<I", body, i)[0]
+            if (w & 0xFC000000) not in (0x94000000, 0x14000000):
+                continue
+            imm26 = w & 0x3FFFFFF
+            if imm26 & 0x2000000:
+                imm26 -= 0x4000000
+            callee = va_to_name.get(caller_va + i + imm26 * 4)
+            if callee is not None:
+                hits.add(callee)
+    return sorted(hits)
+
+
+def _find_native_session_id_bridge_path(data, funcs, text_va, text_off, arch, up=None):
+    """Find a direct call path from GenerateStream to ccpa.HashSessionID within bounded depth."""
+    start = NATIVE_SESSION_ID_BRIDGE_START
+    target = NATIVE_SESSION_ID_BRIDGE_TARGET
+    start_eo, start_sz = funcs[start]
+    target_eo, _ = funcs[target]
+    target_va = text_va + target_eo
+
+    # Fast-path 1: direct call (e.g. if buildRequest is inlined into GenerateStream).
+    if _func_calls_target(data, text_va, text_off, arch, start_eo, start_sz, target_va, up=up):
+        return [start, target]
+
+    # Fast-path 2: known intermediate builders (agy 1.5.14-1.5.27 BuildRequest, 1.5.28+ buildRequest).
+    for mid in NATIVE_SESSION_ID_BRIDGE_CANDIDATES:
+        if mid not in funcs:
+            continue
+        mid_eo, mid_sz = funcs[mid]
+        mid_va = text_va + mid_eo
+        if (
+            _func_calls_target(data, text_va, text_off, arch, start_eo, start_sz, mid_va, up=up)
+            and _func_calls_target(data, text_va, text_off, arch, mid_eo, mid_sz, target_va, up=up)
+        ):
+            return [start, mid, target]
+
+    # General fail-closed bounded BFS restricted to CCPA/CodeAssist packages.
+    va_to_name = {
+        text_va + eo: name
+        for name, (eo, _) in funcs.items()
+        if name == target or any(name.startswith(pref) for pref in NATIVE_SESSION_ID_BRIDGE_PREFIXES)
+    }
+    queue = deque([(start, [start])])
+    visited = {start}
+    while queue:
+        cur, path = queue.popleft()
+        if len(path) - 1 >= NATIVE_SESSION_ID_BRIDGE_MAX_DEPTH:
+            continue
+        cur_eo, cur_sz = funcs[cur]
+        for nxt in _direct_callees_in_map(data, text_va, text_off, arch, cur_eo, cur_sz, va_to_name):
+            if nxt == target:
+                return path + [target]
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append((nxt, path + [nxt]))
+    return None
+
+
 def _inspect_native_trajectory_session_id(patch_id, data, funcs, text_va, text_off, arch, up=None):
     """Verify agy >= 1.5.14 native per-conversation CCPA SessionId core invariants (fail-closed)."""
     if arch not in ("x86-64", "arm64"):
@@ -1035,6 +1117,14 @@ def _inspect_native_trajectory_session_id(patch_id, data, funcs, text_va, text_o
                 f"{caller} does not directly call {callee}"
             )
 
+    bridge_path = _find_native_session_id_bridge_path(data, funcs, text_va, text_off, arch, up=up)
+    if bridge_path is None:
+        raise ExtraPatchError(
+            f"{patch_id}: 1.5.14+ native SessionID call-path verification failed: "
+            f"{NATIVE_SESSION_ID_BRIDGE_START} does not reach {NATIVE_SESSION_ID_BRIDGE_TARGET} "
+            f"within depth {NATIVE_SESSION_ID_BRIDGE_MAX_DEPTH} in {NATIVE_SESSION_ID_BRIDGE_PREFIXES}"
+        )
+
     matched_profiles = []
     for prof_name, prof in NATIVE_SESSION_ID_PROFILES.items():
         if any(name not in funcs for name in prof["funcs"]):
@@ -1054,13 +1144,15 @@ def _inspect_native_trajectory_session_id(patch_id, data, funcs, text_va, text_o
             matched_profiles.append(prof_name)
 
     profile_label = ", ".join(matched_profiles) if matched_profiles else "core-invariants"
-    anchor_entryoff, _ = funcs[NATIVE_SESSION_ID_ANCHOR_FUNC]
+    anchor_sym = bridge_path[-2]
+    anchor_entryoff, _ = funcs[anchor_sym]
     anchor_off = text_off + anchor_entryoff
     anchor_va = text_va + anchor_entryoff
     return (
         {
             "patched": b"",
-            "func_label": NATIVE_SESSION_ID_ANCHOR_FUNC,
+            "func_label": anchor_sym,
+            "bridge_path": bridge_path,
             "note": f"native upstream ccpa.HashSessionID [{profile_label}]",
         },
         anchor_off,

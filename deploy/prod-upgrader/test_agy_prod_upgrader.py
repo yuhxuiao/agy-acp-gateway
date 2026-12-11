@@ -4533,6 +4533,92 @@ class UpgraderTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_cmd_check_supersedes_stale_ready_agy_candidate_with_newer_release(self):
+        m = self.m
+        ready_stage = self.root / "stage-1.5.28"
+        ready_stage.mkdir()
+        (ready_stage / "agy-acp-900k").write_text("old-ready-bin")
+        ready_cand = {
+            "id": "agy-1.5.28-20261211T000000Z",
+            "kind": "agy",
+            "version": "1.5.28",
+            "sha256": "a" * 64,
+            "state": "ready",
+            "stage": str(ready_stage),
+            "message": "等待面板确认",
+        }
+        base_state = {"candidate": dict(ready_cand), "gates": [{"name": "G4 真实验收", "ok": True, "detail": "ok"}], "history": []}
+
+        # 1. Same upstream version -> preserves ready candidate without re-running gates
+        m.save_state(dict(base_state))
+        with mock.patch.object(m, "gateway_bundle", return_value=None), \
+                mock.patch.object(m, "fetch_gateway_agent_mode", return_value="auto"), \
+                mock.patch.object(m, "latest_release", return_value={"tag_name": "1.5.28"}), \
+                mock.patch.object(m, "download_g1") as dl_same:
+            rc = m.cmd_check(types.SimpleNamespace(force=False))
+        self.assertEqual(rc, 0)
+        dl_same.assert_not_called()
+        self.assertEqual(m.load_state()["candidate"]["version"], "1.5.28")
+        self.assertEqual(m.load_state()["candidate"]["state"], "ready")
+
+        # 2. Transient latest_release failure -> preserves ready candidate cleanly
+        m.save_state(dict(base_state))
+        with mock.patch.object(m, "gateway_bundle", return_value=None), \
+                mock.patch.object(m, "fetch_gateway_agent_mode", return_value="auto"), \
+                mock.patch.object(m, "latest_release", side_effect=RuntimeError("github 502")), \
+                mock.patch.object(m, "download_g1") as dl_err:
+            rc = m.cmd_check(types.SimpleNamespace(force=False))
+        self.assertEqual(rc, 0)
+        dl_err.assert_not_called()
+        self.assertEqual(m.load_state()["candidate"]["version"], "1.5.28")
+        self.assertEqual(m.load_state()["candidate"]["state"], "ready")
+
+        # 3. Newer blocked release -> preserves ready candidate cleanly
+        m.save_state(dict(base_state))
+        with mock.patch.dict(os.environ, {"AGY_BLOCKED_VERSIONS": "1.5.29:test-block"}, clear=False), \
+                mock.patch.object(m, "gateway_bundle", return_value=None), \
+                mock.patch.object(m, "fetch_gateway_agent_mode", return_value="auto"), \
+                mock.patch.object(m, "latest_release", return_value={"tag_name": "1.5.29"}), \
+                mock.patch.object(m, "download_g1") as dl_blk:
+            rc = m.cmd_check(types.SimpleNamespace(force=False))
+        self.assertEqual(rc, 0)
+        dl_blk.assert_not_called()
+        self.assertEqual(m.load_state()["candidate"]["version"], "1.5.28")
+        self.assertEqual(m.load_state()["candidate"]["state"], "ready")
+
+        # 4. Newer unblocked release (1.5.29) -> supersedes stale 1.5.28 ready candidate
+        m.save_state(dict(base_state))
+
+        def fake_patch(stage):
+            (stage / "agy-acp-900k").write_text("new-1.5.29-bin")
+            return "patched"
+
+        with mock.patch.object(m, "gateway_bundle", return_value=None), \
+                mock.patch.object(m, "fetch_gateway_agent_mode", return_value="auto"), \
+                mock.patch.object(m, "current_versions", return_value={"agy": "1.5.27"}), \
+                mock.patch.object(m, "fetch_pool_view", return_value=None), \
+                mock.patch.object(m, "latest_release", return_value={"tag_name": "1.5.29"}), \
+                mock.patch.object(m, "download_g1", return_value="g1 ok") as dl_new, \
+                mock.patch.object(m, "patch_g2", side_effect=fake_patch), \
+                mock.patch.object(m, "media_strict_g5", return_value="g5 ok"), \
+                mock.patch.object(m, "contract_g3", return_value="g3 ok"), \
+                mock.patch.object(m, "live_g4", return_value="g4 ok"):
+            rc = m.cmd_check(types.SimpleNamespace(force=False))
+        self.assertEqual(rc, 0)
+        dl_new.assert_called_once()
+        st_new = m.load_state()
+        self.assertEqual(st_new["candidate"]["version"], "1.5.29")
+        self.assertEqual(st_new["candidate"]["state"], "ready")
+
+        # 5. Approved agy candidate is never clobbered even if newer release appears
+        approved_cand = dict(ready_cand, state="approved")
+        m.save_state({"candidate": approved_cand, "gates": [], "history": []})
+        with mock.patch.object(m, "latest_release") as lr_app:
+            rc = m.cmd_check(types.SimpleNamespace(force=False))
+        self.assertEqual(rc, 0)
+        lr_app.assert_not_called()
+        self.assertEqual(m.load_state()["candidate"]["state"], "approved")
+
 
 if __name__ == "__main__":
     sys.exit(unittest.main())
