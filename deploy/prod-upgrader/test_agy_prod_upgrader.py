@@ -4770,13 +4770,15 @@ class UpgraderTest(unittest.TestCase):
             if cmd[1:] == ["--help"]:
                 return types.SimpleNamespace(
                     returncode=0,
-                    stdout="Usage: agy -p --output-format json --gemini_dir DIR --app_data_dir DIR\nCommands:\n  models\n  acp\n",
+                    stdout="Usage: agy -p --output-format json\nCommands:\n  models\n  acp\n",
                     stderr="",
                 )
+            if len(cmd) >= 6 and cmd[1] == "--gemini_dir" and cmd[-2:] == ["models", "--help"]:
+                return types.SimpleNamespace(returncode=0, stdout="Usage: agy models [flags]\n", stderr="")
             if cmd[1:] == ["acp", "--help"]:
                 return types.SimpleNamespace(
                     returncode=0,
-                    stdout="Usage: agy acp --process-per-session --agent NAME --disable-telemetry\n",
+                    stdout="Usage: agy acp --process-per-session --agent NAME --disable-telemetry --gemini-dir DIR --app-data-dir DIR\n",
                     stderr="",
                 )
             return types.SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
@@ -4784,11 +4786,21 @@ class UpgraderTest(unittest.TestCase):
         with mock.patch.object(m, "run", side_effect=ok_run):
             m.verify_cli_contract_g2(fake_bin)
 
+        # Hidden root flags rejected must fail G2 contract gate
+        def bad_hidden_run(cmd, **kw):
+            if len(cmd) >= 6 and cmd[1] == "--gemini_dir":
+                return types.SimpleNamespace(returncode=2, stdout="", stderr="flags provided but not defined: -gemini_dir")
+            return ok_run(cmd, **kw)
+
+        with mock.patch.object(m, "run", side_effect=bad_hidden_run):
+            with self.assertRaisesRegex(RuntimeError, "hidden flags"):
+                m.verify_cli_contract_g2(fake_bin)
+
         # Root --help exposing --disable-telemetry must fail G2 contract gate
         def bad_root_run(cmd, **kw):
             if cmd[1:] == ["--help"]:
-                return types.SimpleNamespace(returncode=0, stdout="-p --output-format --gemini_dir --app_data_dir models --disable-telemetry", stderr="")
-            return types.SimpleNamespace(returncode=0, stdout="--process-per-session --agent --disable-telemetry", stderr="")
+                return types.SimpleNamespace(returncode=0, stdout="-p --output-format models --disable-telemetry", stderr="")
+            return ok_run(cmd, **kw)
 
         with mock.patch.object(m, "run", side_effect=bad_root_run):
             with self.assertRaisesRegex(RuntimeError, "--disable-telemetry"):
@@ -4796,9 +4808,9 @@ class UpgraderTest(unittest.TestCase):
 
         # Missing acp --process-per-session must fail G2 contract gate
         def bad_acp_run(cmd, **kw):
-            if cmd[1:] == ["--help"]:
-                return types.SimpleNamespace(returncode=0, stdout="-p --output-format --gemini_dir --app_data_dir models", stderr="")
-            return types.SimpleNamespace(returncode=0, stdout="--agent --disable-telemetry", stderr="")
+            if cmd[1:] == ["acp", "--help"]:
+                return types.SimpleNamespace(returncode=0, stdout="--agent --disable-telemetry --gemini-dir --app-data-dir", stderr="")
+            return ok_run(cmd, **kw)
 
         with mock.patch.object(m, "run", side_effect=bad_acp_run):
             with self.assertRaisesRegex(RuntimeError, "--process-per-session"):

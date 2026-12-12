@@ -456,19 +456,31 @@ def unpatched_official_enabled():
 def verify_cli_contract_g2(binary):
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp"}
     root_res = subprocess.run([str(binary), "--help"], env=env, capture_output=True, text=True, timeout=15)
+    hidden_res = subprocess.run(
+        [str(binary), "--gemini_dir", "/tmp", "--app_data_dir", "antigravity-cli-usage", "models", "--help"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
     acp_res = subprocess.run([str(binary), "acp", "--help"], env=env, capture_output=True, text=True, timeout=15)
     root_out = (root_res.stdout or "") + "\n" + (root_res.stderr or "")
+    hidden_out = (hidden_res.stdout or "") + "\n" + (hidden_res.stderr or "")
     acp_out = (acp_res.stdout or "") + "\n" + (acp_res.stderr or "")
     if root_res.returncode != 0:
         raise RuntimeError(f"G2 CLI contract check failed: `{binary} --help` exited {root_res.returncode}")
+    if hidden_res.returncode != 0 or "not defined" in hidden_out.lower():
+        raise RuntimeError(
+            f"G2 CLI contract check failed: root hidden flags --gemini_dir/--app_data_dir rejected (rc={hidden_res.returncode})"
+        )
     if acp_res.returncode != 0:
         raise RuntimeError(f"G2 CLI contract check failed: `{binary} acp --help` exited {acp_res.returncode}")
-    for flag in ("-p", "--output-format", "--gemini_dir", "--app_data_dir", "models"):
+    for flag in ("-p", "--output-format", "models"):
         if flag not in root_out:
             raise RuntimeError(f"G2 CLI contract check failed: root --help missing {flag!r}")
     if "--disable-telemetry" in root_out:
         raise RuntimeError("G2 CLI contract check failed: root --help unexpectedly exposes --disable-telemetry")
-    for flag in ("--process-per-session", "--agent", "--disable-telemetry"):
+    for flag in ("--process-per-session", "--agent", "--disable-telemetry", "--gemini-dir", "--app-data-dir"):
         if flag not in acp_out:
             raise RuntimeError(f"G2 CLI contract check failed: acp --help missing {flag!r}")
 
