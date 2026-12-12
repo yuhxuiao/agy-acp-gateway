@@ -760,7 +760,7 @@ func estimateCountTokensFromBody(body map[string]any) (int, error) {
 func isDashboardAuthPath(path string) bool {
 	switch path {
 	case "/", "/dashboard", "/api/dashboard", "/api/quota", "/api/upgrade", "/api/upgrade/approve",
-		"/api/accounts", "/api/client-keys", "/health", "/v1/health", "/metrics":
+		"/api/accounts", "/api/client-keys", "/api/waf/bisect", "/api/pool/resume", "/health", "/v1/health", "/metrics":
 		return true
 	}
 	return strings.HasPrefix(path, "/api/accounts/") ||
@@ -1567,6 +1567,101 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		return
 	}
 
+	if path == "/api/pool/resume" {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "method not allowed; use POST /api/pool/resume"})
+			return
+		}
+		if !requireDashboardMutationGuard(w, r) {
+			return
+		}
+		var req struct {
+			Note string `json:"note"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+		}
+		var state PoolHaltState
+		if GlobalAccountManager != nil {
+			state = GlobalAccountManager.ResumePoolHalt(req.Note)
+		}
+		InvalidatePeerDashboardCache()
+		invalidateAPIDashboardCache()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":       true,
+			"poolHalt": state,
+		})
+		return
+	}
+
+	if r.Method == http.MethodPost && path == "/api/waf/bisect" {
+		if !requireDashboardMutationGuard(w, r) {
+			return
+		}
+		var req struct {
+			ConvKey    string `json:"convKey"`
+			SystemText string `json:"systemText"`
+			MaxProbes  int    `json:"maxProbes"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 512*1024)).Decode(&req); err != nil {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": "invalid JSON body"}})
+			return
+		}
+		convKey := strings.TrimSpace(req.ConvKey)
+		sysText := req.SystemText
+		if sysText == "" && convKey != "" {
+			gs.mu.RLock()
+			if sess := gs.sessions[convKey]; sess != nil {
+				sess.mu.Lock()
+				sysText = sess.SystemText
+				sess.mu.Unlock()
+			}
+			gs.mu.RUnlock()
+		}
+		if strings.TrimSpace(sysText) == "" {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]any{"type": "invalid_request_error", "message": "missing systemText or active convKey with system prompt"}})
+			return
+		}
+		if convKey == "" {
+			convKey = "manual-dashboard-bisect"
+		}
+		res := RunManualWafBisectForSession(r.Context(), convKey, sysText, nil, req.MaxProbes)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if res.RateLimited {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":                 false,
+				"convKey":            convKey,
+				"maxProbes":          res.EffectiveMaxProbes,
+				"effectiveMaxProbes": res.EffectiveMaxProbes,
+				"rateLimited":        true,
+				"error": map[string]any{
+					"type":    "rate_limit_error",
+					"message": res.RateLimitReason,
+				},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                 true,
+			"convKey":            convKey,
+			"maxProbes":          res.EffectiveMaxProbes,
+			"effectiveMaxProbes": res.EffectiveMaxProbes,
+			"healed":             res.Healed,
+			"learned":            res.Learned,
+			"probesUsed":         res.ProbesUsed,
+			"promptWaf429":       res.PromptWaf429,
+		})
+		return
+	}
+
 	if r.Method == http.MethodGet && path == "/api/quota" {
 		force := r.URL.Query().Get("refresh") == "1"
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -1697,6 +1792,7 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		if tripped, reason := IsTosTripped(); tripped {
 			recordPrimaryDirectOutcome(r, http.StatusServiceUnavailable, "tos_circuit_breaker", "", reason)
 			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("x-should-retry", "false")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"type": "error",
@@ -2338,6 +2434,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 						if retryAfter {
 							extra = map[string]string{"Retry-After": raHdr}
 						}
+						if shouldSetNoRetryHeader(errType, errMsg) {
+							if extra == nil {
+								extra = map[string]string{}
+							}
+							extra["x-should-retry"] = "false"
+						}
 						if isChildAccountWorker() {
 							if wafPrompt429 {
 								if extra == nil {
@@ -2541,6 +2643,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 						var extra map[string]string
 						if retryAfter {
 							extra = map[string]string{"Retry-After": raHdr}
+						}
+						if shouldSetNoRetryHeader(errType, errMsg) {
+							if extra == nil {
+								extra = map[string]string{}
+							}
+							extra["x-should-retry"] = "false"
 						}
 						if isChildAccountWorker() {
 							if wafPrompt429 {
@@ -2821,6 +2929,12 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 						if retryAfter {
 							extra = map[string]string{"Retry-After": extractRetryAfterHeaderValue(errMsg)}
 						}
+						if shouldSetNoRetryHeader(errType, errMsg) {
+							if extra == nil {
+								extra = map[string]string{}
+							}
+							extra["x-should-retry"] = "false"
+						}
 						if isChildAccountWorker() {
 							if wafPrompt429 {
 								if extra == nil {
@@ -3002,6 +3116,9 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			w.Header().Set("Content-Type", "application/json")
 			if retryAfter {
 				w.Header().Set("Retry-After", extractRetryAfterHeaderValue(errMsg))
+			}
+			if shouldSetNoRetryHeader(errType, errMsg) {
+				w.Header().Set("x-should-retry", "false")
 			}
 			if isChildAccountWorker() {
 				if wafPrompt429 {

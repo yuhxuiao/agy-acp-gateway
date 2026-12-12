@@ -54,6 +54,18 @@ func isAccountQuotaOrBillingExhausted(detail string) bool {
 	return acp.IsAccountQuotaOrBillingExhausted(detail)
 }
 
+func isNonRetryableQuotaExceeded(detail string) bool {
+	return acp.IsNonRetryableQuotaExceeded(detail)
+}
+
+func shouldSetNoRetryHeader(errType, errMsg string) bool {
+	switch strings.ToLower(strings.TrimSpace(errType)) {
+	case "verification_required", "tos_circuit_breaker", "tos_violation", "tos_ban_error", "pool_halted":
+		return true
+	}
+	return isNonRetryableQuotaExceeded(errMsg)
+}
+
 func isUpstreamPolicyOrSafetyBlock(text string, inErrorContext bool) bool {
 	return acp.IsUpstreamPolicyOrSafetyBlock(text, inErrorContext)
 }
@@ -98,10 +110,20 @@ func classifyUpstreamError(err error) (statusCode int, errType string, retryAfte
 	var softErr *SoftError
 	if errors.As(err, &softErr) && softErr != nil {
 		retry := (softErr.StatusCode == 429 || softErr.StatusCode == 503 || softErr.StatusCode == 529) &&
-			softErr.ErrorType != "tos_circuit_breaker" && softErr.ErrorType != "verification_required"
-		return softErr.StatusCode, softErr.ErrorType, retry, redactSecretsInString(softErr.Message)
+			softErr.ErrorType != "tos_circuit_breaker" && softErr.ErrorType != "verification_required" &&
+			!isNonRetryableQuotaExceeded(softErr.Message)
+		outMsg := redactSecretsInString(softErr.Message)
+		if softErr.ErrorType == "verification_required" {
+			if vURL := extractVerificationURL(err.Error()); vURL != "" && !strings.Contains(outMsg, vURL) {
+				outMsg = strings.TrimSpace(outMsg) + " (verify: " + vURL + ")"
+			}
+		}
+		return softErr.StatusCode, softErr.ErrorType, retry, outMsg
 	}
 	if isVerificationRequiredMessage(safeMsg) {
+		if vURL := extractVerificationURL(err.Error()); vURL != "" && !strings.Contains(safeMsg, vURL) {
+			safeMsg = strings.TrimSpace(safeMsg) + " (verify: " + vURL + ")"
+		}
 		return http.StatusServiceUnavailable, "verification_required", false, safeMsg
 	}
 	if softErrLicenseRe.MatchString(safeMsg) {
@@ -137,7 +159,7 @@ func classifyUpstreamError(err error) (statusCode int, errType string, retryAfte
 		return 529, "overloaded_error", true, safeMsg
 	}
 	if hasRateLimitMarker {
-		return http.StatusTooManyRequests, "rate_limit_error", true, safeMsg
+		return http.StatusTooManyRequests, "rate_limit_error", !isNonRetryableQuotaExceeded(safeMsg), safeMsg
 	}
 	if strings.Contains(low, "timed out") || strings.Contains(low, "not running") || strings.Contains(low, "exited") || strings.Contains(low, "unavailable") {
 		return http.StatusServiceUnavailable, "api_error", true, safeMsg

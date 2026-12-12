@@ -347,7 +347,10 @@ func TestTrack2B_W102_DisabledPrimaryShortCircuitAndTenMinInterval(t *testing.T)
 		t.Fatal("disabled primary must never spawn /usage CLI")
 	}
 
-	// Re-enable primary and verify 10m active background refresh interval (no refresh at 5m, refreshes at 11m).
+	// Re-enable primary and verify 10m active background refresh interval when AGY_QUOTA_AUTO_POLL=true.
+	t.Setenv("AGY_QUOTA_AUTO_POLL", "true")
+	initConfig()
+	t.Cleanup(func() { initConfig() })
 	if _, err := GlobalAccountManager.PerformAccountActionEx(AccountActionRequest{AccountID: "primary", Action: "enable"}); err != nil {
 		t.Fatalf("enable primary: %v", err)
 	}

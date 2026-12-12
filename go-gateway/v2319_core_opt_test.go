@@ -309,19 +309,22 @@ func TestV2319_PromptAntiDupReadAndSmartGreenToolRelay(t *testing.T) {
 	resetMonitorTripsForTest()
 	t.Setenv("AGY_TOOL_RELAY_MS", "")
 	t.Setenv("AGY_TOOL_RELAY_SEC", "")
+	initConfig()
+	t.Cleanup(initConfig)
 
-	// Green <50%: small/read tool stays 55s; Bash >=32K ctx capped at 80s (<90s KV cliff); Bash <32K ctx widens to 135s.
+	// Green <50%: Read stays 55s (protects KV cache); Bash >=32K caps at 80s (<90s KV cliff); Bash <32K widens to 135s.
 	if d := toolRelayIntervalForTool(0, "Read", 64000); d != 55*time.Second {
-		t.Fatalf("expected Read in Green to stay 55s, got %v", d)
+		t.Fatalf("expected Read Green <50%% to be 55s, got %v", d)
 	}
 	if d := toolRelayIntervalForTool(0, "Bash", 64000); d != 80*time.Second {
-		t.Fatalf("expected Bash with ctxTokens>=32K in Green to cap at 80s, got %v", d)
+		t.Fatalf("expected Bash >=32K Green to be 80s, got %v", d)
 	}
 	if d := toolRelayIntervalForTool(0, "Bash", 8000); d != 135*time.Second {
-		t.Fatalf("expected Bash with ctxTokens<32K in Green to widen to 135s, got %v", d)
+		t.Fatalf("expected Bash <32K Green to be 135s, got %v", d)
 	}
 	// Explicit env override is always respected.
 	t.Setenv("AGY_TOOL_RELAY_SEC", "42")
+	initConfig()
 	if d := toolRelayIntervalForTool(0, "Bash", 8000); d != 42*time.Second {
 		t.Fatalf("expected explicit AGY_TOOL_RELAY_SEC=42 override, got %v", d)
 	}

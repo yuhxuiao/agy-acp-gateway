@@ -70,11 +70,12 @@ var (
 			`|validation_required\b` +
 			`)`,
 	)
-	httpsURLScanRe   = regexp.MustCompile(`https://[^\s"'<>)\]]+`)
-	SoftErrLicenseRe = regexp.MustCompile(`(?i)(?:you\s+do\s+not\s+have\s+a\s+valid\s+license\b|gemini_enterprise_license_not_valid\b|ccpa_ineligible_tier_id\b|\(#3501\)|#3501\b)`)
-	softErrTermRe    = regexp.MustCompile(`(?im)^\s*⚠\s*Agent execution terminated due to error`)
-	softErrNetRe     = regexp.MustCompile(`^\s*⚠\s*There was a network issue connecting to the server, please try again\.?\s*$`)
-	softErrTrafficRe = regexp.MustCompile(`^\s*⚠\s*Our servers are experiencing high traffic right now, please try again in a minute\.?\s*$`)
+	httpsURLScanRe     = regexp.MustCompile(`https://[^\s"'<>)\]]+`)
+	SoftErrLicenseRe   = regexp.MustCompile(`(?i)(?:you\s+do\s+not\s+have\s+a\s+valid\s+license\b|gemini_enterprise_license_not_valid\b|ccpa_ineligible_tier_id\b|\(#3501\)|#3501\b)`)
+	softErrTermRe      = regexp.MustCompile(`(?im)^\s*⚠\s*Agent execution terminated due to error`)
+	terminalFollowUpRe = regexp.MustCompile(`(?i)^\s*(?:(?:submit\s+)?appeal(?:\s*url)?\s*:\s*https?://\S+|please\s+submit\s+an\s+appeal\s+to\s+continue\s+using\s+this\s+product\b.*|https?://antigravity\.google\.com/appeal\S*|verif(?:y\s+your\s+account|ication(?:\s+url)?)\s*:\s*https?://\S+)\s*$`)
+	softErrNetRe       = regexp.MustCompile(`^\s*⚠\s*There was a network issue connecting to the server, please try again\.?\s*$`)
+	softErrTrafficRe   = regexp.MustCompile(`^\s*⚠\s*Our servers are experiencing high traffic right now, please try again in a minute\.?\s*$`)
 
 	upstreamPolicySafetyRe = regexp.MustCompile(
 		`(?i)(?:` +
@@ -263,6 +264,36 @@ func ClassifyTurnStatusLine(line string, complete, opening bool, lastRetryDetail
 	return v, notice, "", info
 }
 
+// IsTerminalFollowUpLine reports whether line is an unmarked continuation line emitted right after
+// a terminal notice (for example "Submit Appeal: https://antigravity.google.com/appeal" on agy 1.5.27+).
+// When final is false and line starts with a partial prefix of a known follow-up marker, hold=true.
+func IsTerminalFollowUpLine(line string, final bool) (matched bool, hold bool, detail string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false, false, ""
+	}
+	if terminalFollowUpRe.MatchString(trimmed) {
+		return true, false, SanitizeNoticeDetail(trimmed)
+	}
+	if !final {
+		low := strings.ToLower(trimmed)
+		for _, prefix := range []string{
+			"submit appeal:",
+			"appeal:",
+			"appeal url:",
+			"please submit an appeal to continue using this product",
+			"verify your account:",
+			"verification url:",
+			"https://antigravity.google.com/appeal",
+		} {
+			if strings.HasPrefix(prefix, low) || strings.HasPrefix(low, prefix) {
+				return false, true, ""
+			}
+		}
+	}
+	return false, false, ""
+}
+
 // NoticeOnlyText formats a terminal notice for soft-error detection when no model output was produced.
 func NoticeOnlyText(text, notice string, toolCalls int) string {
 	if strings.TrimSpace(text) == "" && toolCalls == 0 && notice != "" {
@@ -271,8 +302,16 @@ func NoticeOnlyText(text, notice string, toolCalls int) string {
 	return text
 }
 
+// IsNonRetryableQuotaExceeded reports whether detail carries agy 1.5.28+ NON_RETRYABLE_QUOTA_EXCEEDED.
+func IsNonRetryableQuotaExceeded(detail string) bool {
+	return strings.Contains(strings.ToLower(detail), "non_retryable_quota_exceeded")
+}
+
 // IsAccountQuotaOrBillingExhausted reports whether detail indicates exhausted quota/billing limits.
 func IsAccountQuotaOrBillingExhausted(detail string) bool {
+	if IsNonRetryableQuotaExceeded(detail) {
+		return true
+	}
 	low := strings.ToLower(detail)
 	for _, marker := range []string{
 		"individual quota reached",

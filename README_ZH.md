@@ -376,6 +376,11 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | `AGY_ACP_AGENT_MODE` | `auto` | ACP Agent 模式：`auto`（鉴于官方已回退 4x 计费，默认走 `custom` 自定义纯净上下文 `--agent ws-bridge`）、`custom` 或 `default`（官方默认 Agent + `PreToolUse` 安全钩子）；支持在 `:18891` 面板一键热切换 |
 | `AGY_ACP_SHADOW_BUILTIN_SKILLS` | `0` | 设为 `1` 时在官方 `default` Agent 模式下遮蔽内置 `<skills>` 段落（缩减约 `4.1 KB` 系统提示词） |
 | `AGY_BLOCKED_VERSIONS` | `1.5.17,1.5.18` | 受限 `agy` 版本（默认全模式拦截 `1.5.17` 与 `1.5.18`；`1.5.16` 与 `>=1.5.19` 均按 1.0x 运行，并保留 `1.5.16` 回滚锚点） |
+| `AGY_UNPATCHED_OFFICIAL` | `true` (`1`) | 升级器 G2 默认保留零补丁官方 `agy` 原版并将网关上限对齐官方 `512K`/`256K`（`SingleStepMaxChars=155000`） |
+| `AGY_POOL_HALT_ON_TOS` / `VERIFY_THRESHOLD` | `true` / `2` | 任一号命中 ToS `403` 或 24h 内 `>=2` 个不同账号命中 `verification_required` 时全池停流（`503` + `x-should-retry: false`），面板支持 `POST /api/pool/resume` 确认恢复 |
+| `AGY_PER_ACCOUNT_MAX_INFLIGHT` | `0` | 多号池单账号并发请求上限（`0` 表示不启用；正数对超额并发按号排队） |
+| `AGY_ALERT_WEBHOOK_URL` | *(空)* | 异步脱敏安全告警 Webhook 地址（覆盖 `tos_tripped`/`verification_required`/`pool_halted`，自动适配飞书/Lark 文本格式与通用 JSON） |
+| `AGY_UPSTREAM_MAX_RETRIES` | `1` | 向 `agy` 子进程注入的 `AGY_CLI_MODEL_API_MAX_RETRIES` 上限（`0`/`-1` 可关闭） |
 
 #### 升级官方 `agy` 与运行测试
 
@@ -443,6 +448,10 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.7.0` (2026-12-12)**：账户安全隔离、零补丁官方原版适配与防级联停流加固：
+  - **Verify / ToS 禁跨号重放与全池硬熔断**：禁止 `verification_required` 与 `ToS 403` 在兄弟账号重放（直接返回 `503` + `x-should-retry: false`），持久化每号 `verify-required` 硬阻断标记（重启保留，仅 `ClearAccountCooldown` / 人工 `health_check` 可清），新增 24h 滑窗 `PoolHaltState`（`AGY_POOL_HALT_ON_TOS=true`、`AGY_POOL_HALT_VERIFY_THRESHOLD=2`）及 `:18891` 面板顶栏停流横幅与 `POST /api/pool/resume` 确认恢复，并支持 `AGY_ALERT_WEBHOOK_URL` 异步脱敏告警（通用 JSON 与飞书/Lark）。
+  - **零补丁原版与 `agy 1.5.26–1.5.30` 对齐**：默认 `AGY_UNPATCHED_OFFICIAL=true`（官方 `512K`/`256K` 上下文、`<=155K` 联合单步预算、`O(n)` 确定性中段台账与中性结构化标记、`step_type=23` 自压缩感知校准 `AGY_CALIBRATE_CLIENT_USAGE=true`），升级器与 `CheckBinaryConfigAlignment` 接入 CLI 参数契约与 `patch-state.json` 校验，注入 `AGY_CLI_MODEL_API_MAX_RETRIES` 并剔除危险覆盖环境变量，同时消除路由与 `/usage`/`/credits` 代理配置的静默直连回退。
+  - **防放大与控制面加固**：默认关闭自动 28 探针 WAF 二分（`AGY_WAF_AUTOBISECT=false`），`POST /api/waf/bisect` 接入 CSRF 守卫与限流（单会话 `10m`、全局 `3/hr` 与 `10/day`），取消会话内 429/529 RPC 重试放大同时保留暖会话，新增 `AGY_PER_ACCOUNT_MAX_INFLIGHT` 单号并发整形与辅助 CLI 错峰去锁内抖动。
 - **`v2.5.3` (2026-12-09)**：新增 Nano Banana 3（`gemini-nano-banana-3`）生图别名支持（与 `gemini-3.1-flash-image` 协同工作）及生图瞬时 `503` 容量重试；扩展 Gate 4B 补丁以支持 `agy 1.5.27+` 的 x86-64 对齐 NOP 指令，并在 `session/new` 与 `session/resume` 的 `_meta.antigravity` 中注入 `eagerMcpServers`，保障 `agy 1.5.26+` 下 MCP 工具保持即刻加载。
 - **`v2.5.0` (2026-12-08)**：全栈三波次性能、存储密度与稳定性系统升级（零新增外部依赖）：
   - **存储与磁盘写放大治理**：读写 DSN 增加 `_pragma=temp_store(MEMORY)`、主/子进程页缓存与 4 个覆盖索引（核心查询 0 `USE TEMP B-TREE`）；将易变字段迁入 `conversation_hot` 并以内容指纹替代切片指针；新增 `blob_cas` 内容寻址 Gzip 去重压缩表、7 天保留对齐与 `incremental_vacuum`；实现免阻塞 `Flush()` 的 2 阶段覆盖索引会话恢复、零 `.db-shm` 纯 Go `OpenSQLiteImage` 冷会话同步与 `backfillEmptyServedModels` 水位线，并彻底停用禁用主节点的空转读写。

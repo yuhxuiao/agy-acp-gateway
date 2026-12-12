@@ -36,15 +36,15 @@ func TestV254ChildWorkerRtRingPhantomThrottlingGuard(t *testing.T) {
 		t.Fatalf("busy child worker without upstream monitor evidence must stay 0/green/standby, got %+v", snap)
 	}
 
-	// Verify toolRelayIntervalForTool does NOT phantom-widen to 75s or 135s past the 90s KV cliff.
+	// Verify toolRelayIntervalForTool keeps Green defaults (55s Read / 80s Bash >=32K / 120s 30m cap) without phantom yellow/red 135s/150s escalation.
 	if got := toolRelayInterval(0); got != 55*time.Second {
 		t.Fatalf("expected default 55s relay interval under standby guard, got %v", got)
 	}
 	if got := toolRelayIntervalForTool(0, "Read", 64000); got != 55*time.Second {
 		t.Fatalf("expected 55s Read relay interval under standby guard, got %v", got)
 	}
-	if got := toolRelayIntervalForTool(0, "Bash", 64000); got != 80*time.Second {
-		t.Fatalf("expected 80s large-ctx Bash relay interval (<90s KV cliff), got %v", got)
+	if got := toolRelayIntervalForTool(31*time.Minute, "Bash", 64000); got != 120*time.Second {
+		t.Fatalf("expected standby guard to cap 31m parked at 120s (not 150s yellow pressure hold), got %v", got)
 	}
 }
 

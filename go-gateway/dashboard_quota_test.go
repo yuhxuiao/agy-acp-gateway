@@ -595,6 +595,8 @@ func TestRound4TelemetrySteadyStateCanaryVariantsAndMissIdleMath(t *testing.T) {
 }
 
 func TestFetchOfficialQuotaRefreshesAfterResetTimePasses(t *testing.T) {
+	t.Setenv("AGY_QUOTA_AUTO_POLL", "true")
+	initConfig()
 	quotaMu.Lock()
 	saved, savedAt, savedAttempt := cachedQuota, cachedQuotaAt, lastQuotaAttemptAt
 	quotaMu.Unlock()
@@ -605,6 +607,7 @@ func TestFetchOfficialQuotaRefreshesAfterResetTimePasses(t *testing.T) {
 		cachedQuota, cachedQuotaAt, lastQuotaAttemptAt = saved, savedAt, savedAttempt
 		quotaMu.Unlock()
 		lastGatewayTurn.Store(savedLastTurn)
+		initConfig()
 	})
 
 	dir := t.TempDir()

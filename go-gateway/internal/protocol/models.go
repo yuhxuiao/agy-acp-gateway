@@ -162,14 +162,14 @@ func init() {
 		},
 		{
 			ID: "gpt-oss-120b-medium", Label: "GPT-OSS 120B", Family: "gpt", QuotaGroup: "3p",
-			ContextWindow: 131072, TranscriptChars: 300000, MaxImages: 100,
+			ContextWindow: 131072, TranscriptChars: snap.TranscriptCharsClaude, MaxImages: 100,
 			Enums: map[int]string{342: "medium"}, FixedTier: "medium",
 			Pricing: ModelPricing{InPerM: 0.15, CachedPerM: 0.015, OutPerM: 0.60},
 		},
 	}
 	UnknownModel = &ModelInfo{
 		ID: "unknown", Label: "其他/旧模型", Family: "other", QuotaGroup: "gemini",
-		ContextWindow: 1048576, TranscriptChars: 1800000, Enums: map[int]string{},
+		ContextWindow: 256000, TranscriptChars: 150000, Enums: map[int]string{},
 		Pricing: ModelPricing{InPerM: 2.0, CachedPerM: 0.10, OutPerM: 10.0},
 	}
 	for _, m := range AgyModels {

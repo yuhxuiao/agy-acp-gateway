@@ -15,115 +15,132 @@ import (
 // Snapshot holds all process configuration parsed from environment variables at startup or Reload.
 // Callers must treat the returned *Snapshot and any collections accessed via it as immutable.
 type Snapshot struct {
-	ProjectHome                  string
-	PatchedAgyBin                string
-	PureApiHome                  string
-	DefaultCwd                   string
-	MaxLiveWorkers               int
-	GlobalMaxLiveWorkers         int
-	GlobalIdleTarget             int
-	GlobalIdleTargetEnvSet       bool
-	GlobalBurstMaxLiveWorkers    int
-	GlobalBurstMaxEnvSet         bool
-	ParentDashPort               int
-	MemPressureWarnPct           int
-	MemPressureHighPct           int
-	ImageCacheMaxMB              int
-	MaxProbeWorkers              int
-	MaxConcurrentPrompts         int
-	MaxConcurrentPromptsEnvSet   bool
-	PromptIdleTimeout            time.Duration
-	PromptMaxDuration            time.Duration
-	PromptFirstChunkTimeout      time.Duration
-	PromptThoughtIdleTimeout     time.Duration
-	PromptStreamIdleTimeout      time.Duration
-	PromptToolStreamIdleTimeout  time.Duration
-	PromptToolStreamIdleEnvSet   bool
-	IdleWorkerTtl                time.Duration
-	IdleWorkerTtlEnvSet          bool
-	ParkedTtl                    time.Duration
-	ParkedTtlEnvSet              bool
-	MaxToolRelays                int
-	MaxToolRelaysEnvSet          bool
-	ToolRelayMs                  int
-	ToolRelaySec                 int
-	ToolRelaySecEnvSet           bool
-	MaxBodyBytes                 int64
-	allowedCorsOrigins           map[string]bool
-	ListenHost                   string
-	GatewayPort                  int
-	DashboardPort                int
-	GatewayLogFile               string
-	GatewayStateDB               string
-	WafRewriteRulesFile          string
-	WafAutoBisectEnabled         bool
-	TosTrippedFile               string
-	TmpLogFile                   string
-	McpTrace                     bool
-	LogHeaders                   bool
-	UseG1Credits                 bool
-	CacheWarnMinTokens           int
-	CacheWarnStreak              int
-	PrefillCancelMinElap         time.Duration
-	PrefillCancelGrace           time.Duration
-	PrefillMinElapEnvSet         bool
-	PrefillGraceEnvSet           bool
-	CapacityFallbackTTL          time.Duration
-	CapacityFallbackMaxTTL       time.Duration
-	MaxImagesGemini              int
-	MaxImagesClaude              int
-	MaxImageBytes                int
-	MaxPromptImageBytes          int
-	MaxTextFileBytes             int
-	FetchRemoteImages            bool
-	NativeAcpMultimodalEnabled   bool
-	MediaRelayEnabled            bool
-	MediaRelayMaxBytes           int
-	MediaRelayMaxFiles           int
-	MediaRelayMaxConcurrency     int
-	PdfTextFastpathEnabled       bool
-	ConvKeepDays                 int
-	ConvMaxMB                    int
-	AcpLogKeepDays               int
-	AcpLogMaxMB                  int
-	EngineIdleGraceSec           int
-	EngineIdleGraceEnvSet        bool
-	AcpRecordDir                 string
-	AppDataLink                  string
-	ConvDirEnv                   string
-	AppConvDirRaw                string
-	UpgradeDirEnv                string
-	BlockedAgyVersionsRaw        string
-	BlockedAgyVersionsEnvSet     bool
-	AgyAcpAgentMode              string
-	AgyAcpShadowBuiltinSkills    bool
-	FakeAcpVersion               string
-	UpstreamProxy                string
-	ChildGoMemLimit              string
-	ChildGatewayGoMemLimit       string
-	ChildGatewayGoMemLimitEnvSet bool
-	ChildGoGC                    string
-	QuotaBin                     string
-	AuxCLILockFile               string
-	APIKeysRaw                   string
-	APIKeysFile                  string
-	DashboardPassword            string
-	DashboardPasswordFile        string
-	ClientKeysFile               string
-	GoGC                         string
-	GoMemLimit                   string
-	RouteClaudeNames             bool
-	ExposeTierModels             bool
-	DefaultModel                 string
-	ContextGemini                int
-	TranscriptCharsGemini        int
-	ContextClaude                int
-	TranscriptCharsClaude        int
-	InstanceID                   string
-	InstanceLabel                string
-	DashboardPeers               []DashboardPeerConfig
-	ChildAccountWorker           bool
-	AccountsFile                 string
+	ProjectHome                     string
+	PatchedAgyBin                   string
+	PureApiHome                     string
+	DefaultCwd                      string
+	MaxLiveWorkers                  int
+	GlobalMaxLiveWorkers            int
+	GlobalIdleTarget                int
+	GlobalIdleTargetEnvSet          bool
+	GlobalBurstMaxLiveWorkers       int
+	GlobalBurstMaxEnvSet            bool
+	ParentDashPort                  int
+	MemPressureWarnPct              int
+	MemPressureHighPct              int
+	ImageCacheMaxMB                 int
+	MaxProbeWorkers                 int
+	MaxConcurrentPrompts            int
+	MaxConcurrentPromptsEnvSet      bool
+	PromptIdleTimeout               time.Duration
+	PromptMaxDuration               time.Duration
+	PromptFirstChunkTimeout         time.Duration
+	PromptThoughtIdleTimeout        time.Duration
+	PromptStreamIdleTimeout         time.Duration
+	PromptToolStreamIdleTimeout     time.Duration
+	PromptToolStreamIdleEnvSet      bool
+	IdleWorkerTtl                   time.Duration
+	IdleWorkerTtlEnvSet             bool
+	ParkedTtl                       time.Duration
+	ParkedTtlEnvSet                 bool
+	MaxToolRelays                   int
+	MaxToolRelaysEnvSet             bool
+	ToolRelayMs                     int
+	ToolRelaySec                    int
+	ToolRelaySecEnvSet              bool
+	MaxBodyBytes                    int64
+	allowedCorsOrigins              map[string]bool
+	ListenHost                      string
+	GatewayPort                     int
+	DashboardPort                   int
+	GatewayLogFile                  string
+	GatewayStateDB                  string
+	WafRewriteRulesFile             string
+	WafAutoBisectEnabled            bool
+	CleanroomExemptPi               bool
+	UnpatchedOfficial               bool
+	SingleStepMaxChars              int
+	CalibrateClientUsage            bool
+	CheckpointLosslessRollover      bool
+	CcPromptTooLong400              bool
+	AcpClientInfoMode               string
+	PoolHaltOnTos                   bool
+	PoolHaltVerifyThreshold         int
+	UpstreamMaxRetries              string
+	UpstreamAutoCompactOverride     string
+	PerAccountMaxInflight           int
+	AlertWebhookURL                 string
+	ForbiddenDisableSafetyFilterSet bool
+	ForbiddenVersionOverrideSet     bool
+	TosTrippedFile                  string
+	TmpLogFile                      string
+	McpTrace                        bool
+	LogHeaders                      bool
+	UseG1Credits                    bool
+	QuotaAutoPoll                   bool
+	AuxCLIJitterMs                  int
+	CacheWarnMinTokens              int
+	CacheWarnStreak                 int
+	PrefillCancelMinElap            time.Duration
+	PrefillCancelGrace              time.Duration
+	PrefillMinElapEnvSet            bool
+	PrefillGraceEnvSet              bool
+	CapacityFallbackTTL             time.Duration
+	CapacityFallbackMaxTTL          time.Duration
+	MaxImagesGemini                 int
+	MaxImagesClaude                 int
+	MaxImageBytes                   int
+	MaxPromptImageBytes             int
+	MaxTextFileBytes                int
+	FetchRemoteImages               bool
+	NativeAcpMultimodalEnabled      bool
+	MediaRelayEnabled               bool
+	MediaRelayMaxBytes              int
+	MediaRelayMaxFiles              int
+	MediaRelayMaxConcurrency        int
+	PdfTextFastpathEnabled          bool
+	ConvKeepDays                    int
+	ConvMaxMB                       int
+	AcpLogKeepDays                  int
+	AcpLogMaxMB                     int
+	EngineIdleGraceSec              int
+	EngineIdleGraceEnvSet           bool
+	AcpRecordDir                    string
+	AppDataLink                     string
+	ConvDirEnv                      string
+	AppConvDirRaw                   string
+	UpgradeDirEnv                   string
+	BlockedAgyVersionsRaw           string
+	BlockedAgyVersionsEnvSet        bool
+	AgyAcpAgentMode                 string
+	AgyAcpShadowBuiltinSkills       bool
+	FakeAcpVersion                  string
+	UpstreamProxy                   string
+	ChildGoMemLimit                 string
+	ChildGatewayGoMemLimit          string
+	ChildGatewayGoMemLimitEnvSet    bool
+	ChildGoGC                       string
+	QuotaBin                        string
+	AuxCLILockFile                  string
+	APIKeysRaw                      string
+	APIKeysFile                     string
+	DashboardPassword               string
+	DashboardPasswordFile           string
+	ClientKeysFile                  string
+	GoGC                            string
+	GoMemLimit                      string
+	RouteClaudeNames                bool
+	ExposeTierModels                bool
+	DefaultModel                    string
+	ContextGemini                   int
+	TranscriptCharsGemini           int
+	ContextClaude                   int
+	TranscriptCharsClaude           int
+	InstanceID                      string
+	InstanceLabel                   string
+	DashboardPeers                  []DashboardPeerConfig
+	ChildAccountWorker              bool
+	AccountsFile                    string
 	// MonitorTripRouting / MonitorTripHop / MonitorBudget*: monitor budget governor v3 (see monitor_trip.go, monitor_budget.go).
 	MonitorTripRouting              bool
 	MonitorTripHop                  bool
@@ -507,12 +524,29 @@ func LoadFromEnv() *Snapshot {
 		GatewayLogFile:                  EnvStr("AGY_GW_LOG", filepath.Join(home, "logs", "gateway.log")),
 		GatewayStateDB:                  EnvStr("AGY_STATE_DB", filepath.Join(home, "runtime", "gateway.db")),
 		WafRewriteRulesFile:             strings.TrimSpace(os.Getenv("AGY_WAF_RULES_FILE")),
-		WafAutoBisectEnabled:            EnvBool("AGY_WAF_AUTOBISECT", true),
+		WafAutoBisectEnabled:            EnvBool("AGY_WAF_AUTOBISECT", false),
+		CleanroomExemptPi:               EnvBool("AGY_CLEANROOM_EXEMPT_PI", false),
+		UnpatchedOfficial:               EnvBool("AGY_UNPATCHED_OFFICIAL", true),
+		SingleStepMaxChars:              EnvInt("AGY_SINGLE_STEP_MAX_CHARS", 155000),
+		CalibrateClientUsage:            EnvBool("AGY_CALIBRATE_CLIENT_USAGE", true),
+		CheckpointLosslessRollover:      EnvBool("AGY_CHECKPOINT_LOSSLESS_ROLLOVER", false),
+		CcPromptTooLong400:              EnvBool("AGY_CC_PROMPT_TOO_LONG_400", false),
+		AcpClientInfoMode:               EnvStr("AGY_ACP_CLIENT_INFO_MODE", "gateway"),
+		PoolHaltOnTos:                   EnvBool("AGY_POOL_HALT_ON_TOS", true),
+		PoolHaltVerifyThreshold:         EnvIntAllowSigned("AGY_POOL_HALT_VERIFY_THRESHOLD", 2),
+		UpstreamMaxRetries:              EnvStr("AGY_UPSTREAM_MAX_RETRIES", "1"),
+		UpstreamAutoCompactOverride:     strings.TrimSpace(os.Getenv("AGY_UPSTREAM_AUTO_COMPACT_OVERRIDE")),
+		PerAccountMaxInflight:           EnvIntAllowSigned("AGY_PER_ACCOUNT_MAX_INFLIGHT", 0),
+		AlertWebhookURL:                 strings.TrimSpace(os.Getenv("AGY_ALERT_WEBHOOK_URL")),
+		ForbiddenDisableSafetyFilterSet: strings.TrimSpace(os.Getenv("AGY_CLI_DISABLE_SAFETY_FILTERING")) != "",
+		ForbiddenVersionOverrideSet:     strings.TrimSpace(os.Getenv("AGY_CLI_VERSION_OVERRIDE")) != "",
 		TosTrippedFile:                  EnvStr("AGY_TOS_TRIPPED_FILE", filepath.Join(home, "runtime", "tos-tripped")),
 		TmpLogFile:                      strings.TrimSpace(os.Getenv("AGY_GW_TMPLOG")),
 		McpTrace:                        os.Getenv("AGY_MCP_TRACE") == "1",
 		LogHeaders:                      os.Getenv("AGY_LOG_HEADERS") == "1",
 		UseG1Credits:                    os.Getenv("AGY_USE_G1_CREDITS") == "1",
+		QuotaAutoPoll:                   EnvBool("AGY_QUOTA_AUTO_POLL", false),
+		AuxCLIJitterMs:                  EnvInt("AGY_AUX_CLI_JITTER_MS", 8000),
 		CacheWarnMinTokens:              EnvInt("AGY_CACHE_WARN_MIN_TOKENS", 80000),
 		CacheWarnStreak:                 EnvInt("AGY_CACHE_WARN_STREAK", 3),
 		PrefillCancelMinElap:            time.Duration(EnvInt("AGY_PREFILL_CANCEL_MIN_ELAPSED_SEC", 30)) * time.Second,
@@ -566,10 +600,10 @@ func LoadFromEnv() *Snapshot {
 		RouteClaudeNames:                os.Getenv("AGY_ROUTE_CLAUDE_NAMES") == "1",
 		ExposeTierModels:                os.Getenv("AGY_EXPOSE_TIER_MODELS") == "1",
 		DefaultModel:                    strings.TrimSpace(os.Getenv("AGY_DEFAULT_MODEL")),
-		ContextGemini:                   EnvInt("AGY_CONTEXT_GEMINI", 1048576),
-		TranscriptCharsGemini:           EnvInt("AGY_TRANSCRIPT_CHARS_GEMINI", 1800000),
-		ContextClaude:                   EnvInt("AGY_CONTEXT_CLAUDE", 1048576),
-		TranscriptCharsClaude:           EnvInt("AGY_TRANSCRIPT_CHARS_CLAUDE", 1800000),
+		ContextGemini:                   EnvInt("AGY_CONTEXT_GEMINI", 512000),
+		TranscriptCharsGemini:           EnvInt("AGY_TRANSCRIPT_CHARS_GEMINI", 150000),
+		ContextClaude:                   EnvInt("AGY_CONTEXT_CLAUDE", 256000),
+		TranscriptCharsClaude:           EnvInt("AGY_TRANSCRIPT_CHARS_CLAUDE", 150000),
 		InstanceID:                      EnvStr("AGY_INSTANCE_ID", "primary"),
 		InstanceLabel:                   EnvStr("AGY_INSTANCE_LABEL", "主实例"),
 		DashboardPeers:                  ParseDashboardPeers(os.Getenv("AGY_DASHBOARD_PEERS")),

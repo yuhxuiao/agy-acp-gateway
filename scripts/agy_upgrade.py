@@ -449,16 +449,68 @@ def check_media_strict_g5(binary, stage):
         raise RuntimeError("G5 media strict check failed" + (": " + errs if errs else ""))
 
 
+def unpatched_official_enabled():
+    return os.environ.get("AGY_UNPATCHED_OFFICIAL", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def verify_cli_contract_g2(binary):
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp"}
+    root_res = subprocess.run([str(binary), "--help"], env=env, capture_output=True, text=True, timeout=15)
+    acp_res = subprocess.run([str(binary), "acp", "--help"], env=env, capture_output=True, text=True, timeout=15)
+    root_out = (root_res.stdout or "") + "\n" + (root_res.stderr or "")
+    acp_out = (acp_res.stdout or "") + "\n" + (acp_res.stderr or "")
+    if root_res.returncode != 0:
+        raise RuntimeError(f"G2 CLI contract check failed: `{binary} --help` exited {root_res.returncode}")
+    if acp_res.returncode != 0:
+        raise RuntimeError(f"G2 CLI contract check failed: `{binary} acp --help` exited {acp_res.returncode}")
+    for flag in ("-p", "--output-format", "--gemini_dir", "--app_data_dir", "models"):
+        if flag not in root_out:
+            raise RuntimeError(f"G2 CLI contract check failed: root --help missing {flag!r}")
+    if "--disable-telemetry" in root_out:
+        raise RuntimeError("G2 CLI contract check failed: root --help unexpectedly exposes --disable-telemetry")
+    for flag in ("--process-per-session", "--agent", "--disable-telemetry"):
+        if flag not in acp_out:
+            raise RuntimeError(f"G2 CLI contract check failed: acp --help missing {flag!r}")
+
+
+def write_patch_state_marker(stage, binary, *, unpatched_official, ver=""):
+    version_str = str(ver or "").strip()
+    if not version_str:
+        try:
+            version_str = version(binary)
+        except Exception:  # noqa: BLE001
+            version_str = "unknown"
+    write_json(Path(stage) / "patch-state.json", {
+        "unpatchedOfficial": bool(unpatched_official),
+        "version": version_str,
+        "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+    })
+
+
 def patch_candidate(official, stage, dry=False):
     staged = stage/FILES["upstream"]
     shutil.copy2(official, staged)
     staged.chmod(0o755)
+    unpatched = unpatched_official_enabled()
+    if unpatched:
+        mode_note = "dry-run" if dry else "staged"
+        print(f"[i] AGY_UNPATCHED_OFFICIAL=1 ({mode_note}): keeping official agy unmodified; verifying native session-id & G5", flush=True)
+        run([sys.executable, ROOT/"tools/agy_extra_patch.py", "--binary", staged, "--inspect-only"], log=stage/"patch.log")
+        verify_cli_contract_g2(staged)
+        check_media_strict_g5(staged, stage)
+        if not dry:
+            write_patch_state_marker(stage, staged, unpatched_official=True)
+            staged.chmod(0o555)
+        return
     flag = "--dry-run" if dry else "--in-place"
     run([sys.executable, ROOT/"third_party/agy-context-unlock/agy-patch.py", "--binary", staged, flag, "--acp-only", "--no-env-fix"] + ([] if dry else ["--no-backup"]), log=stage/"patch.log")
     run([sys.executable, ROOT/"tools/agy_extra_patch.py", "--binary", staged, flag], log=stage/"patch.log")
     if not dry:
         run([sys.executable, ROOT/"tools/agy_extra_patch.py", "--binary", staged, "--check"], log=stage/"patch.log")
+    verify_cli_contract_g2(staged)
     check_media_strict_g5(staged, stage)
+    if not dry:
+        write_patch_state_marker(stage, staged, unpatched_official=False)
     staged.chmod(0o555)
 
 
@@ -523,7 +575,7 @@ def backup_release():
     backup = ROOT/"backups"/("upgrade-"+dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+uuid.uuid4().hex[:6])
     backup.mkdir(parents=True, mode=0o700)
     present = []
-    for name in [*FILES.values(), "agy-acp-900k.manifest.json"]:
+    for name in [*FILES.values(), "agy-acp-900k.manifest.json", "patch-state.json"]:
         src = ROOT/"bin"/name
         if src.exists():
             shutil.copy2(src, backup/name)
@@ -535,11 +587,11 @@ def backup_release():
 def restore_release(backup):
     saved = json.loads((backup/"backup.json").read_text())["files"]
     for name, digest in saved.items():
-        if name not in [*FILES.values(), "agy-acp-900k.manifest.json"] or sha(backup/name) != digest:
+        if name not in [*FILES.values(), "agy-acp-900k.manifest.json", "patch-state.json"] or sha(backup/name) != digest:
             raise ValueError("rollback artifact verification failed")
     if not all(name in saved for name in FILES.values()):
         raise ValueError("incomplete rollback bundle")
-    for name in [*FILES.values(), "agy-acp-900k.manifest.json"]:
+    for name in [*FILES.values(), "agy-acp-900k.manifest.json", "patch-state.json"]:
         target = ROOT/"bin"/name
         if name in saved:
             atomic_copy(backup/name, target)
@@ -573,6 +625,8 @@ def install(stage, *, allow_blocked=False):
             if name == FILES["upstream"]:
                 (ROOT/"bin"/name).chmod(0o555)
         atomic_copy(stage/"manifest.json", ROOT/"bin/agy-acp-900k.manifest.json")
+        if (stage/"patch-state.json").exists():
+            atomic_copy(stage/"patch-state.json", ROOT/"bin/patch-state.json")
         run([ROOT/"scripts/gw.sh", "start", "go"], env=env, timeout=40)
         probe_metadata(18890)
         result = run_probe(18890, live=True)

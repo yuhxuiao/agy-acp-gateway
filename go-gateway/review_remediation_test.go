@@ -532,6 +532,8 @@ func TestReviewCacheMissClassification(t *testing.T) {
 // K1: relay interval default and back-off.
 func TestReviewToolRelayInterval(t *testing.T) {
 	t.Setenv("AGY_TOOL_RELAY_SEC", "")
+	initConfig()
+	t.Cleanup(initConfig)
 	if got := toolRelayInterval(0); got != 55*time.Second {
 		t.Fatalf("default %v", got)
 	}
@@ -542,6 +544,7 @@ func TestReviewToolRelayInterval(t *testing.T) {
 		t.Fatalf("30 min back-off %v", got)
 	}
 	t.Setenv("AGY_TOOL_RELAY_SEC", "5")
+	initConfig()
 	if got := toolRelayInterval(0); got != 15*time.Second {
 		t.Fatalf("clamp %v", got)
 	}

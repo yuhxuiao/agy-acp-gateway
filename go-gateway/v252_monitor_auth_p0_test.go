@@ -259,20 +259,22 @@ func TestV252_P05_StaleDashboardOkDoesNotClearFreshAuthLock(t *testing.T) {
 			t.Fatalf("expected healthy after fresh clear, got %+v", hv)
 		}
 
-		// 2. Fresh verification_required at T:
+		// 2. Fresh verification_required at T: persistent verify-required is NEVER auto-cleared by
+		// passive /usage freshness checks; only explicit ClearAccountCooldown or manual health_check clears it.
 		am.RecordAccountOutcome("u2", "gemini-4-neon", http.StatusServiceUnavailable, "verification_required", "", "VALIDATION_REQUIRED: Verify at "+verifyURL)
 		verAt := time.Now()
 		if am.ClearQuotaSyncAuthErrorIfFresh("u2", verAt.Add(-5*time.Minute)) {
 			t.Fatal("stale evidenceAt (T-5m) must NOT clear fresh verification_required")
 		}
+		if am.ClearQuotaSyncAuthErrorIfFresh("u2", verAt.Add(5*time.Second)) {
+			t.Fatal("passive fresh evidenceAt (T+5s) must NOT silently clear persistent verification_required")
+		}
 		if hv := am.BuildAccountHealthView(accU2, true, 0, time.Now()); hv.State != "verification_required" || !hv.VerificationRequired {
 			t.Fatalf("expected verification_required to remain active, got %+v", hv)
 		}
-		if !am.ClearQuotaSyncAuthErrorIfFresh("u2", verAt.Add(5*time.Second)) {
-			t.Fatal("fresh evidenceAt (T+5s) must clear verification_required")
-		}
+		am.ClearAccountCooldown("u2")
 		if hv := am.BuildAccountHealthView(accU2, true, 0, time.Now()); hv.State != "healthy" || hv.VerificationRequired {
-			t.Fatalf("expected healthy after fresh verification clear, got %+v", hv)
+			t.Fatalf("expected healthy after explicit ClearAccountCooldown, got %+v", hv)
 		}
 	})
 
@@ -369,44 +371,29 @@ func TestV252_P05_TransientURLlessVerificationGraceAndEscalation(t *testing.T) {
 		transientAuthReprobeMinGap = origGap
 	})
 
-	// 1. First strike of URL-less "Verification Required" -> 30s grace cooldown (NOT permanent brick!) + async reprobe.
+	// 1. First strike of URL-less "Verification Required" -> immediate hard verification_required (zero grace, zero reprobe)!
 	urlLessMsg := "PERMISSION_DENIED (code 403): VALIDATION_REQUIRED: Verification Required"
 	am.RecordAccountOutcome("u2", "gemini-4-neon", http.StatusServiceUnavailable, "verification_required", "", urlLessMsg)
 	now := time.Now()
 	hv1 := am.BuildAccountHealthView(accU2, true, 0, now)
-	if hv1.VerificationRequired || hv1.State == "verification_required" {
-		t.Fatalf("first URL-less Verification Required must enter 30s grace, NOT permanent verification_required: %+v", hv1)
-	}
-	if hv1.State != "auth_error" || hv1.CooldownSec <= 0 || hv1.CooldownSec > 60 {
-		t.Fatalf("expected ~30s grace cooldown on 1st URL-less Verification Required, got %+v", hv1)
+	if hv1.State != "verification_required" || !hv1.VerificationRequired {
+		t.Fatalf("first URL-less Verification Required must immediately enter hard verification_required (zero grace), got %+v", hv1)
 	}
 	select {
 	case gotID := <-reprobed:
-		if gotID != "u2" {
-			t.Fatalf("expected async reprobe for u2, got %q", gotID)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected async reprobe triggered on 1st URL-less Verification Required")
+		t.Fatalf("expected zero async reprobe on verification_required, got %q", gotID)
+	default:
 	}
-	// After 31s, grace expires automatically (no permanent brick even if dashboard is closed).
-	if blocked, bState, _, _ := am.isAccountHardBlocked("u2", now.Add(31*time.Second)); blocked {
-		t.Fatalf("expected 30s grace to expire automatically after 31s, got blocked=%v state=%q", blocked, bState)
+	if blocked, bState, _, _ := am.isAccountHardBlocked("u2", now.Add(31*time.Second)); !blocked || bState != "verification_required" {
+		t.Fatalf("expected verification_required hard block to persist without expiring, got blocked=%v state=%q", blocked, bState)
 	}
 
-	// 2. Second consecutive URL-less Verification Required escalates immediately to hard verification_required!
-	am.RecordAccountOutcome("u2", "gemini-4-neon", http.StatusServiceUnavailable, "verification_required", "", urlLessMsg)
-	hv2 := am.BuildAccountHealthView(accU2, true, 0, time.Now())
-	if hv2.State != "verification_required" || !hv2.VerificationRequired {
-		t.Fatalf("expected 2nd consecutive URL-less Verification Required to escalate to hard verification_required, got %+v", hv2)
-	}
-
-	// 3. First URL-less strike followed by failed /usage reprobe escalates immediately to hard verification_required!
+	// 2. Manual ClearAccountCooldown clears verification_required, and /usage VALIDATION_REQUIRED re-trips it.
 	am.ClearAccountCooldown("u2")
-	am.RecordAccountOutcome("u2", "gemini-4-neon", http.StatusServiceUnavailable, "verification_required", "", urlLessMsg)
 	am.RecordQuotaSyncOutcome("u2", urlLessMsg)
 	hvProbeFail := am.BuildAccountHealthView(accU2, true, 0, time.Now())
 	if hvProbeFail.State != "verification_required" || !hvProbeFail.VerificationRequired {
-		t.Fatalf("expected failed reprobe to escalate URL-less grace to hard verification_required, got %+v", hvProbeFail)
+		t.Fatalf("expected failed /usage probe to set hard verification_required, got %+v", hvProbeFail)
 	}
 
 	// 4. Explicit HTTPS Google verification URL -> immediate hard verification_required on 1st strike (zero grace)!

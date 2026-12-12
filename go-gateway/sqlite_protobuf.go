@@ -350,6 +350,24 @@ func (s *AcpProjectSession) readMaxSessionAllStepIdx(sessionID string) int {
 	return idx
 }
 
+func ReadLatestCheckpointStepIdxAfter(sessionID string, afterIdx int) (int, bool) {
+	return gwstore.ReadLatestCheckpointStepIdxAfter(ConversationsDir(), sessionID, afterIdx)
+}
+
+func (s *AcpProjectSession) readLatestCheckpointStepIdxAfter(sessionID string, afterIdx int) (int, bool) {
+	if s != nil && sessionID != "" {
+		if db, rel := s.borrowReadOnlySessionDB(sessionID); db != nil {
+			cpIdx, ok := gwstore.QueryLatestCheckpointStepIdxDB(db, afterIdx)
+			rel()
+			if ok {
+				return cpIdx, true
+			}
+			s.invalidateReadOnlySessionDB(sessionID)
+		}
+	}
+	return ReadLatestCheckpointStepIdxAfter(sessionID, afterIdx)
+}
+
 func ReadSessionErrorStepsAfter(sessionID string, afterIdx int) (steps []ParsedErrorStep, maxIdx int, ok bool) {
 	return gwstore.ReadSessionErrorStepsAfter(ConversationsDir(), sessionID, afterIdx)
 }

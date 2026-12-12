@@ -628,6 +628,8 @@ func TestReviewRemediation_ThinkFlush_HydratedSeed_BisectWithEncodedPath(t *test
 
 	// 3. Review Finding #3: WAF auto-bisect probes must run Codec.EncodeOutboundText so a sentence with a
 	// reversibly-encoded vendor path does NOT false-trigger 429 during bisect probes!
+	origBisect := WafAutoBisectEnabled
+	WafAutoBisectEnabled = true
 	origRulesFile := WafRewriteRulesFile
 	tmpRules := filepath.Join(t.TempDir(), "waf_rules_encoded_path.json")
 	WafRewriteRulesFile = tmpRules
@@ -639,6 +641,7 @@ func TestReviewRemediation_ThinkFlush_HydratedSeed_BisectWithEncodedPath(t *test
 	wafCooldownUntil = time.Time{}
 	wafCooldownMu.Unlock()
 	defer func() {
+		WafAutoBisectEnabled = origBisect
 		WafRewriteRulesFile = origRulesFile
 		globalWafRules.mu.Lock()
 		globalWafRules.path = ""

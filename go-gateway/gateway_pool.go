@@ -4647,7 +4647,12 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 	ctx, onDelta, finishDeltaGuard = guardDeltaCallback(ctx, onDelta)
 	defer finishDeltaGuard()
 	rawSys := rawSystemText(body["system"])
-	sysText := PruneClientSystemPrompt(rawSys)
+	var sysText string
+	if CleanroomExemptPi && DetectClientIdentity(r, body, "", rawSys, rawSys, body["tools"]).ID == "pi" {
+		sysText = rawSys
+	} else {
+		sysText = PruneClientSystemPrompt(rawSys)
+	}
 	cwd := extractCwdFromSystem(sysText, messages)
 	var toolsCatalog []ToolDef
 	var toolFp string
@@ -4839,6 +4844,9 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 	firstUserFp := computeFirstUserFingerprint(messages)
 	baseKey := deriveConversationKeyWithFirstFp(r, body, sysText, toolsCatalog, messages, firstUserFp)
 	clientIdent := DetectClientIdentity(r, body, baseKey, rawSys, sysText, body["tools"])
+	if CleanroomExemptPi && clientIdent.ID == "pi" {
+		sysText = rawSys
+	}
 	turnDir := extractTurnPromptDirectiveWithCatalog(body, toolsCatalog)
 	ctx = withTurnDirective(ctx, turnDir)
 	ctx = withFirstUserFingerprint(ctx, firstUserFp)
@@ -5398,8 +5406,14 @@ func (gs *GatewayServer) GetStats() map[string]any {
 	gomem := snap.GoMemLimit
 
 	tosTripped, tosReason := IsTosTripped()
+	poolHalt := CurrentPoolHaltState()
+	autoCheckpointDesc := "disabled (patched binary, delegated to host client)"
+	if snap.UnpatchedOfficial {
+		autoCheckpointDesc = "native (step_type=23 observed, client usage calibrated)"
+	}
+	cfgWarnings := CheckBinaryConfigAlignment(snap)
 
-	return map[string]any{
+	stats := map[string]any{
 		"activeProjects":            len(projects),
 		"liveWorkers":               liveWorkers,
 		"hibernatedSessionsCount":   hibernatedCount,
@@ -5421,15 +5435,19 @@ func (gs *GatewayServer) GetStats() map[string]any {
 		"softDetachExpired":         softDetachExpiredTotal.Load(),
 		"softDetachSuperseded":      softDetachSupersededTotal.Load(),
 		"binary":                    PatchedAgyBin,
+		"unpatchedOfficial":         snap.UnpatchedOfficial,
 		"engine":                    "Go Native Single-Binary Gateway",
 		"contextWindowMax":          ModelOrDefault(DefaultModelID).ContextWindow,
-		"internalAutoCheckpoint":    "disabled (delegated to host Claude Code)",
+		"internalAutoCheckpoint":    autoCheckpointDesc,
 		"defaultModel":              DefaultModelID,
 		"models":                    AgyModels,
 		"gogc":                      gogc,
 		"gomemlimit":                gomem,
 		"tosTripped":                tosTripped,
 		"tosTrippedReason":          tosReason,
+		"poolHalted":                poolHalt.Halted,
+		"poolHaltReason":            poolHalt.Reason,
+		"poolHalt":                  poolHalt,
 		"argonDegradationDetected":  argonDegradationDetectedTotal.Load(),
 		"argonDegradationRecovered": argonDegradationRecoveredTotal.Load(),
 		"wafAutoBisectHealed":       WafBisectHealedTotal.Load(),
@@ -5438,6 +5456,69 @@ func (gs *GatewayServer) GetStats() map[string]any {
 		"tmpLogFile":                TmpLogFile,
 		"projects":                  projects,
 	}
+	if len(cfgWarnings) > 0 {
+		stats["configWarnings"] = cfgWarnings
+	}
+	return stats
+}
+
+// CheckBinaryConfigAlignment verifies that AGY_UNPATCHED_OFFICIAL, context/transcript/single-step
+// caps, and any staged patch-state.json alongside PatchedAgyBin are mutually consistent so operators
+// immediately catch stale .env overrides or binary drift on startup or /health.
+func CheckBinaryConfigAlignment(snap *gwcfg.Snapshot) []string {
+	if snap == nil {
+		return nil
+	}
+	var warnings []string
+	if binPath := strings.TrimSpace(snap.PatchedAgyBin); binPath != "" {
+		patchStatePath := filepath.Join(filepath.Dir(binPath), "patch-state.json")
+		if raw, err := os.ReadFile(patchStatePath); err == nil {
+			var ps struct {
+				UnpatchedOfficial *bool  `json:"unpatchedOfficial"`
+				Version           string `json:"version"`
+			}
+			if json.Unmarshal(raw, &ps) == nil && ps.UnpatchedOfficial != nil {
+				if *ps.UnpatchedOfficial != snap.UnpatchedOfficial {
+					warnings = append(warnings, fmt.Sprintf(
+						"binary patch-state.json (%s, version=%s) reports unpatchedOfficial=%v but AGY_UNPATCHED_OFFICIAL=%v",
+						patchStatePath, ps.Version, *ps.UnpatchedOfficial, snap.UnpatchedOfficial,
+					))
+				}
+			}
+		}
+	}
+	if snap.UnpatchedOfficial {
+		if snap.ContextGemini > 512000 {
+			warnings = append(warnings, fmt.Sprintf("AGY_UNPATCHED_OFFICIAL=true but AGY_CONTEXT_GEMINI=%d exceeds official 512000 cap", snap.ContextGemini))
+		}
+		if snap.ContextClaude > 256000 {
+			warnings = append(warnings, fmt.Sprintf("AGY_UNPATCHED_OFFICIAL=true but AGY_CONTEXT_CLAUDE=%d exceeds official 256000 cap", snap.ContextClaude))
+		}
+		if snap.TranscriptCharsGemini > 200000 {
+			warnings = append(warnings, fmt.Sprintf("AGY_UNPATCHED_OFFICIAL=true but AGY_TRANSCRIPT_CHARS_GEMINI=%d exceeds official single-step ceiling (~192KB)", snap.TranscriptCharsGemini))
+		}
+		if snap.TranscriptCharsClaude > 200000 {
+			warnings = append(warnings, fmt.Sprintf("AGY_UNPATCHED_OFFICIAL=true but AGY_TRANSCRIPT_CHARS_CLAUDE=%d exceeds official single-step ceiling (~192KB)", snap.TranscriptCharsClaude))
+		}
+		if snap.SingleStepMaxChars > 200000 {
+			warnings = append(warnings, fmt.Sprintf("AGY_UNPATCHED_OFFICIAL=true but AGY_SINGLE_STEP_MAX_CHARS=%d exceeds official 64K-token (~192KB) step cap", snap.SingleStepMaxChars))
+		}
+	}
+	if snap.SingleStepMaxChars > 0 {
+		if snap.TranscriptCharsGemini > snap.SingleStepMaxChars {
+			warnings = append(warnings, fmt.Sprintf("AGY_TRANSCRIPT_CHARS_GEMINI=%d exceeds AGY_SINGLE_STEP_MAX_CHARS=%d", snap.TranscriptCharsGemini, snap.SingleStepMaxChars))
+		}
+		if snap.TranscriptCharsClaude > snap.SingleStepMaxChars {
+			warnings = append(warnings, fmt.Sprintf("AGY_TRANSCRIPT_CHARS_CLAUDE=%d exceeds AGY_SINGLE_STEP_MAX_CHARS=%d", snap.TranscriptCharsClaude, snap.SingleStepMaxChars))
+		}
+	}
+	if snap.ForbiddenDisableSafetyFilterSet {
+		warnings = append(warnings, "[CRITICAL] AGY_CLI_DISABLE_SAFETY_FILTERING is forbidden and stripped from agy subprocesses; remove it from environment")
+	}
+	if snap.ForbiddenVersionOverrideSet {
+		warnings = append(warnings, "[CRITICAL] AGY_CLI_VERSION_OVERRIDE is forbidden and stripped from agy subprocesses; remove it from environment")
+	}
+	return warnings
 }
 
 func (gs *GatewayServer) CollectDashboardTelemetry(gwSids map[string]bool) ([]map[string]any, []map[string]any) {

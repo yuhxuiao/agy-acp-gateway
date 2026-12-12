@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	gwcfg "agy-acp-gateway-go/internal/config"
 	"agy-acp-gateway-go/internal/protocol"
 	"agy-acp-gateway-go/internal/session"
 )
@@ -361,6 +362,21 @@ func (s *AcpProjectSession) logTurnStatsWithReason(mode, rolloverReason string, 
 	}
 
 	now := time.Now().UTC()
+	s.mu.Lock()
+	cpSid := s.SessionID
+	prevCpIdx := s.LastSeenCheckpointStepIdx
+	if prevCpIdx < -1 {
+		prevCpIdx = -1
+	}
+	s.mu.Unlock()
+	nativeCheckpointed := false
+	cpStepIdx := -1
+	if cpSid != "" {
+		if idx, cpOK := s.readLatestCheckpointStepIdxAfter(cpSid, prevCpIdx); cpOK && idx > prevCpIdx {
+			nativeCheckpointed = true
+			cpStepIdx = idx
+		}
+	}
 	servedModel := ""
 	actualTier := ""
 	if res.Usage != nil {
@@ -368,6 +384,10 @@ func (s *AcpProjectSession) logTurnStatsWithReason(mode, rolloverReason string, 
 		actualTier = res.Usage.ActualTier
 	}
 	s.mu.Lock()
+	if nativeCheckpointed && cpStepIdx > s.LastSeenCheckpointStepIdx {
+		s.LastSeenCheckpointStepIdx = cpStepIdx
+		s.NativeCheckpointCount++
+	}
 	turnTier := s.ThoughtLevel
 	if actualTier != "" {
 		turnTier = actualTier
@@ -395,6 +415,9 @@ func (s *AcpProjectSession) logTurnStatsWithReason(mode, rolloverReason string, 
 		turnStartAt = now.Add(-time.Duration(elapsedMs) * time.Millisecond)
 	}
 	cacheMiss := classifyCacheMissWithReason(mode, rolloverReason, res.Usage, prev, s.ModelID, turnStartAt)
+	if nativeCheckpointed && cacheMiss != "" && cacheMiss != "cold_start" && cacheMiss != "model_switch" && !strings.HasPrefix(cacheMiss, "rollover") {
+		cacheMiss = "native_checkpoint"
+	}
 	tierSwitched := mode == "resumed_delta" && prev != nil && prev.ThoughtLevel != "" && turnTier != "" && prev.ThoughtLevel != turnTier
 	var emitBurnWarn string
 	var burnStreak int
@@ -415,7 +438,7 @@ func (s *AcpProjectSession) logTurnStatsWithReason(mode, rolloverReason string, 
 		}
 		if ctxTok > 0 {
 			switch {
-			case tierSwitched || cacheMiss == "" || ctxTok < CacheWarnMinTokens || cacheMiss == "cold_start" || cacheMiss == "model_switch" || strings.HasPrefix(cacheMiss, "rollover"):
+			case tierSwitched || cacheMiss == "" || ctxTok < CacheWarnMinTokens || cacheMiss == "cold_start" || cacheMiss == "model_switch" || cacheMiss == "native_checkpoint" || strings.HasPrefix(cacheMiss, "rollover"):
 				s.resetCacheBurnLocked()
 			case cacheMiss == "zero":
 				s.ZeroCacheStreak++
@@ -451,7 +474,7 @@ func (s *AcpProjectSession) logTurnStatsWithReason(mode, rolloverReason string, 
 						emitCacheDegradeCooldownSec = int(fbCooldown.Seconds())
 						burnCtx = ctxTok
 					}
-				} else if tierSwitched || cacheMiss == "" || cacheMiss == "cold_start" || cacheMiss == "model_switch" || strings.HasPrefix(cacheMiss, "rollover") {
+				} else if tierSwitched || cacheMiss == "" || cacheMiss == "cold_start" || cacheMiss == "model_switch" || cacheMiss == "native_checkpoint" || strings.HasPrefix(cacheMiss, "rollover") {
 					s.highTierZeroCacheStreak = 0
 				}
 			} else {
@@ -473,6 +496,15 @@ func (s *AcpProjectSession) logTurnStatsWithReason(mode, rolloverReason string, 
 	}
 	if res.Usage != nil && s.LastCacheWarning != "" {
 		res.Usage.CacheWarning = s.LastCacheWarning
+	}
+	// V1: When upstream native checkpointing or truncated rollover compresses upstream
+	// context below the client's real history size, lift client-facing cache_read_input_tokens
+	// up to max(upstreamCtx, estimatedClientHistoryTokens) so Claude Code keeps its own
+	// auto-/compact rhythm instead of letting local messages[] grow unbounded.
+	if gwcfg.Current().CalibrateClientUsage && res.Usage != nil &&
+		(s.NativeCheckpointCount > 0 || s.HistoryTruncatedOnRollover) &&
+		s.LastEstimatedClientTokens > res.Usage.ContextTotal() {
+		res.Usage.ClientContextFloorTokens = s.LastEstimatedClientTokens
 	}
 	relays := s.relaysThisTurn
 	s.relaysThisTurn = 0
@@ -518,6 +550,14 @@ func (s *AcpProjectSession) logTurnStatsWithReason(mode, rolloverReason string, 
 	turnClient, turnProto := s.ClientLabel, s.Protocol
 	s.promotePendingTierIfIdleLocked()
 	s.mu.Unlock()
+	if nativeCheckpointed {
+		LogEvent("NATIVE_CHECKPOINT_DETECTED", "Observed upstream step_type=23 checkpoint; retaining live session and calibrating client usage", map[string]any{
+			"convKey":       s.ConvKey,
+			"sessionId":     sid,
+			"checkpointIdx": cpStepIdx,
+			"cacheMiss":     cacheMiss,
+		})
+	}
 	if emitCacheDegradeTo != "" {
 		LogEvent("HIGH_TIER_CACHE_DEGRADE_FALLBACK", "Armed in-place lower-tier fallback after consecutive carbon zero-cache misses", map[string]any{
 			"convKey":       s.ConvKey,
@@ -2462,15 +2502,22 @@ func isRetryableAcpRpcError(err error) bool {
 	if !isRpc {
 		return false
 	}
+	low := strings.ToLower(msg)
+	// C5: Never blindly retry 429 rate-limit / quota / 529 overloaded RPCs inside the session;
+	// let outer pool routing or the caller handle Retry-After backoff without multiplicative amplification.
+	if code == http.StatusTooManyRequests || code == 529 ||
+		strings.Contains(low, "429") || strings.Contains(low, "529") ||
+		strings.Contains(low, "rate limit") || strings.Contains(low, "rate_limit") ||
+		strings.Contains(low, "resource_exhausted") || strings.Contains(low, "too many requests") ||
+		strings.Contains(low, "model_capacity_exhausted") || strings.Contains(low, "no capacity available") ||
+		strings.Contains(low, "overloaded") {
+		return false
+	}
 	switch code {
-	case -32603, 429, 500, 502, 503, 504, 529:
+	case -32603, 500, 502, 503, 504:
 		return true
 	}
-	low := strings.ToLower(msg)
-	return strings.Contains(low, "-32603") || strings.Contains(low, "429") ||
-		strings.Contains(low, "503") || strings.Contains(low, "529") ||
-		strings.Contains(low, "model_capacity_exhausted") || strings.Contains(low, "overloaded") ||
-		strings.Contains(low, "no capacity available")
+	return strings.Contains(low, "-32603") || strings.Contains(low, "503")
 }
 
 func isTransientWarmRpcError(err error) bool {
@@ -2479,6 +2526,17 @@ func isTransientWarmRpcError(err error) bool {
 	}
 	if isRetryableAcpRpcError(err) {
 		return true
+	}
+	if code, msg, isRpc := parseAcpRPCError(err); isRpc {
+		if code == http.StatusTooManyRequests || code == 529 {
+			return true
+		}
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "429") || strings.Contains(low, "529") ||
+			strings.Contains(low, "model_capacity_exhausted") || strings.Contains(low, "overloaded") ||
+			strings.Contains(low, "no capacity available") || strings.Contains(low, "resource_exhausted") {
+			return true
+		}
 	}
 	var se *SoftError
 	if errors.As(err, &se) && se != nil {
@@ -3223,16 +3281,39 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 		txt := strings.Join(turn.textChunks, "")
 		thk := strings.Join(turn.thoughtChks, "")
 		tcalls := turn.toolCalls
-		effectiveNotice := formatTerminalNoticeWithDetail(turn.noticeText, turn.effectiveTerminalDetailLocked())
+		noticeBase := turn.noticeText
+		hardDet := turn.dbTerminalHardDetail
+		hasRealOutput := len(tcalls) > 0 || strings.TrimSpace(txt) != ""
+		if hardDet == "" && turn.dbHiddenHardDetail != "" && (!hasRealOutput || turn.noticeFailed) {
+			// R4: Only escalate hidden (!ShouldShowUser) retry ToS/Verify rows when the turn
+			// failed or produced no real output; recovered hidden retries must not kill valid turns.
+			hardDet = turn.dbHiddenHardDetail
+		}
+		if noticeBase == "" && hardDet != "" {
+			noticeBase = agyNoticeTerminated
+		}
+		effectiveNotice := formatTerminalNoticeWithDetail(noticeBase, turn.effectiveTerminalDetailLocked())
+		if hardDet != "" && !strings.Contains(effectiveNotice, hardDet) {
+			effectiveNotice = appendTerminalDetail(effectiveNotice, hardDet)
+		}
 		if effectiveNotice != "" {
 			LogEvent("AGY_NOTICE_FILTERED", "Withheld agy terminal notice from client stream", map[string]any{
 				"convKey": s.ConvKey, "notice": effectiveNotice, "replyChars": len(txt),
 			})
 		}
+		hardToS := IsTosViolationError(effectiveNotice)
+		hardErr := hardToS || isVerificationRequiredMessage(effectiveNotice)
+		if hardToS {
+			TripTosCircuitBreaker(effectiveNotice)
+		}
 		failedNotice := ""
-		if turn.noticeFailed && len(tcalls) == 0 && strings.TrimSpace(txt) != "" {
-			// agy failed after part of the reply was already produced (R5): report a failure
+		if (turn.noticeFailed && len(tcalls) == 0 && strings.TrimSpace(txt) != "") ||
+			(hardErr && (len(tcalls) > 0 || strings.TrimSpace(txt) != "")) {
+			// agy failed after part of the reply or tool calls were already produced: report a failure
 			failedNotice = effectiveNotice
+		}
+		if hardErr && len(tcalls) > 0 {
+			tcalls = nil
 		}
 		txt = noticeOnlyText(txt, effectiveNotice, len(tcalls))
 		if s.Codec != nil {
@@ -4219,6 +4300,35 @@ func triggerPendingAgentModeDrain(s *AcpProjectSession) {
 	}()
 }
 
+func estimateClientMessagesTokens(sysText string, messages []map[string]any, toolsCatalog []ToolDef) int {
+	charCount := len(sysText)
+	for _, m := range messages {
+		charCount += len(formatSingleMessageText(m)) + 16
+	}
+	for _, td := range toolsCatalog {
+		charCount += len(td.Name) + len(td.Description) + 64
+	}
+	imgCnt := 0
+	for _, m := range messages {
+		cnt, _ := countMessageImagesAndBytes(m)
+		imgCnt += cnt
+	}
+	mediaCnt, _ := countMediaRelayBlocks(messages)
+	est := int(math.Ceil(float64(charCount)/4.0)) + imgCnt*1600 + mediaCnt*1600
+	if est < 1 {
+		est = 1
+	}
+	return est
+}
+
+func estimateRolloverPlainChars(messages []map[string]any) int {
+	total := 0
+	for _, m := range messages {
+		total += len(formatSingleMessageText(m)) + 24
+	}
+	return total
+}
+
 func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]any, toolsCatalog []ToolDef, thoughtLevel string, onDelta func(DeltaChunk), sel *ModelSelection) (TurnResult, error) {
 	if err := circuitError(); err != nil {
 		return TurnResult{}, err
@@ -4247,6 +4357,9 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	initMsgCnt := s.MessageCount
 	initSys := s.SystemText
 	initModel := s.ModelID
+	isCCClient := strings.EqualFold(strings.TrimSpace(s.ClientID), "claude-code") ||
+		strings.EqualFold(strings.TrimSpace(s.ClientID), "claude_code") ||
+		strings.Contains(strings.ToLower(s.ClientLabel), "claude")
 	codec := s.Codec
 	var initTools []ToolDef
 	var initToolsFp string
@@ -4260,6 +4373,15 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 			initTools = append([]ToolDef(nil), s.InitialToolsCatalog...)
 		}
 	}
+	var v1CalibrationActive bool
+	v1CalibrationActive = s.NativeCheckpointCount > 0 || s.HistoryTruncatedOnRollover
+	s.mu.Unlock()
+	estClientTok := 0
+	if v1CalibrationActive && gwcfg.Current().CalibrateClientUsage {
+		estClientTok = estimateClientMessagesTokens(initSys, messages, toolsCatalog)
+	}
+	s.mu.Lock()
+	s.LastEstimatedClientTokens = estClientTok
 	s.mu.Unlock()
 	if requestFingerprintFromContext(ctx) == "" && !hasLazyRequestFingerprint(ctx) {
 		fpModel := initModel
@@ -4688,7 +4810,7 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 					if compMergedTail {
 						rawPromptBlocks = []map[string]any{{"type": "text", "text": compMergedTailText}}
 					} else {
-						rawPromptBlocks, mmErr = resolveAndBuildPromptBlocks(ctx, GlobalImageFetcher, messages[unseenStart:], false, messages, curModelInfo.TranscriptChars, curModelInfo)
+						rawPromptBlocks, mmErr = resolveAndBuildPromptBlocks(withClaudeCodePromptContext(ctx, isCCClient), GlobalImageFetcher, messages[unseenStart:], false, messages, curModelInfo.TranscriptChars, curModelInfo)
 						if mmErr != nil {
 							return TurnResult{}, mmErr
 						}
@@ -4942,7 +5064,15 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 				transcriptCap = imageHandoffHistoryBytes
 			}
 		}
+		var rollMeta rolloverBuildMeta
+		buildCtx = withRolloverBuildMeta(buildCtx, &rollMeta)
+		buildCtx = withClaudeCodePromptContext(buildCtx, isCCClient)
 		blocks, err := resolveAndBuildPromptBlocks(buildCtx, GlobalImageFetcher, unseen, rollover, messages, transcriptCap, model)
+		if err == nil && rollover {
+			s.mu.Lock()
+			s.HistoryTruncatedOnRollover = rollMeta.Truncated
+			s.mu.Unlock()
+		}
 		if err == nil && imageHandoff {
 			blocks = labelParkedToolImages(blocks)
 		}
@@ -5100,6 +5230,20 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		isRollover = true
 		if rolloverReason == "" {
 			rolloverReason = "rollover"
+		}
+	}
+	// Optional V2 (default OFF): high-threshold lossless rollover after >=2 native checkpoints
+	// only at a clean user turn boundary with zero parked calls when full history fits losslessly.
+	if !isRollover && hasExistingSession && gwcfg.Current().CheckpointLosslessRollover &&
+		s.NativeCheckpointCount >= 2 && len(s.ParkedCalls) == 0 && s.lastTurnAssistant &&
+		len(messages) > 0 && !messageHasToolResult(messages[len(messages)-1]) {
+		losslessLimit := SingleStepMaxChars - rolloverWrapperReserve
+		if losslessLimit <= 0 || estimateRolloverPlainChars(messages) <= losslessLimit {
+			isRollover = true
+			strippedHibernatedAsst = false
+			if rolloverReason == "" {
+				rolloverReason = "rollover_native_checkpoint_lossless"
+			}
 		}
 	}
 	oldSid := s.SessionID
@@ -5543,7 +5687,11 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		if healed, _ := runWafAutoBisectAndPersist(ctx, s.ConvKey, curSys, rawPromptBlocks); healed {
 			s.mu.Lock()
 			if s.RawSystemText != "" {
-				s.SystemText = PruneClientSystemPrompt(s.RawSystemText)
+				if CleanroomExemptPi && s.ClientID == "pi" {
+					s.SystemText = s.RawSystemText
+				} else {
+					s.SystemText = PruneClientSystemPrompt(s.RawSystemText)
+				}
 			} else {
 				s.SystemText = ApplyDynamicWafRules(s.SystemText)
 			}

@@ -354,8 +354,8 @@ func TestBuildPromptBlocksAndTruncation(t *testing.T) {
 	}
 	res, _ := blocks[0]["resource"].(map[string]any)
 	txt, _ := res["text"].(string)
-	if !strings.Contains(txt, "trimmed to stay within the model context window") {
-		t.Fatalf("expected truncation marker in transcript")
+	if !strings.Contains(txt, "[context:history-trimmed omitted_chars=") && !strings.Contains(txt, "[context:head-truncated]") {
+		t.Fatalf("expected truncation marker in transcript, got %q", txt)
 	}
 	if strings.Contains(txt, "Agent execution terminated") {
 		t.Fatalf("failed error turn should have been filtered from rollover transcript")

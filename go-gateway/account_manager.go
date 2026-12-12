@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -510,8 +511,17 @@ type AccountManager struct {
 	swrrStates             map[string]map[string]*swrrEntry
 	healthMu               sync.RWMutex
 	healthStates           map[string]*accountHealthRuntime
+	verifyHits24h          map[string]time.Time
+	poolHalted             bool
+	poolHaltTrigger        string
+	poolHaltReason         string
+	poolHaltAccountID      string
+	poolHaltAt             time.Time
+	poolLastResumedAt      time.Time
 	inflightMap            sync.Map
 	imageGenInflightMap    sync.Map
+	accountSemMu           sync.Mutex
+	accountSems            map[string]*accountInflightQueue
 	tokCacheMu             sync.RWMutex
 	tokCache               map[string]tokenCacheEntry
 	warmupMu               sync.Mutex
@@ -627,6 +637,7 @@ func NewAccountManager() *AccountManager {
 		rrCounters:       make(map[string]uint64),
 		swrrStates:       make(map[string]map[string]*swrrEntry),
 		healthStates:     make(map[string]*accountHealthRuntime),
+		verifyHits24h:    make(map[string]time.Time),
 		tokCache:         make(map[string]tokenCacheEntry),
 		warmupAttempt:    make(map[string]time.Time),
 		admitLeases:      make(map[string]globalSpawnLease),
@@ -840,7 +851,7 @@ func (am *AccountManager) getPrimaryGateway() *GatewayServer {
 const (
 	estWorkerRssMB            = 260
 	estChildGatewayRssMB      = 120
-	maxParallelChildBoot      = 4
+	maxParallelChildBoot      = 1
 	cgroupV1UnlimitedBytes    = int64(1) << 50 // ~1 PiB sentinel used by cgroup v1 when unlimited
 	cgroupMaxPlausibleMemGiB  = int64(1) << 20 // 1M GiB sanity guard
 	globalMemGovernorInterval = 5 * time.Second
@@ -2858,6 +2869,7 @@ func (am *AccountManager) Init() {
 	if !isChildAccountWorker() {
 		SetRuntimeAgentModeOverride(routingSnap.AcpAgentMode)
 	}
+	am.restorePersistedAccountMarkers(accountsCopy)
 
 	if !testing.Testing() && stateDir != "" {
 		LoadMonitorStateFromDir(stateDir)
@@ -2892,6 +2904,9 @@ func (am *AccountManager) Init() {
 		var toStart []string
 		for _, acc := range accs {
 			if !acc.Primary && acc.Enabled && am.HasOAuthToken(acc.ID) {
+				if blocked, _, _, _ := am.isAccountHardBlocked(acc.ID, time.Now()); blocked {
+					continue
+				}
 				toStart = append(toStart, acc.ID)
 			}
 		}
@@ -2900,7 +2915,10 @@ func (am *AccountManager) Init() {
 		}
 		sem := make(chan struct{}, maxParallelChildBoot)
 		var wg sync.WaitGroup
-		for _, accID := range toStart {
+		for idx, accID := range toStart {
+			if idx > 0 && !testing.Testing() {
+				time.Sleep(time.Duration(500+rand.Intn(1501)) * time.Millisecond)
+			}
 			wg.Add(1)
 			sem <- struct{}{}
 			go func(id string) {
@@ -3344,7 +3362,7 @@ func (am *AccountManager) ResolveAccountProxy(acc AccountProfile) string {
 			}
 		}
 		if resinTok == "" {
-			if err := validateCustomProxyURL(acc.CustomProxy); err == nil {
+			if strings.TrimSpace(acc.CustomProxy) != "" && validateCustomProxyURL(acc.CustomProxy) == nil {
 				return strings.TrimSpace(acc.CustomProxy)
 			}
 			return ""
@@ -3379,9 +3397,104 @@ func (am *AccountManager) ResolveAccountProxyChecked(acc AccountProfile) (string
 		}
 		resolved := am.ResolveAccountProxy(acc)
 		if resolved == "" {
-			return "", fmt.Errorf("账号 %q 配置了代理预设 %q，但未配置 AGY_RESIN_PROXY_TOKEN 或备用自定义代理（已拒绝静默直连）", acc.ID, preset)
+			return "", fmt.Errorf("账号 %q 配置了代理预设 %q，但未配置 AGY_RESIN_PROXY_TOKEN 或有效自定义代理（已拒绝静默直连）", acc.ID, preset)
 		}
 		return resolved, nil
+	}
+}
+
+type accountInflightQueue struct {
+	mu      sync.Mutex
+	cur     int
+	waiters []chan struct{}
+}
+
+func (am *AccountManager) effectivePerAccountMaxInflight() int {
+	if am == nil || isChildAccountWorker() {
+		return 0
+	}
+	if snap := gwcfg.Current(); snap != nil && snap.PerAccountMaxInflight > 0 {
+		return snap.PerAccountMaxInflight
+	}
+	return 0
+}
+
+// acquireAccountInFlightSlot enforces per-account in-flight concurrency shaping when
+// AGY_PER_ACCOUNT_MAX_INFLIGHT > 0 in multi-account pools, queuing excess requests on the
+// chosen account while respecting ctx.Done() instead of scattering burst traffic across accounts.
+func (am *AccountManager) acquireAccountInFlightSlot(ctx context.Context, accountID string) (func(), error) {
+	if am == nil || accountID == "" {
+		return func() {}, nil
+	}
+	limit := am.effectivePerAccountMaxInflight()
+	if limit <= 0 || am.isSinglePrimaryOnly() {
+		return am.AcquireAccountInFlight(accountID), nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	am.accountSemMu.Lock()
+	if am.accountSems == nil {
+		am.accountSems = make(map[string]*accountInflightQueue)
+	}
+	q := am.accountSems[accountID]
+	if q == nil {
+		q = &accountInflightQueue{}
+		am.accountSems[accountID] = q
+	}
+	am.accountSemMu.Unlock()
+
+	for {
+		q.mu.Lock()
+		if q.cur < limit {
+			q.cur++
+			q.mu.Unlock()
+			flightRel := am.AcquireAccountInFlight(accountID)
+			var once sync.Once
+			return func() {
+				once.Do(func() {
+					flightRel()
+					q.mu.Lock()
+					if q.cur > 0 {
+						q.cur--
+					}
+					var nextCh chan struct{}
+					if len(q.waiters) > 0 {
+						nextCh = q.waiters[0]
+						copy(q.waiters, q.waiters[1:])
+						q.waiters[len(q.waiters)-1] = nil
+						q.waiters = q.waiters[:len(q.waiters)-1]
+					}
+					q.mu.Unlock()
+					if nextCh != nil {
+						close(nextCh)
+					}
+				})
+			}, nil
+		}
+		if ctx.Err() != nil {
+			q.mu.Unlock()
+			return nil, ctx.Err()
+		}
+		ch := make(chan struct{})
+		q.waiters = append(q.waiters, ch)
+		q.mu.Unlock()
+
+		select {
+		case <-ctx.Done():
+			q.mu.Lock()
+			for i, w := range q.waiters {
+				if w == ch {
+					copy(q.waiters[i:], q.waiters[i+1:])
+					q.waiters[len(q.waiters)-1] = nil
+					q.waiters = q.waiters[:len(q.waiters)-1]
+					break
+				}
+			}
+			q.mu.Unlock()
+			return nil, ctx.Err()
+		case <-ch:
+		}
 	}
 }
 
@@ -3537,6 +3650,8 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 			strings.HasPrefix(kv, "AGY_ACCOUNT_PLAN_TIER_OVERRIDE="),
 			strings.HasPrefix(kv, "AGY_IGNORE_BURN_ANOMALY="),
 			strings.HasPrefix(kv, "AGY_ACP_AGENT_MODE="),
+			strings.HasPrefix(kv, "AGY_CLI_DISABLE_SAFETY_FILTERING="),
+			strings.HasPrefix(kv, "AGY_CLI_VERSION_OVERRIDE="),
 			strings.HasPrefix(kv, "AGY_AUX_CLI_LOCK_FILE="):
 			continue
 		}
@@ -4773,6 +4888,16 @@ func (am *AccountManager) ResolveTargetAccountEx(r *http.Request, canonicalModel
 	am.ensureInitialized()
 	now := time.Now()
 
+	if halt := am.GetPoolHaltState(); halt.Halted {
+		return RoutePickResult{
+			RouteMode:     "pool-halted",
+			ReleaseFlight: noop,
+			CommitSticky:  noop,
+			DenyErr:       fmt.Errorf("Gateway pool halted by safety circuit breaker (confirm upstream status and POST /api/pool/resume to resume): %s", halt.Reason),
+			StatusCode:    http.StatusServiceUnavailable,
+		}
+	}
+
 	// 1. Explicit header or bound account key -> strict single-account routing + strict allowlist
 	if expAcc, mode, isExplicit, invErr := am.ResolveExplicitAccount(r); isExplicit {
 		if invErr != nil {
@@ -4800,7 +4925,7 @@ func (am *AccountManager) ResolveTargetAccountEx(r *http.Request, canonicalModel
 				StatusCode: http.StatusForbidden,
 			}
 		}
-		if blocked, bState, reason, rSec := am.isAccountHardBlocked(expAcc.ID, now); blocked && (bState == "tos_tripped" || !am.isSinglePrimaryOnly()) {
+		if blocked, bState, reason, rSec := am.isAccountHardBlocked(expAcc.ID, now); blocked && (bState == "tos_tripped" || bState == "verification_required" || !am.isSinglePrimaryOnly()) {
 			return RoutePickResult{
 				Account: expAcc, RouteMode: mode, IsExplicit: true, ReleaseFlight: noop, CommitSticky: noop,
 				DenyErr:       fmt.Errorf("Account %q is temporarily unavailable: %s", expAcc.ID, reason),
@@ -4962,7 +5087,7 @@ func (am *AccountManager) ResolveTargetAccountEx(r *http.Request, canonicalModel
 	hardMap, coolMap := am.snapshotRoutingHealth(authed, canonicalModelID, now)
 	if am.isSinglePrimaryOnly() {
 		for id, hb := range hardMap {
-			if hb.state != "tos_tripped" {
+			if hb.state != "tos_tripped" && hb.state != "verification_required" {
 				delete(hardMap, id)
 			}
 		}
@@ -6412,6 +6537,12 @@ func (am *AccountManager) isSimpleSinglePrimary(r *http.Request) (string, bool) 
 	if !a.Primary || a.EffectiveSchedState() != SchedStateActive || len(a.BoundKeys) > 0 {
 		return "", false
 	}
+	if blocked, bState, _, _ := am.isAccountHardBlocked(a.ID, time.Now()); blocked && bState == "verification_required" {
+		return "", false
+	}
+	if _, err := am.ResolveAccountProxyChecked(a); err != nil {
+		return "", false
+	}
 	for _, m := range AgyModels {
 		if !a.AllowsModel(m.ID) {
 			return "", false
@@ -7223,6 +7354,9 @@ func buildChildProxyRequest(r *http.Request, gwPort int, rawBody []byte, loopbac
 }
 
 func writeAccountRouteError(w http.ResponseWriter, path string, statusCode int, errType, errCode, msg string) {
+	if shouldSetNoRetryHeader(errType, msg) {
+		w.Header().Set("x-should-retry", "false")
+	}
 	if strings.HasPrefix(path, "/v1beta/") {
 		writeGeminiError(w, statusCode, msg)
 		return
@@ -7330,6 +7464,16 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 			}
 		}
 		return req, ow, finish, false
+	}
+
+	isCountOrMeta := p == "/v1/messages/count_tokens" || (strings.HasPrefix(p, "/v1beta/models/") && (r.Method == http.MethodGet || strings.HasSuffix(p, ":countTokens")))
+	if !isCountOrMeta {
+		if halt := am.GetPoolHaltState(); halt.Halted {
+			w.Header().Set("X-Agy-Route-Mode", "pool-halted")
+			writeAccountRouteError(w, p, http.StatusServiceUnavailable, "pool_halted", "pool_halted",
+				"Gateway pool halted by safety circuit breaker (confirm upstream status and POST /api/pool/resume to resume): "+halt.Reason)
+			return r, w, noop, true
+		}
 	}
 
 	// Single-account fast path: skip pre-reading request body when only the unrestricted primary exists.
@@ -7473,9 +7617,15 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 			if pick.DenyErr != nil {
 				lowDeny = strings.ToLower(pick.DenyErr.Error())
 			}
-			if strings.Contains(lowDeny, "tos circuit") || strings.Contains(lowDeny, "tos_circuit_breaker") {
+			if pick.RouteMode == "pool-halted" || strings.Contains(lowDeny, "pool halted") {
+				errType = "pool_halted"
+				errCode = "pool_halted"
+			} else if strings.Contains(lowDeny, "tos circuit") || strings.Contains(lowDeny, "tos_circuit_breaker") || isToSOrBanError(http.StatusForbidden, "", lowDeny) && !isRegionEligibilityError(lowDeny) {
 				errType = "tos_circuit_breaker"
 				errCode = "tos_circuit_breaker"
+			} else if isVerificationRequiredMessage(lowDeny) {
+				errType = "verification_required"
+				errCode = "verification_required"
 			} else if strings.HasPrefix(pick.RouteMode, "pool-sticky") || strings.HasPrefix(pick.RouteMode, "group-sticky") {
 				errType = "sticky_account_unavailable"
 				errCode = "sticky_account_unavailable"
@@ -7554,29 +7704,56 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 		allowHop := canPreStreamFailover && !pick.IsExplicit && !manualLocked && attempt+1 < maxAttempts
 		acc := pick.Account
 
+		if !isNonUpstream {
+			slotRel, slotErr := am.acquireAccountInFlightSlot(r.Context(), acc.ID)
+			if slotErr != nil {
+				pick.ReleaseFlight()
+				rawBody = nil
+				hints.rawBody = nil
+				clearPreReadBody(r)
+				writeAccountRouteError(w, p, 499, "request_cancelled", "request_cancelled", "Request cancelled while waiting for account concurrency slot")
+				return r, w, noop, true
+			}
+			prevRel := pick.ReleaseFlight
+			pick.ReleaseFlight = func() {
+				slotRel()
+				if prevRel != nil {
+					prevRel()
+				}
+			}
+		}
+
 		// Primary account execution
 		if acc.ID == "" || acc.Primary {
 			if acc.ID == "" {
 				pick.ReleaseFlight()
 				return r, w, noop, false
 			}
+			if _, pErr := am.ResolveAccountProxyChecked(acc); pErr != nil {
+				pick.ReleaseFlight()
+				rawBody = nil
+				hints.rawBody = nil
+				clearPreReadBody(r)
+				writeAccountRouteError(w, p, http.StatusBadGateway, "account_proxy_error", "account_proxy_invalid", pErr.Error())
+				return r, w, noop, true
+			}
 			if !isNonUpstream {
 				if tripped, reason := IsTosTripped(); tripped {
 					am.RecordAccountOutcome(acc.ID, modelID, http.StatusServiceUnavailable, "tos_circuit_breaker", "", reason)
 					pick.ReleaseFlight()
-					if allowHop && r.Context().Err() == nil {
-						am.RecordAccountFailoverOut(acc.ID)
-						if excluded == nil {
-							excluded = make(map[string]bool, maxAttempts)
-						}
-						excluded[acc.ID] = true
-						lastFail = &pendingBufferedFailure{
-							accID: acc.ID, grpID: pick.GroupID, routeMode: pick.RouteMode,
-							statusCode: http.StatusServiceUnavailable, errType: "tos_circuit_breaker", errCode: "tos_circuit_breaker",
-							errMsg: "Gateway halted by ToS circuit breaker: " + reason, failoverCount: attempt,
-						}
-						continue
+					rawBody = nil
+					hints.rawBody = nil
+					clearPreReadBody(r)
+					w.Header().Set("X-Agy-Account", acc.ID)
+					if pick.GroupID != "" {
+						w.Header().Set("X-Agy-Group", pick.GroupID)
 					}
+					if pick.RouteMode != "" {
+						w.Header().Set("X-Agy-Route-Mode", pick.RouteMode)
+					}
+					writeAccountRouteError(w, p, http.StatusServiceUnavailable, "tos_circuit_breaker", "tos_circuit_breaker",
+						"Gateway halted by ToS circuit breaker: "+gwcfg.RedactSecretsInString(reason))
+					return r, w, noop, true
 				}
 			}
 			pick.CommitSticky()
@@ -7745,10 +7922,43 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 			} else if !isNonUpstream {
 				am.RecordAccountOutcome(acc.ID, modelID, effStatus, eType, resp.Header.Get("Retry-After"), eMsg)
 			}
+			isVerifyFail := !wafPrompt429 && !globalSlotFull && isVerificationRequiredError(eType, eMsg)
+			isTosFail := !wafPrompt429 && !globalSlotFull && !isVerifyFail &&
+				(!isRegionEligibilityError(eMsg) || isToSOrBanError(0, eType, "")) &&
+				(IsTosViolationError(eType+" "+eMsg) || isToSOrBanError(effStatus, eType, eMsg))
 			bf := &pendingBufferedFailure{
 				accID: acc.ID, grpID: pick.GroupID, routeMode: pick.RouteMode,
 				statusCode: resp.StatusCode, headers: resp.Header.Clone(), body: errBody,
 				isStructured: true, failoverCount: attempt,
+			}
+			if isVerifyFail || isTosFail {
+				cleanReason := gwcfg.RedactSecretsInString(truncateRunes(strings.TrimSpace(eMsg), 300))
+				outType := "tos_circuit_breaker"
+				if isVerifyFail {
+					outType = "verification_required"
+					cleanReason = formatVerificationBlockReason(cleanReason, extractVerificationURL(string(errBody)+" "+eMsg))
+				} else if cleanReason == "" {
+					cleanReason = "Upstream account ToS/ban restriction detected"
+				}
+				bf.statusCode = http.StatusServiceUnavailable
+				bf.errType = outType
+				bf.errCode = outType
+				bf.errMsg = cleanReason
+				if resp.StatusCode != http.StatusServiceUnavailable || (isVerifyFail && !strings.Contains(string(errBody), extractVerificationURL(string(errBody)+" "+eMsg))) {
+					bf.isStructured = false
+				} else {
+					if bf.headers == nil {
+						bf.headers = make(http.Header)
+					}
+					bf.headers.Del("Retry-After")
+					bf.headers.Set("x-should-retry", "false")
+				}
+			} else if isNonRetryableQuotaExceeded(eType + " " + eMsg) {
+				if bf.headers == nil {
+					bf.headers = make(http.Header)
+				}
+				bf.headers.Del("Retry-After")
+				bf.headers.Set("x-should-retry", "false")
 			}
 			if allowHop && r.Context().Err() == nil && !wafPrompt429 && !globalSlotFull && shouldRetryChildPreStreamFailure(effStatus, eType, eMsg) {
 				pick.ReleaseFlight()
@@ -7758,6 +7968,16 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 				}
 				excluded[acc.ID] = true
 				lastFail = bf
+				if !testing.Testing() {
+					hopTimer := time.NewTimer(time.Duration(300+rand.Intn(601)) * time.Millisecond)
+					select {
+					case <-r.Context().Done():
+						hopTimer.Stop()
+						flushBufferedFailure(lastFail)
+						return r, w, noop, true
+					case <-hopTimer.C:
+					}
+				}
 				continue
 			}
 			if !isNonUpstream {

@@ -18,6 +18,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	gwcfg "agy-acp-gateway-go/internal/config"
 )
 
 const (
@@ -775,7 +777,8 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 			return nil, err
 		}
 
-		var historyLines []string
+		var historyItems []formattedRolloverItem
+		rawHistoryChars := 0
 		for i, m := range historyMsgs {
 			txt := trimBlankOuterLines(formatSingleMessageTextWithMediaNotes(m, notesByMsg[i]))
 			if txt != "" {
@@ -783,34 +786,10 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 				if role == "" {
 					role = "user"
 				}
-				historyLines = append(historyLines, fmt.Sprintf("[%s]\n%s", strings.ToUpper(role), txt))
+				line := fmt.Sprintf("[%s]\n%s", strings.ToUpper(role), txt)
+				rawHistoryChars += len(line) + 2
+				historyItems = append(historyItems, formattedRolloverItem{msg: m, line: line})
 			}
-		}
-		transcriptText := strings.Join(historyLines, "\n\n")
-		if len(transcriptText) > maxChars {
-			headChars := 220000
-			if headChars > maxChars*15/100 {
-				headChars = maxChars * 15 / 100
-			}
-			tailChars := maxChars - headChars
-			headEnd := headChars
-			if headEnd > len(transcriptText) {
-				headEnd = len(transcriptText)
-			}
-			for headEnd > 0 && headEnd < len(transcriptText) && !utf8.RuneStart(transcriptText[headEnd]) {
-				headEnd--
-			}
-			tailStart := len(transcriptText) - tailChars
-			if tailStart < headEnd {
-				tailStart = headEnd
-			}
-			for tailStart < len(transcriptText) && !utf8.RuneStart(transcriptText[tailStart]) {
-				tailStart++
-			}
-			trimmed := tailStart - headEnd
-			transcriptText = transcriptText[:headEnd] +
-				fmt.Sprintf("\n\n[... %d chars of intermediate tool outputs trimmed to stay within the model context window ...]\n\n", trimmed) +
-				transcriptText[tailStart:]
 		}
 
 		var curTexts []string
@@ -826,7 +805,49 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 				}
 			}
 		}
-		lastText := strings.Join(curTexts, "\n\n")
+		// R3a: Joint single-step rollover budget. Cap lastText first leaving room for
+		// wrapper framing overhead, then allocate remaining budget to transcriptText so
+		// transcriptText + lastText + wrapper framing never exceeds SingleStepMaxChars.
+		rawLastText := strings.Join(curTexts, "\n\n")
+		if SingleStepMaxChars > 0 && len(rawLastText) > SingleStepMaxChars && gwcfg.Current().CcPromptTooLong400 && isClaudeCodePromptContext(ctx) {
+			return nil, &SoftError{
+				StatusCode: http.StatusBadRequest,
+				ErrorType:  "invalid_request_error",
+				Message:    fmt.Sprintf("prompt is too long: single turn (%d chars) exceeds single-step limit (%d chars)", len(rawLastText), SingleStepMaxChars),
+			}
+		}
+		lastCap := SingleStepMaxChars
+		if lastCap > rolloverWrapperReserve*2 {
+			lastCap -= rolloverWrapperReserve
+		}
+		lastText := capSingleStepText(rawLastText, lastCap, "rolloverTurn")
+
+		effTranscriptCap := maxChars
+		if SingleStepMaxChars > 0 {
+			jointRem := SingleStepMaxChars - len(lastText) - rolloverWrapperReserve
+			if jointRem < 0 {
+				jointRem = 0
+			}
+			if effTranscriptCap <= 0 || jointRem < effTranscriptCap {
+				effTranscriptCap = jointRem
+			}
+		}
+
+		var transcriptText string
+		var histTruncated bool
+		var trimmedMsgs int
+		if SingleStepMaxChars > 0 && effTranscriptCap == 0 && len(historyItems) > 0 {
+			transcriptText = "[... intermediate history omitted because current turn filled the single-step budget ...]"
+			histTruncated = true
+			trimmedMsgs = len(historyItems)
+		} else {
+			transcriptText, histTruncated, trimmedMsgs = compactRolloverHistoryWithLedger(historyItems, effTranscriptCap)
+		}
+		if meta := rolloverBuildMetaFromContext(ctx); meta != nil {
+			meta.Truncated = histTruncated
+			meta.OrigChars = rawHistoryChars
+			meta.TrimmedMessages = trimmedMsgs
+		}
 
 		var out []map[string]any
 		out = append(out, map[string]any{
@@ -841,7 +862,7 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 		out = append(out, curImgs...)
 		out = append(out, map[string]any{
 			"type": "text",
-			"text": "[Conversation History Restored — All " + McpBridgeName + " MCP Tools Active]\n" + lastText,
+			"text": "[context:history-restored mcp=" + McpBridgeName + "]\n" + lastText,
 		})
 		return out, nil
 	}
@@ -889,11 +910,38 @@ func resolveAndBuildPromptBlocks(ctx context.Context, fetcher *RemoteImageFetche
 	if joined == "" {
 		joined = "Continue."
 	}
+	if SingleStepMaxChars > 0 && len(joined) > SingleStepMaxChars && gwcfg.Current().CcPromptTooLong400 && isClaudeCodePromptContext(ctx) {
+		return nil, &SoftError{
+			StatusCode: http.StatusBadRequest,
+			ErrorType:  "invalid_request_error",
+			Message:    fmt.Sprintf("prompt is too long: single turn (%d chars) exceeds single-step limit (%d chars)", len(joined), SingleStepMaxChars),
+		}
+	}
+	joined = capSingleStepText(joined, SingleStepMaxChars, "promptTurn")
 	var out []map[string]any
 	out = append(out, histImgs...)
 	out = append(out, curImgs...)
 	out = append(out, map[string]any{"type": "text", "text": joined})
 	return out, nil
+}
+
+func capSingleStepText(text string, maxChars int, label string) string {
+	if maxChars <= 0 || len(text) <= maxChars {
+		return text
+	}
+	const bannerFmt = "\n\n[... %d chars trimmed to stay within the single-step limit ...]\n\n"
+	out := trimHeadTailUTF8(text, maxChars, bannerFmt)
+	trimmed := len(text) - len(out)
+	if trimmed < 0 {
+		trimmed = 0
+	}
+	LogEvent("SINGLE_STEP_CHAR_TRUNCATED", "Trimmed oversized single prompt block to stay below upstream 64K-token step cap", map[string]any{
+		"label":     label,
+		"origChars": len(text),
+		"maxChars":  maxChars,
+		"trimmed":   trimmed,
+	})
+	return out
 }
 
 func trimBlankOuterLines(s string) string {
@@ -928,6 +976,383 @@ func messageHasToolResult(m map[string]any) bool {
 // rolloverCurrentTurnStart keeps parallel tool_result or multi-part media messages in the current
 // turn strict (even when followed by a user text message), while treating abandoned text-only
 // user prompts before a new prompt as history.
+const rolloverWrapperReserve = 8192
+
+type rolloverBuildMeta struct {
+	Truncated       bool
+	OrigChars       int
+	TrimmedMessages int
+}
+
+type rolloverBuildMetaCtxKey struct{}
+type claudeCodePromptCtxKey struct{}
+
+func withRolloverBuildMeta(ctx context.Context, meta *rolloverBuildMeta) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if meta == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, rolloverBuildMetaCtxKey{}, meta)
+}
+
+func rolloverBuildMetaFromContext(ctx context.Context) *rolloverBuildMeta {
+	if ctx == nil {
+		return nil
+	}
+	meta, _ := ctx.Value(rolloverBuildMetaCtxKey{}).(*rolloverBuildMeta)
+	return meta
+}
+
+func withClaudeCodePromptContext(ctx context.Context, isCC bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !isCC {
+		return ctx
+	}
+	return context.WithValue(ctx, claudeCodePromptCtxKey{}, true)
+}
+
+func isClaudeCodePromptContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(claudeCodePromptCtxKey{}).(bool)
+	return v
+}
+
+type formattedRolloverItem struct {
+	msg  map[string]any
+	line string
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && end < len(s) && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+func trimHeadTailUTF8(text string, maxBytes int, bannerFmt string) string {
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text
+	}
+	sampleBanner := fmt.Sprintf(bannerFmt, len(text))
+	avail := maxBytes - len(sampleBanner)
+	if avail < 32 {
+		return truncateUTF8Bytes(text, maxBytes)
+	}
+	headChars := 220000
+	if headChars > avail*15/100 {
+		headChars = avail * 15 / 100
+	}
+	tailChars := avail - headChars
+	headEnd := headChars
+	if headEnd > len(text) {
+		headEnd = len(text)
+	}
+	for headEnd > 0 && headEnd < len(text) && !utf8.RuneStart(text[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(text) - tailChars
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	for tailStart < len(text) && !utf8.RuneStart(text[tailStart]) {
+		tailStart++
+	}
+	trimmed := tailStart - headEnd
+	return text[:headEnd] + fmt.Sprintf(bannerFmt, trimmed) + text[tailStart:]
+}
+
+func collapseSingleLinePreview(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if nl := strings.IndexAny(s, "\r\n"); nl >= 0 {
+		s = strings.TrimSpace(s[:nl])
+	}
+	fields := strings.Fields(s)
+	joined := strings.Join(fields, " ")
+	if len(joined) > maxBytes {
+		joined = truncateUTF8Bytes(joined, maxBytes) + "..."
+	}
+	return joined
+}
+
+func extractDeterministicToolArgHint(input any) string {
+	m, ok := input.(map[string]any)
+	if !ok || len(m) == 0 {
+		return ""
+	}
+	// Fixed priority key order guarantees byte-stable deterministic ledger output.
+	for _, key := range []string{"file_path", "path", "command", "pattern", "query", "url", "notebook_path", "description"} {
+		if raw, exists := m[key]; exists {
+			if sv, okStr := raw.(string); okStr {
+				if preview := collapseSingleLinePreview(sv, 64); preview != "" {
+					return preview
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func formatDeterministicRolloverLedgerLine(msgNum int, msg map[string]any, formatted string) string {
+	role, _ := msg["role"].(string)
+	if role == "" {
+		role = "user"
+	}
+	roleTag := strings.ToUpper(role)
+	var toolUses []string
+	var trOK, trErr, trBytes int
+	var textPreview string
+
+	inspectBlock := func(bm map[string]any) {
+		btype, _ := bm["type"].(string)
+		switch btype {
+		case "tool_use":
+			name, _ := bm["name"].(string)
+			if name == "" {
+				name = "tool"
+			}
+			hint := extractDeterministicToolArgHint(bm["input"])
+			if hint != "" {
+				toolUses = append(toolUses, fmt.Sprintf("%s(%s)", name, hint))
+			} else {
+				toolUses = append(toolUses, name)
+			}
+		case "tool_result":
+			isErr, _ := bm["is_error"].(bool)
+			if isErr {
+				trErr++
+			} else {
+				trOK++
+			}
+			switch c := bm["content"].(type) {
+			case string:
+				trBytes += len(c)
+			default:
+				trBytes += len(formatSingleMessageText(map[string]any{"content": bm["content"]}))
+			}
+		case "text":
+			if textPreview == "" {
+				if tv, _ := bm["text"].(string); tv != "" {
+					textPreview = collapseSingleLinePreview(tv, 80)
+				}
+			}
+		}
+	}
+
+	switch c := msg["content"].(type) {
+	case string:
+		textPreview = collapseSingleLinePreview(c, 80)
+	case []any:
+		for _, it := range c {
+			if bm, ok := it.(map[string]any); ok {
+				inspectBlock(bm)
+			}
+		}
+	case []map[string]any:
+		for _, bm := range c {
+			inspectBlock(bm)
+		}
+	}
+
+	var parts []string
+	if len(toolUses) > 0 {
+		if len(toolUses) > 4 {
+			parts = append(parts, fmt.Sprintf("tools=%s,+%d", strings.Join(toolUses[:4], ","), len(toolUses)-4))
+		} else {
+			parts = append(parts, "tools="+strings.Join(toolUses, ","))
+		}
+	}
+	if trOK+trErr > 0 {
+		parts = append(parts, fmt.Sprintf("tool_result=ok:%d,err:%d,%dB", trOK, trErr, trBytes))
+	}
+	if textPreview != "" {
+		parts = append(parts, fmt.Sprintf("%q", textPreview))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, collapseSingleLinePreview(formatted, 80))
+	}
+	line := fmt.Sprintf("- #%d %s (%dB): %s", msgNum, roleTag, len(formatted), strings.Join(parts, " | "))
+	if len(line) > 220 {
+		line = truncateUTF8Bytes(line, 217) + "..."
+	}
+	return line
+}
+
+func compactRolloverHistoryWithLedger(items []formattedRolloverItem, capBytes int) (text string, truncated bool, trimmedCount int) {
+	if len(items) == 0 {
+		return "", false, 0
+	}
+	lines := make([]string, len(items))
+	for i, it := range items {
+		lines[i] = it.line
+	}
+	full := strings.Join(lines, "\n\n")
+	if capBytes <= 0 || len(full) <= capBytes {
+		return full, false, 0
+	}
+	const fallbackBanner = "\n\n[context:history-trimmed omitted_chars=%d]\n\n"
+	if len(items) < 3 || capBytes < 1024 {
+		return trimHeadTailUTF8(full, capBytes, fallbackBanner), true, len(items)
+	}
+
+	headMax := capBytes * 20 / 100
+	if headMax < 256 {
+		headMax = 256
+	}
+	headStr := items[0].line
+	if len(headStr) > headMax {
+		const headSuffix = "\n[context:head-truncated]"
+		if headMax > len(headSuffix)+32 {
+			headStr = truncateUTF8Bytes(headStr, headMax-len(headSuffix)) + headSuffix
+		} else {
+			headStr = truncateUTF8Bytes(headStr, headMax)
+		}
+	}
+
+	ledgerAll := make([]string, len(items))
+	for i := 1; i < len(items); i++ {
+		ledgerAll[i] = formatDeterministicRolloverLedgerLine(i+1, items[i].msg, items[i].line)
+	}
+
+	const structuralOverhead = 140
+	remAfterHead := capBytes - len(headStr) - structuralOverhead
+	if remAfterHead < 256 {
+		return trimHeadTailUTF8(full, capBytes, fallbackBanner), true, len(items)
+	}
+	ledgerMax := remAfterHead * 35 / 100
+	if ledgerMax < 256 {
+		ledgerMax = 256
+	}
+	if ledgerMax > 24*1024 {
+		ledgerMax = 24 * 1024
+	}
+
+	ledgerPrefix := make([]int, len(items)+1)
+	for i := 1; i < len(items); i++ {
+		ledgerPrefix[i+1] = ledgerPrefix[i] + len(ledgerAll[i]) + 1
+	}
+
+	// Pack as many full trailing messages as fit while keeping room for the middle ledger.
+	tailStart := len(items)
+	tailUsed := 0
+	for idx := len(items) - 1; idx >= 1; idx-- {
+		addLen := len(items[idx].line)
+		if tailStart < len(items) {
+			addLen += 2
+		}
+		// Compute middle ledger bytes if middle is [1 .. idx-1] in O(1) via prefix sums.
+		midLedgerNeed := ledgerPrefix[idx] - ledgerPrefix[1]
+		if midLedgerNeed > ledgerMax {
+			midLedgerNeed = ledgerMax
+		}
+		availTail := remAfterHead - midLedgerNeed
+		if tailUsed+addLen <= availTail {
+			tailStart = idx
+			tailUsed += addLen
+			continue
+		}
+		break
+	}
+
+	var tailStr string
+	if tailStart < len(items) {
+		tailParts := make([]string, 0, len(items)-tailStart)
+		for idx := tailStart; idx < len(items); idx++ {
+			tailParts = append(tailParts, items[idx].line)
+		}
+		tailStr = strings.Join(tailParts, "\n\n")
+	} else {
+		// Even the single most recent history message exceeded availTail; keep a trimmed tail of it.
+		tailStart = len(items) - 1
+		availSingle := remAfterHead - ledgerMax
+		if availSingle < 256 {
+			availSingle = remAfterHead / 2
+		}
+		tailStr = trimHeadTailUTF8(items[tailStart].line, availSingle, fallbackBanner)
+	}
+
+	middleCount := tailStart - 1
+	if middleCount <= 0 {
+		out := headStr + "\n\n" + tailStr
+		if len(out) > capBytes {
+			out = trimHeadTailUTF8(out, capBytes, fallbackBanner)
+		}
+		return out, true, 0
+	}
+
+	header := fmt.Sprintf("[context:history-ledger count=%d]", middleCount)
+	availLedger := capBytes - len(headStr) - len(tailStr) - len(header) - 8
+	if availLedger < 64 {
+		out := headStr + "\n\n" + tailStr
+		if len(out) > capBytes {
+			out = trimHeadTailUTF8(out, capBytes, fallbackBanner)
+		}
+		return out, true, middleCount
+	}
+
+	midLines := ledgerAll[1:tailStart]
+	ledgerBody := strings.Join(midLines, "\n")
+	if len(ledgerBody) > availLedger {
+		// Keep leading and trailing ledger lines deterministically within availLedger.
+		const omitMarkerFmt = "[context:ledger-omitted count=%d]"
+		omitReserve := len(fmt.Sprintf(omitMarkerFmt, len(midLines))) + 2
+		budget := availLedger - omitReserve
+		if budget < 64 {
+			ledgerBody = truncateUTF8Bytes(ledgerBody, availLedger)
+		} else {
+			headLim := budget / 2
+			tailLim := budget - headLim
+			var keptHead, keptTail []string
+			usedH := 0
+			hIdx := 0
+			for hIdx < len(midLines) && usedH+len(midLines[hIdx])+1 <= headLim {
+				keptHead = append(keptHead, midLines[hIdx])
+				usedH += len(midLines[hIdx]) + 1
+				hIdx++
+			}
+			usedT := 0
+			tIdx := len(midLines) - 1
+			for tIdx >= hIdx && usedT+len(midLines[tIdx])+1 <= tailLim {
+				keptTail = append(keptTail, midLines[tIdx])
+				usedT += len(midLines[tIdx]) + 1
+				tIdx--
+			}
+			for l, r := 0, len(keptTail)-1; l < r; l, r = l+1, r-1 {
+				keptTail[l], keptTail[r] = keptTail[r], keptTail[l]
+			}
+			omitted := tIdx - hIdx + 1
+			var assembled []string
+			assembled = append(assembled, keptHead...)
+			if omitted > 0 {
+				assembled = append(assembled, fmt.Sprintf(omitMarkerFmt, omitted))
+			}
+			assembled = append(assembled, keptTail...)
+			ledgerBody = strings.Join(assembled, "\n")
+		}
+	}
+
+	out := headStr + "\n\n" + header + "\n" + ledgerBody + "\n\n" + tailStr
+	if len(out) > capBytes {
+		out = trimHeadTailUTF8(out, capBytes, fallbackBanner)
+	}
+	return out, true, middleCount
+}
+
 func rolloverCurrentTurnStart(cleanAll []map[string]any) int {
 	if len(cleanAll) == 0 {
 		return 0

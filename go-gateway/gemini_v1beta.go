@@ -1515,6 +1515,7 @@ func geminiWantsSSE(r *http.Request) bool {
 func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *http.Request, reqID int64, pathModel string, isStream bool) {
 	if tripped, reason := IsTosTripped(); tripped {
 		recordPrimaryDirectOutcome(r, http.StatusServiceUnavailable, "tos_circuit_breaker", "", reason)
+		w.Header().Set("x-should-retry", "false")
 		writeGeminiError(w, http.StatusServiceUnavailable, "Gateway halted by ToS circuit breaker (delete runtime/tos-tripped to reset): "+reason)
 		return
 	}
@@ -1589,6 +1590,9 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 			LogEvent("HTTP_ERR", fmt.Sprintf("REQ #%d Failed: %v", reqID, turnErr), nil)
 			if retryAfter {
 				w.Header().Set("Retry-After", extractRetryAfterHeaderValue(errMsg))
+			}
+			if shouldSetNoRetryHeader(errType, errMsg) {
+				w.Header().Set("x-should-retry", "false")
 			}
 			if isChildAccountWorker() {
 				if wafPrompt429 {
@@ -1763,6 +1767,12 @@ func (gs *GatewayServer) handleGeminiGenerateContent(w http.ResponseWriter, r *h
 				var extra map[string]string
 				if retryAfter {
 					extra = map[string]string{"Retry-After": extractRetryAfterHeaderValue(errMsg)}
+				}
+				if shouldSetNoRetryHeader(errType, errMsg) {
+					if extra == nil {
+						extra = map[string]string{}
+					}
+					extra["x-should-retry"] = "false"
 				}
 				if isChildAccountWorker() {
 					if wafPrompt429 {

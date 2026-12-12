@@ -30,7 +30,7 @@ const (
 	CallToolName        = "ws_call_tool"
 	LegacyCallToolName  = "dsh_call_tool"
 	UtilWorkerTtl       = 20 * time.Second
-	MaxTranscriptChar   = 1800000
+	MaxTranscriptChar   = 150000
 )
 
 // ProjectHome: project root (<root>/bin/agy-acp-gateway -> <root>); override with AGY_GW_HOME
@@ -79,10 +79,15 @@ var (
 	GatewayStateDB                 = bootSnap.GatewayStateDB
 	WafRewriteRulesFile            = bootSnap.WafRewriteRulesFile
 	WafAutoBisectEnabled           = bootSnap.WafAutoBisectEnabled
+	CleanroomExemptPi              = bootSnap.CleanroomExemptPi
+	UnpatchedOfficial              = bootSnap.UnpatchedOfficial
+	SingleStepMaxChars             = bootSnap.SingleStepMaxChars
 	TmpLogFile                     = bootSnap.TmpLogFile
 	McpTrace                       = bootSnap.McpTrace
 	LogHeaders                     = bootSnap.LogHeaders
 	UseG1Credits                   = bootSnap.UseG1Credits
+	QuotaAutoPoll                  = bootSnap.QuotaAutoPoll
+	AuxCLIJitterMs                 = bootSnap.AuxCLIJitterMs
 	CacheWarnMinTokens             = bootSnap.CacheWarnMinTokens
 	CacheWarnStreak                = bootSnap.CacheWarnStreak
 	PrefillCancelMinElapsed        = bootSnap.PrefillCancelMinElap
@@ -593,11 +598,16 @@ func initConfig() {
 	GatewayStateDB = s.GatewayStateDB
 	WafRewriteRulesFile = s.WafRewriteRulesFile
 	WafAutoBisectEnabled = s.WafAutoBisectEnabled
+	CleanroomExemptPi = s.CleanroomExemptPi
+	UnpatchedOfficial = s.UnpatchedOfficial
+	SingleStepMaxChars = s.SingleStepMaxChars
 	TosTrippedFile = s.TosTrippedFile
 	TmpLogFile = s.TmpLogFile
 	McpTrace = s.McpTrace
 	LogHeaders = s.LogHeaders
 	UseG1Credits = s.UseG1Credits
+	QuotaAutoPoll = s.QuotaAutoPoll
+	AuxCLIJitterMs = s.AuxCLIJitterMs
 	CacheWarnMinTokens = s.CacheWarnMinTokens
 	CacheWarnStreak = s.CacheWarnStreak
 	PrefillCancelMinElapsed = s.PrefillCancelMinElap

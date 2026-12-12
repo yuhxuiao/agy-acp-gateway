@@ -459,8 +459,8 @@ func TestV2321A3VerificationRequiredStateLifecycleAndFederation(t *testing.T) {
 	if sc != http.StatusServiceUnavailable || et != "verification_required" || retryAfter || !strings.Contains(msg, verifyURL) {
 		t.Fatalf("classifyUpstreamError got (%d, %q, %v, %q)", sc, et, retryAfter, msg)
 	}
-	if !shouldRetryChildPreStreamFailure(http.StatusForbidden, "permission_denied", rawErr) {
-		t.Fatal("shouldRetryChildPreStreamFailure must return true for VALIDATION_REQUIRED even on HTTP 403")
+	if shouldRetryChildPreStreamFailure(http.StatusForbidden, "permission_denied", rawErr) {
+		t.Fatal("shouldRetryChildPreStreamFailure must return false for VALIDATION_REQUIRED (never replay across sibling accounts)")
 	}
 	if ok, st, ot, om := classifyStructuredStreamError("permission_denied", "PERMISSION_DENIED", rawErr, 403); !ok || ot != "verification_required" || st != http.StatusServiceUnavailable || !strings.Contains(om, verifyURL) {
 		t.Fatalf("classifyStructuredStreamError failed: (%v, %d, %q, %q)", ok, st, ot, om)
@@ -508,28 +508,21 @@ func TestV2321A3VerificationRequiredStateLifecycleAndFederation(t *testing.T) {
 		t.Fatalf("expected pool scheduler to fail over away from verification_required u1, picked %q", picked.ID)
 	}
 
-	// 3. Auto-clear checks:
-	// 3a. Clear on 2xx
+	// 3. Persistence & sticky checks:
+	// 3a-3c. 2xx, RecordQuotaSyncOutcome(""), and ClearQuotaSyncAuthError MUST NOT silently auto-clear persistent verification_required;
+	// only explicit ClearAccountCooldown or successful manual health_check clears it.
 	am.RecordAccountOutcome("u1", "gemini-4-neon", http.StatusOK, "", "", "")
-	if hvClr := am.BuildAccountHealthView(accU1, true, 0, time.Now()); hvClr.State != "healthy" || hvClr.VerificationRequired || hvClr.VerificationURL != "" {
-		t.Fatalf("expected 2xx to auto-clear verification_required, got %+v", hvClr)
+	if hvStill2xx := am.BuildAccountHealthView(accU1, true, 0, time.Now()); hvStill2xx.State != "verification_required" || !hvStill2xx.VerificationRequired {
+		t.Fatalf("expected 2xx NOT to auto-clear persistent verification_required, got %+v", hvStill2xx)
 	}
-
-	// 3b. Set via RecordQuotaSyncOutcome -> clear via RecordQuotaSyncOutcome("")
 	am.RecordQuotaSyncOutcome("u1", "exit status 1: "+rawErr)
 	if hvQ := am.BuildAccountHealthView(accU1, true, 0, time.Now()); hvQ.State != "verification_required" || hvQ.VerificationURL != verifyURL {
 		t.Fatalf("expected /usage VALIDATION_REQUIRED to set verification_required + URL, got %+v", hvQ)
 	}
 	am.RecordQuotaSyncOutcome("u1", "")
-	if hvQClr := am.BuildAccountHealthView(accU1, true, 0, time.Now()); hvQClr.State != "healthy" || hvQClr.VerificationRequired {
-		t.Fatalf("expected RecordQuotaSyncOutcome(\"\") to auto-clear verification_required, got %+v", hvQClr)
-	}
-
-	// 3c. Clear via ClearQuotaSyncAuthError
-	am.RecordQuotaSyncOutcome("u1", rawErr)
 	am.ClearQuotaSyncAuthError("u1")
-	if hvQClr2 := am.BuildAccountHealthView(accU1, true, 0, time.Now()); hvQClr2.State != "healthy" || hvQClr2.VerificationRequired {
-		t.Fatalf("expected ClearQuotaSyncAuthError to auto-clear verification_required, got %+v", hvQClr2)
+	if hvQStill := am.BuildAccountHealthView(accU1, true, 0, time.Now()); hvQStill.State != "verification_required" || !hvQStill.VerificationRequired {
+		t.Fatalf("expected automatic /usage sync NOT to auto-clear persistent verification_required, got %+v", hvQStill)
 	}
 
 	// 3d. Clear via ClearAccountCooldown
@@ -804,7 +797,11 @@ echo '{"command":{"data":{"description":"ok","groups":[{"name":"Gemini Models","
 		t.Fatalf("/credits did not pass isolated app_data_dir flags: %q", captured)
 	}
 
-	// Verify accountModelsCmdArgs puts --gemini_dir & --app_data_dir BEFORE `models`.
+	// Verify /usage, /credits, and models NEVER pass --disable-telemetry (only `agy acp` supports it).
+	if strings.Contains(captured, "--disable-telemetry") {
+		t.Fatalf("/usage or /credits must not pass --disable-telemetry to root agy CLI: %q", captured)
+	}
+	// Verify accountModelsCmdArgs puts --gemini_dir & --app_data_dir BEFORE `models` without --disable-telemetry.
 	am := NewAccountManager()
 	am.mu.Lock()
 	am.accounts = []AccountProfile{{ID: "primary", Primary: true, Enabled: true}}

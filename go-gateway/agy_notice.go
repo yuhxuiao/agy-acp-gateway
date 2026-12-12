@@ -55,6 +55,24 @@ func classifyTurnStatusLine(line string, complete, opening bool, lastRetryDetail
 	return acp.ClassifyTurnStatusLine(line, complete, opening, lastRetryDetail)
 }
 
+func isTerminalFollowUpLine(line string, final bool) (matched bool, hold bool, detail string) {
+	return acp.IsTerminalFollowUpLine(line, final)
+}
+
+func appendTerminalDetail(cur, extra string) string {
+	extra = strings.TrimSpace(extra)
+	if extra == "" {
+		return cur
+	}
+	if cur == "" {
+		return extra
+	}
+	if strings.Contains(cur, extra) {
+		return cur
+	}
+	return cur + " | " + extra
+}
+
 func noticeOnlyText(text, notice string, toolCalls int) string {
 	return acp.NoticeOnlyText(text, notice, toolCalls)
 }
@@ -80,11 +98,28 @@ func (t *activeTurnState) acceptTextLocked(text string) string {
 				break
 			}
 			opening := !t.noticeSettled
-			if isStatusMarker(trimmed) || opening {
+			if isStatusMarker(trimmed) || opening || t.noticeFailed {
 				nl := strings.IndexByte(trimmed, '\n')
 				line, rest, complete := trimmed, "", false
 				if nl >= 0 {
 					line, rest, complete = trimmed[:nl], trimmed[nl+1:], true
+				}
+				if t.noticeFailed && !isStatusMarker(trimmed) {
+					matched, hold, followDetail := isTerminalFollowUpLine(line, complete)
+					if hold {
+						t.noticeHold = buf
+						return out.String()
+					}
+					if matched {
+						if followDetail != "" {
+							t.lastRetryDetail = appendTerminalDetail(t.lastRetryDetail, followDetail)
+						}
+						if out.Len() > 0 || t.emittedText {
+							out.WriteString(ws)
+						}
+						buf = rest
+						continue
+					}
 				}
 				v, notice, detail, info := classifyTurnStatusLine(line, complete, opening, t.lastRetryDetail)
 				switch v {
@@ -172,6 +207,15 @@ func (t *activeTurnState) finishNoticeLocked() string {
 	}
 	trimmed := strings.TrimLeft(held, " \t\r\n")
 	ws := held[:len(held)-len(trimmed)]
+	if t.noticeFailed && !isStatusMarker(trimmed) {
+		if matched, _, followDetail := isTerminalFollowUpLine(trimmed, true); matched {
+			t.noticeSettled = true
+			if followDetail != "" {
+				t.lastRetryDetail = appendTerminalDetail(t.lastRetryDetail, followDetail)
+			}
+			return ""
+		}
+	}
 	v, notice, detail, info := classifyTurnStatusLine(trimmed, true, !t.noticeSettled, t.lastRetryDetail)
 	t.noticeSettled = true
 	if v == noticeDrop {

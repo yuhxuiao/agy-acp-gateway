@@ -46,6 +46,7 @@ func TripTosCircuitBreaker(reason string) {
 		LogEvent("TOS_WRITE_ERR", "Cannot persist circuit marker; memory latch remains closed", nil)
 	}
 	LogEvent("TOS_CIRCUIT_BREAKER", "Upstream account restriction detected; halting ACP", nil)
+	sendSecurityAlertWebhook("tos_tripped", "primary", sanitized, "")
 	GlobalEngine.StopEngine()
 	StopImageGenEngine()
 	StopMediaRelayEngine()

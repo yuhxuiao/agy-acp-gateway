@@ -405,21 +405,21 @@ func TestAdaptiveRelayIntervalAndTightenedDefaults(t *testing.T) {
 		t.Fatalf("expected default MaxToolRelays=2, got %d", got)
 	}
 
-	// Below 50% monitor utilization -> default 55s (and 120s after 30m parked).
+	// Below 50% monitor utilization -> default 55s (120s at 30m parked).
 	if got := toolRelayInterval(0); got != 55*time.Second {
-		t.Fatalf("expected 55s below 50%% utilization, got %v", got)
+		t.Fatalf("expected 55s default below 50%% utilization, got %v", got)
 	}
 	if got := toolRelayInterval(31 * time.Minute); got != 120*time.Second {
 		t.Fatalf("expected 120s at 31m parked below 50%% utilization, got %v", got)
 	}
 
-	// At 50%..SoftCap (2400/4800, still Green) -> adaptively widens to 75s!
+	// At 50%..SoftCap (2400/4800, still Green) -> widens to 75s (120s at 30m parked).
 	RecordMonitorToolDispatchAt(currentProcessAccountID(), 2400, time.Now())
 	if got := toolRelayInterval(0); got != 75*time.Second {
-		t.Fatalf("expected adaptive 75s at 50%%..SoftCap green, got %v", got)
+		t.Fatalf("expected 75s at 50%%..SoftCap green, got %v", got)
 	}
 	if got := toolRelayInterval(31 * time.Minute); got != 120*time.Second {
-		t.Fatalf("expected 120s cap at 31m parked in green 50%%..SoftCap, got %v", got)
+		t.Fatalf("expected 120s at 31m parked in green 50%%..SoftCap, got %v", got)
 	}
 
 	// At Yellow (>= SoftCap 3300) -> adaptively widens to 135s base and 150s cap at >=30m parked!

@@ -162,7 +162,7 @@ func TestOrphanToolRelayCapAndResumeRecovery(t *testing.T) {
 		if !strings.Contains(txt, "sid="+origSid) || !strings.Contains(txt, "resumes=1") || !strings.Contains(txt, "relay_follows=2") {
 			t.Fatalf("expected resumed origSid with resumes=1 and relay_follows=2, got: %s", txt)
 		}
-		if !strings.Contains(txt, "LATE_TOOL_OUTPUT_OK") || strings.Contains(txt, "Conversation History Restored") {
+		if !strings.Contains(txt, "LATE_TOOL_OUTPUT_OK") || strings.Contains(txt, "context:history-restored") {
 			t.Fatalf("expected delta tool_result without cold rollover replay, got: %s", txt)
 		}
 	})

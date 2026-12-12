@@ -215,6 +215,21 @@ func (m *imageGenManager) effectiveMaxConcurrency() int {
 	if capVal < 1 {
 		capVal = 1
 	}
+	if isChildAccountWorker() {
+		capVal = 1
+	} else if GlobalAccountManager != nil {
+		GlobalAccountManager.mu.RLock()
+		enabledAccs := 0
+		for _, a := range GlobalAccountManager.accounts {
+			if a.Enabled && a.EffectiveSchedState() != SchedStateDisabled {
+				enabledAccs++
+			}
+		}
+		GlobalAccountManager.mu.RUnlock()
+		if enabledAccs > 1 {
+			capVal = 1
+		}
+	}
 	mem := readCgroupMemoryStatus()
 	warnPct, _ := effectiveMemPressureThresholds()
 	if mem.HasLiveUsage && mem.LimitBytes > 0 && mem.UsagePct >= float64(warnPct) {
@@ -820,12 +835,16 @@ func classifyImageGenError(rpcErr error, toolErrors []string, agentText string) 
 			Message:    combined,
 		}
 	}
-	if strings.Contains(low, "verification_required") || strings.Contains(low, "verification required") {
+	if isVerificationRequiredMessage(combined) {
+		outMsg := combined
+		if vURL := extractVerificationURL(combined); vURL != "" && !strings.Contains(outMsg, vURL) {
+			outMsg = strings.TrimSpace(outMsg) + " (verify: " + vURL + ")"
+		}
 		return &imageGenError{
 			StatusCode: http.StatusServiceUnavailable,
 			ErrType:    "verification_required",
 			ErrCode:    "verification_required",
-			Message:    combined,
+			Message:    outMsg,
 		}
 	}
 	if strings.Contains(low, "not_authenticated") ||
@@ -1687,6 +1706,9 @@ func writeImageAPIError(w http.ResponseWriter, r *http.Request, statusCode int, 
 	}
 	if statusCode == 499 {
 		return
+	}
+	if shouldSetNoRetryHeader(errType, msg) {
+		w.Header().Set("x-should-retry", "false")
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)

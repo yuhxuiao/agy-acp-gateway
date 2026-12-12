@@ -2181,6 +2181,26 @@ class UpgraderTest(unittest.TestCase):
         apply_ok.assert_called_once()
 
     def test_patch_g2_invokes_acp_only_and_checks_extra_patches(self):
+        stage_unpatched = self.root / "stage-g2-unpatched"
+        stage_unpatched.mkdir()
+        (stage_unpatched / "agy-official").write_bytes(b"official-bin")
+        seen_unpatched = []
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(self.m, "verify_cli_contract_g2") as cli_unpatched, \
+                mock.patch.object(self.m, "_detect_candidate_agy_version", return_value="1.5.30"), \
+                mock.patch.object(self.m, "run", side_effect=lambda cmd, **kw: seen_unpatched.append([str(c) for c in cmd])):
+            os.environ.pop("AGY_UNPATCHED_OFFICIAL", None)
+            detail_unpatched = self.m.patch_g2(stage_unpatched)
+        self.assertIn("unpatched", detail_unpatched)
+        cli_unpatched.assert_called_once()
+        self.assertEqual(len(seen_unpatched), 1)
+        self.assertTrue(seen_unpatched[0][1].endswith("tools/agy_extra_patch.py"))
+        self.assertIn("--inspect-only", seen_unpatched[0])
+        self.assertEqual((stage_unpatched / "agy-acp-900k").read_bytes(), b"official-bin")
+        ps_unpatched = json.loads((stage_unpatched / "patch-state.json").read_text(encoding="utf-8"))
+        self.assertTrue(ps_unpatched["unpatchedOfficial"])
+        self.assertEqual(ps_unpatched["version"], "1.5.30")
+
         stage = self.root / "stage-g2"
         stage.mkdir()
         (stage / "agy-official").write_bytes(b"official-bin")
@@ -2190,9 +2210,16 @@ class UpgraderTest(unittest.TestCase):
             seen_cmds.append([str(c) for c in cmd])
             return types.SimpleNamespace(returncode=0, stdout="", stderr="")
 
-        with mock.patch.object(self.m, "run", side_effect=fake_run):
+        with mock.patch.dict(os.environ, {"AGY_UNPATCHED_OFFICIAL": "0"}, clear=False), \
+                mock.patch.object(self.m, "verify_cli_contract_g2") as cli_patched, \
+                mock.patch.object(self.m, "_detect_candidate_agy_version", return_value="1.5.29"), \
+                mock.patch.object(self.m, "run", side_effect=fake_run):
             detail = self.m.patch_g2(stage)
         self.assertIn("acp-only", detail)
+        cli_patched.assert_called_once()
+        ps_patched = json.loads((stage / "patch-state.json").read_text(encoding="utf-8"))
+        self.assertFalse(ps_patched["unpatchedOfficial"])
+        self.assertEqual(ps_patched["version"], "1.5.29")
         self.assertEqual(len(seen_cmds), 3)
         self.assertTrue(seen_cmds[0][1].endswith("third_party/agy-context-unlock/agy-patch.py"))
         self.assertIn("--acp-only", seen_cmds[0])
@@ -2624,26 +2651,35 @@ class UpgraderTest(unittest.TestCase):
         self.assertEqual(len(g3_calls), 2)
         self.assertIn("via uspro", note)
 
-        # 5. live_g4 rotates on both structured tuple and raised VALIDATION_REQUIRED errors
+        # 5. live_g4 halts IMMEDIATELY on first VALIDATION_REQUIRED (tuple or raised) without cross-account probe replay
         g4_calls = []
 
-        def fake_g4_verify(stage_arg, binary_arg, auth):
+        def fake_g4_verify_tuple(stage_arg, binary_arg, auth):
             acct = auth[0].parent.parent.parent.name if "accounts" in str(auth[0]) else "tr20x"
             g4_calls.append(acct)
-            if len(g4_calls) == 1:
-                return False, 403, "account_verification_required", "HTTP 403 VALIDATION_REQUIRED: verify your account"
-            if len(g4_calls) == 2:
-                raise RuntimeError("text probe: HTTP 403 VALIDATION_REQUIRED")
-            return True, 200, "", "200 end_turn 'OK' 1.2s"
+            return False, 403, "account_verification_required", "HTTP 403 VALIDATION_REQUIRED: verify your account"
 
         with mock.patch.object(self.m, "resin_settings", return_value={"token": "r", "host": "resin:2260"}), \
-                mock.patch.object(self.m, "_live_g4_on", side_effect=fake_g4_verify), \
+                mock.patch.object(self.m, "_live_g4_on", side_effect=fake_g4_verify_tuple), \
+                mock.patch.object(self.m, "log") as mock_log:
+            with self.assertRaisesRegex(RuntimeError, "verification required"):
+                self.m.live_g4(self.root, self.root / "bin", view_live)
+        self.assertEqual(g4_calls, ["tr20x"])
+        self.assertTrue(any("ALERT:" in str(c) for c in mock_log.call_args_list))
+
+        g4_raised_calls = []
+
+        def fake_g4_verify_raised(stage_arg, binary_arg, auth):
+            acct = auth[0].parent.parent.parent.name if "accounts" in str(auth[0]) else "tr20x"
+            g4_raised_calls.append(acct)
+            raise RuntimeError("text probe: HTTP 403 VALIDATION_REQUIRED")
+
+        with mock.patch.object(self.m, "resin_settings", return_value={"token": "r", "host": "resin:2260"}), \
+                mock.patch.object(self.m, "_live_g4_on", side_effect=fake_g4_verify_raised), \
                 mock.patch.object(self.m, "log"):
-            detail = self.m.live_g4(self.root, self.root / "bin", view_live)
-        self.assertEqual(g4_calls, ["tr20x", "uspro", "acc3"])
-        self.assertIn("via acc3", detail)
-        self.assertIn("tr20x: verification_required", detail)
-        self.assertIn("uspro: verification_required", detail)
+            with self.assertRaisesRegex(RuntimeError, "verification required"):
+                self.m.live_g4(self.root, self.root / "bin", view_live)
+        self.assertEqual(g4_raised_calls, ["tr20x"])
 
         # 6. live_g4 fails cleanly if every candidate hits verification_required
         def all_verify(stage_arg, binary_arg, auth):
@@ -4618,6 +4654,155 @@ class UpgraderTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         lr_app.assert_not_called()
         self.assertEqual(m.load_state()["candidate"]["state"], "approved")
+
+    def test_probe_auth_candidates_skips_disk_tos_tripped_offline(self):
+        m = self.m
+        accounts = [
+            {"id": "primary", "primary": True, "enabled": True},
+            {"id": "acc-b", "primary": False, "enabled": True},
+            {"id": "acc-c", "primary": False, "enabled": True},
+        ]
+        (m.DATA / "accounts.json").write_text(json.dumps({"accounts": accounts}), encoding="utf-8")
+        tok_b = m.DATA / "accounts" / "acc-b" / ".gemini/antigravity-cli/antigravity-oauth-token"
+        tok_c = m.DATA / "accounts" / "acc-c" / ".gemini/antigravity-cli/antigravity-oauth-token"
+        tok_b.parent.mkdir(parents=True, exist_ok=True)
+        tok_c.parent.mkdir(parents=True, exist_ok=True)
+        tok_b.write_text("{}", encoding="utf-8")
+        tok_c.write_text("{}", encoding="utf-8")
+        m.TOKEN.parent.mkdir(parents=True, exist_ok=True)
+        m.TOKEN.write_text("{}", encoding="utf-8")
+        (m.DATA / "tos-tripped").write_text("{}", encoding="utf-8")
+        (m.DATA / "accounts" / "acc-b" / "tos-tripped").write_text("{}", encoding="utf-8")
+
+        cands = m.probe_auth_candidates(pool_view=None, from_host=True)
+        self.assertEqual([c[0] for c in cands], ["acc-c"])
+
+    def test_iter3_g4_halts_on_tos_and_offline_verify_required_gates(self):
+        import subprocess
+
+        m = self.m
+        # 1. probe_auth_candidates skips offline verify-required markers (primary & child) with warning
+        accounts = [
+            {"id": "primary", "primary": True, "enabled": True},
+            {"id": "acc-b", "primary": False, "enabled": True},
+            {"id": "acc-c", "primary": False, "enabled": True},
+        ]
+        (m.DATA / "accounts.json").write_text(json.dumps({"accounts": accounts}), encoding="utf-8")
+        for aid in ("acc-b", "acc-c"):
+            tok = m.DATA / "accounts" / aid / ".gemini/antigravity-cli/antigravity-oauth-token"
+            tok.parent.mkdir(parents=True, exist_ok=True)
+            tok.write_text("{}", encoding="utf-8")
+        m.TOKEN.parent.mkdir(parents=True, exist_ok=True)
+        m.TOKEN.write_text("{}", encoding="utf-8")
+        (m.DATA / "verify-required").write_text('{"verificationRequired":true}', encoding="utf-8")
+        (m.DATA / "accounts" / "acc-b" / "verify-required").write_text('{"verificationRequired":true}', encoding="utf-8")
+
+        with mock.patch.object(m, "log") as mock_log:
+            cands = m.probe_auth_candidates(pool_view=None, from_host=True)
+        self.assertEqual([c[0] for c in cands], ["acc-c"])
+        self.assertTrue(any("verify-required" in str(c) for c in mock_log.call_args_list))
+
+        # 2. live_g4 halts IMMEDIATELY on first ToS 403 without cross-account probe replay
+        (m.DATA / "verify-required").unlink()
+        (m.DATA / "accounts" / "acc-b" / "verify-required").unlink()
+        tos_calls = []
+
+        def fake_g4_tos(stage_arg, binary_arg, auth):
+            acct = auth[0].parent.parent.parent.name if "accounts" in str(auth[0]) else "primary"
+            tos_calls.append(acct)
+            return False, 403, "permission_error", "HTTP 403 PERMISSION_DENIED: TOS_VIOLATION - submit an appeal"
+
+        with mock.patch.object(m, "_live_g4_on", side_effect=fake_g4_tos), \
+                mock.patch.object(m, "log") as tos_log:
+            with self.assertRaisesRegex(RuntimeError, "ToS 403"):
+                m.live_g4(self.root, self.root / "bin", {"primary": {"rem5h": 0.9}, "acc-b": {"rem5h": 0.8}, "acc-c": {"rem5h": 0.7}})
+        self.assertEqual(tos_calls, ["primary"])
+        self.assertTrue(any("ALERT:" in str(c) for c in tos_log.call_args_list))
+
+        # 3. gateway_release.sh offline verify-required gate: blocks single-primary or >=2 enabled accounts with verify-required
+        opt_root = self.root / "opt" / "gw-rel-verify"
+        (opt_root / "bin").mkdir(parents=True)
+        (opt_root / "Dockerfile").write_text("FROM scratch\n")
+        (opt_root / "bin" / "agy-acp-gateway").write_text("old-gw")
+        (opt_root / "data" / "agy" / "1.5.29-aaaa").mkdir(parents=True)
+        (opt_root / "data" / "agy" / "1.5.29-aaaa" / "agy-acp-900k").write_text("agy-bin")
+        (opt_root / "data" / "agy" / "current").symlink_to("1.5.29-aaaa")
+
+        def make_rel(name):
+            rdir = opt_root / "releases" / name
+            (rdir / "bin").mkdir(parents=True)
+            (rdir / "bin" / "agy-acp-gateway").write_text("new-gw-" + name)
+            sha = m.sha256(rdir / "bin" / "agy-acp-gateway")
+            (rdir / "manifest.json").write_text(json.dumps({"artifacts": {"gateway": sha}}))
+            rsh = rdir / "release.sh"
+            rsh.write_text((HERE / "gateway_release.sh").read_text(encoding="utf-8"), encoding="utf-8")
+            rsh.chmod(0o755)
+            return rdir
+
+        # Single-primary with data/verify-required -> refuses release
+        (opt_root / "data" / "verify-required").write_text("{}", encoding="utf-8")
+        rel1 = make_rel("20261212-single-verify")
+        r1 = subprocess.run(["sh", str(rel1 / "release.sh")], env=dict(os.environ, AGY_PROD_ROOT=str(opt_root)), capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r1.returncode, 0)
+        self.assertIn("verify-required", r1.stderr)
+        self.assertEqual((rel1 / "result").read_text().strip(), "NOT_STARTED")
+
+        # Multi-account with 2 enabled accounts carrying verify-required -> refuses release (pool halt threshold)
+        (opt_root / "data" / "accounts.json").write_text(json.dumps({"accounts": [
+            {"id": "primary", "primary": True, "enabled": True, "schedState": "active"},
+            {"id": "acc-b", "primary": False, "enabled": True, "schedState": "active"},
+            {"id": "acc-c", "primary": False, "enabled": True, "schedState": "active"},
+        ]}), encoding="utf-8")
+        (opt_root / "data" / "accounts" / "acc-b").mkdir(parents=True, exist_ok=True)
+        (opt_root / "data" / "accounts" / "acc-b" / "verify-required").write_text("{}", encoding="utf-8")
+        rel2 = make_rel("20261212-two-verify")
+        r2 = subprocess.run(["sh", str(rel2 / "release.sh")], env=dict(os.environ, AGY_PROD_ROOT=str(opt_root)), capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r2.returncode, 0)
+        self.assertIn("pool halt threshold", r2.stderr)
+        self.assertEqual((rel2 / "result").read_text().strip(), "NOT_STARTED")
+
+    def test_iter4_verify_cli_contract_g2_and_patch_state(self):
+        m = self.m
+        fake_bin = self.root / "fake-agy-1530"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+        def ok_run(cmd, **kw):
+            if cmd[1:] == ["--help"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout="Usage: agy -p --output-format json --gemini_dir DIR --app_data_dir DIR\nCommands:\n  models\n  acp\n",
+                    stderr="",
+                )
+            if cmd[1:] == ["acp", "--help"]:
+                return types.SimpleNamespace(
+                    returncode=0,
+                    stdout="Usage: agy acp --process-per-session --agent NAME --disable-telemetry\n",
+                    stderr="",
+                )
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
+
+        with mock.patch.object(m, "run", side_effect=ok_run):
+            m.verify_cli_contract_g2(fake_bin)
+
+        # Root --help exposing --disable-telemetry must fail G2 contract gate
+        def bad_root_run(cmd, **kw):
+            if cmd[1:] == ["--help"]:
+                return types.SimpleNamespace(returncode=0, stdout="-p --output-format --gemini_dir --app_data_dir models --disable-telemetry", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="--process-per-session --agent --disable-telemetry", stderr="")
+
+        with mock.patch.object(m, "run", side_effect=bad_root_run):
+            with self.assertRaisesRegex(RuntimeError, "--disable-telemetry"):
+                m.verify_cli_contract_g2(fake_bin)
+
+        # Missing acp --process-per-session must fail G2 contract gate
+        def bad_acp_run(cmd, **kw):
+            if cmd[1:] == ["--help"]:
+                return types.SimpleNamespace(returncode=0, stdout="-p --output-format --gemini_dir --app_data_dir models", stderr="")
+            return types.SimpleNamespace(returncode=0, stdout="--agent --disable-telemetry", stderr="")
+
+        with mock.patch.object(m, "run", side_effect=bad_acp_run):
+            with self.assertRaisesRegex(RuntimeError, "--process-per-session"):
+                m.verify_cli_contract_g2(fake_bin)
 
 
 if __name__ == "__main__":

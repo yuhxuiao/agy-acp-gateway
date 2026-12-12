@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net/http"
 	"os"
 	"os/exec"
@@ -548,7 +549,7 @@ func FetchOfficialQuota(force bool) QuotaSnapshot {
 	if hasCache {
 		lastTurn := lastGatewayTurn.Load()
 		resetPassed := age >= 30*time.Second && quotaHasExpiredReset(snap, now)
-		needBg := attemptAge >= cooldown && (age >= 15*time.Minute || (age >= 10*time.Minute && lastTurn > cachedQuotaAt.Unix()) || resetPassed)
+		needBg := QuotaAutoPoll && attemptAge >= cooldown && (age >= 15*time.Minute || (age >= 10*time.Minute && lastTurn > cachedQuotaAt.Unix()) || resetPassed)
 		if needBg {
 			startBackgroundQuotaRefresh()
 		}
@@ -616,22 +617,40 @@ func resolveIsolatedAgyHome(pureDir string) string {
 	return qh
 }
 
-func resolvePrimaryUpstreamProxy() string {
+func resolvePrimaryUpstreamProxyChecked() (string, error) {
 	proxy := gwcfg.Current().UpstreamProxy
 	if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
 		if acc, ok := GlobalAccountManager.GetPrimaryAccount(); ok {
-			if resolved := GlobalAccountManager.ResolveAccountProxy(acc); resolved != "" {
-				return resolved
-			}
+			return GlobalAccountManager.ResolveAccountProxyChecked(acc)
 		}
 	}
-	return proxy
+	return proxy, nil
+}
+
+func resolvePrimaryUpstreamProxy() string {
+	resolved, err := resolvePrimaryUpstreamProxyChecked()
+	if err != nil {
+		return ""
+	}
+	return resolved
 }
 
 // quotaCmdEnv builds the sanitized subprocess environment for `<agy> -p /usage --output-format json`.
 func quotaCmdEnv(baseEnv []string) []string {
+	return quotaCmdEnvWithProxy(baseEnv, resolvePrimaryUpstreamProxy())
+}
+
+// quotaCmdEnvChecked fails closed if the primary account has an invalid or unresolvable explicit proxy.
+func quotaCmdEnvChecked(baseEnv []string) ([]string, error) {
+	proxy, err := resolvePrimaryUpstreamProxyChecked()
+	if err != nil {
+		return nil, err
+	}
+	return quotaCmdEnvWithProxy(baseEnv, proxy), nil
+}
+
+func quotaCmdEnvWithProxy(baseEnv []string, proxy string) []string {
 	quotaHome := resolveIsolatedAgyHome(PureApiHome)
-	proxy := resolvePrimaryUpstreamProxy()
 	env := make([]string, 0, len(baseEnv)+14)
 	hasSSH := false
 	for _, kv := range baseEnv {
@@ -707,14 +726,42 @@ func auxCLILockFilePath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("agy-aux-cli-%d.lock", os.Getuid()))
 }
 
-// acquireAuxCLISlot serializes auxiliary `agy` CLI subprocesses (`/usage`, `/credits`, `models`)
-// to 1 host-wide concurrent execution on <=2 vCPU hosts via an in-process semaphore plus a
-// cross-process flock in the shared state directory so primary and child workers never thrash
-// a single physical core.
-func acquireAuxCLISlot(ctx context.Context) (func(), error) {
-	if auxCLINumCPUFn() > 2 {
-		return func() {}, nil
+// sleepAuxCLIJitter staggers background/batch auxiliary CLI refreshes OUTSIDE the global lock
+// so multiple pooled accounts never stampede upstream in lockstep AND never hold .agy-aux-cli.lock
+// while sleeping (keeping interactive single-account refreshes and 5-account batch refreshes fast).
+func sleepAuxCLIJitter(ctx context.Context) error {
+	if testing.Testing() || AuxCLIJitterMs <= 0 {
+		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	maxMs := AuxCLIJitterMs
+	minMs := maxMs * 3 / 8
+	if minMs < 0 {
+		minMs = 0
+	}
+	waitMs := minMs
+	if maxMs > minMs {
+		waitMs += rand.Intn(maxMs - minMs + 1)
+	}
+	if waitMs <= 0 {
+		return nil
+	}
+	jTimer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+	defer jTimer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-jTimer.C:
+		return nil
+	}
+}
+
+// acquireAuxCLISlot serializes auxiliary `agy` CLI subprocesses (`/usage`, `/credits`, `models`)
+// to 1 host-wide concurrent execution across ALL CPU counts via an in-process semaphore plus a
+// cross-process flock in the shared state directory. It never sleeps while holding the lock.
+func acquireAuxCLISlot(ctx context.Context) (func(), error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -783,6 +830,28 @@ func acquireAuxCLISlotBounded(parent context.Context, queueTimeout time.Duration
 	return acquireAuxCLISlot(qCtx)
 }
 
+func recordQuotaProxyError(proxyErr error) QuotaSnapshot {
+	errMsg := "primary proxy misconfigured: " + gwcfg.RedactSecretsInString(proxyErr.Error())
+	quotaMu.Lock()
+	defer quotaMu.Unlock()
+	nowErr := time.Now()
+	lastQuotaAttemptAt = nowErr
+	quotaBackoffSteps++
+	if cachedQuota != nil {
+		return markQuotaStaleLocked(errMsg)
+	}
+	nowErrISO := nowErr.UTC().Format(time.RFC3339)
+	errSnap := QuotaSnapshot{
+		Status:      "error",
+		UpdatedAt:   nowErrISO,
+		LastErrorAt: nowErrISO,
+		Error:       errMsg,
+		Groups:      []QuotaGroup{},
+	}
+	lastQuotaErr = &errSnap
+	return errSnap
+}
+
 func startBackgroundQuotaRefresh() {
 	if primaryAccountDisabled() {
 		return
@@ -793,16 +862,30 @@ func startBackgroundQuotaRefresh() {
 	// Snapshot binary path, subprocess env, and PureApiHome synchronously on the request goroutine
 	// so background /usage execution never races with subsequent test t.Setenv or config reloads.
 	binPath := quotaAgyBin()
-	cmdEnv := quotaCmdEnv(os.Environ())
+	cmdEnv, proxyErr := quotaCmdEnvChecked(os.Environ())
+	if proxyErr != nil {
+		snap := recordQuotaProxyError(proxyErr)
+		LogEvent("QUOTA_PROXY_ERR", snap.Error, nil)
+		quotaRefreshing.Store(false)
+		return
+	}
 	pureHome := PureApiHome
 	go func(bin string, env []string, home string) {
 		defer quotaRefreshing.Store(false)
+		// Stagger background refresh OUTSIDE the global aux CLI lock so pooled workers desynchronize in parallel.
+		if sleepAuxCLIJitter(context.Background()) != nil {
+			return
+		}
 		_ = fetchOfficialQuotaSyncWithHome(bin, env, home)
 	}(binPath, cmdEnv, pureHome)
 }
 
 func fetchOfficialQuotaSync() QuotaSnapshot {
-	return fetchOfficialQuotaSyncWithHome(quotaAgyBin(), quotaCmdEnv(os.Environ()), PureApiHome)
+	cmdEnv, proxyErr := quotaCmdEnvChecked(os.Environ())
+	if proxyErr != nil {
+		return recordQuotaProxyError(proxyErr)
+	}
+	return fetchOfficialQuotaSyncWithHome(quotaAgyBin(), cmdEnv, PureApiHome)
 }
 
 func fetchOfficialQuotaSyncWith(binPath string, cmdEnv []string) QuotaSnapshot {
@@ -1170,7 +1253,11 @@ func InvalidatePrimaryQuotaTierCache(overrideTier string) {
 }
 
 func fetchOfficialQuotaDo() QuotaSnapshot {
-	return fetchOfficialQuotaDoWithHome(quotaAgyBin(), quotaCmdEnv(os.Environ()), PureApiHome)
+	cmdEnv, proxyErr := quotaCmdEnvChecked(os.Environ())
+	if proxyErr != nil {
+		return recordQuotaProxyError(proxyErr)
+	}
+	return fetchOfficialQuotaDoWithHome(quotaAgyBin(), cmdEnv, PureApiHome)
 }
 
 func fetchOfficialQuotaDoWith(binPath string, cmdEnv []string) QuotaSnapshot {
@@ -4070,6 +4157,7 @@ func buildDisabledPrimaryDashboardSkeleton() map[string]any {
 	nowISO := time.Now().UTC().Format(time.RFC3339)
 	snap := gwcfg.Current()
 	tosTripped, tosReason := IsTosTripped()
+	poolHalt := CurrentPoolHaltState()
 	memStat := readCgroupMemoryStatus()
 	globalIdleRaw := effectiveGlobalIdleTarget()
 	globalMaxW := globalIdleRaw
@@ -4115,6 +4203,9 @@ func buildDisabledPrimaryDashboardSkeleton() map[string]any {
 			"cgroupUsagePct":            roundTo(memStat.UsagePct, 2),
 			"tosTripped":                tosTripped,
 			"tosTrippedReason":          tosReason,
+			"poolHalted":                poolHalt.Halted,
+			"poolHaltReason":            poolHalt.Reason,
+			"poolHalt":                  poolHalt,
 			"argonDegradationDetected":  argonDegradationDetectedTotal.Load(),
 			"argonDegradationRecovered": argonDegradationRecoveredTotal.Load(),
 			"cacheBurnWarnings":         cacheBurnWarningsTotal.Load(),
@@ -4328,6 +4419,7 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 	canaryRoutes := summarizeCanaryRoutes(liveSessions, windows["rolling5h"])
 	cacheWarnings := summarizeCacheWarnings(liveSessions)
 	tosTripped, tosReason := IsTosTripped()
+	poolHalt := CurrentPoolHaltState()
 	slotSnap := gw.CollectWorkerSlots(now)
 	memStat := readCgroupMemoryStatus()
 	globalIdleRaw := effectiveGlobalIdleTarget()
@@ -4381,6 +4473,9 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 			"cgroupUsagePct":            roundTo(memStat.UsagePct, 2),
 			"tosTripped":                tosTripped,
 			"tosTrippedReason":          tosReason,
+			"poolHalted":                poolHalt.Halted,
+			"poolHaltReason":            poolHalt.Reason,
+			"poolHalt":                  poolHalt,
 			"argonDegradationDetected":  argonDegradationDetectedTotal.Load(),
 			"argonDegradationRecovered": argonDegradationRecoveredTotal.Load(),
 			"cacheBurnWarnings":         cacheBurnWarningsTotal.Load(),

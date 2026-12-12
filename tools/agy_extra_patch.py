@@ -1218,6 +1218,8 @@ def main():
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--in-place", action="store_true")
     mode.add_argument("--check", action="store_true")
+    mode.add_argument("--inspect-only", action="store_true",
+                      help="Read-only check for unpatched official binaries: verify native per-trajectory session-id")
     args = ap.parse_args()
 
     try:
@@ -1239,6 +1241,18 @@ def main():
         func_label = layout.get("func_label", p["func"])
         note = f" ({layout['note']})" if layout.get("note") else ""
         print(f"[i] {p['id']}: {func_label} @ {va:#x} state={state}{note}")
+
+    if args.inspect_only:
+        sid_rows = [r for r in results if r[0].get("id") == "codeassist-per-trajectory-session-id"]
+        if not sid_rows:
+            print("error: codeassist-per-trajectory-session-id check missing from inspect results")
+            return 2
+        sid_state = sid_rows[0][4]
+        if sid_state != "native":
+            print(f"error: unpatched official binary requires codeassist-per-trajectory-session-id state=native, got state={sid_state}")
+            return 2
+        print("[=] inspect-only passed: native per-trajectory session-id verified without modifying binary")
+        return 0
 
     if args.check:
         return 0 if not pending else 1

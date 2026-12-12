@@ -64,12 +64,11 @@ func TestRealRequestPathKeepsOriginalClassificationForRegionText(t *testing.T) {
 		t.Fatalf("real request path must keep original tos classification, got blocked=%v state=%q", blocked, state)
 	}
 
-	// 401：即便错误正文里带地区措辞，仍按改动前的既有分类处理。原文包含 "not eligible"，
-	// 会先命中 isToSOrBanError 的通用关键字而归类为 ban（这是改动前就存在的行为，本次不动）。
+	// 401 + 地区资格错误：在 RecordAccountOutcome 中必须先排除地区资格错误，不得误判为永久封号 (tos_tripped)，应走正常鉴权冷却 (auth_error)。
 	am2, _ := setupRound3AccountTestEnv(t)
 	am2.RecordAccountOutcome("acct-c", "gemini-4-neon", http.StatusUnauthorized, "authentication_error", "", regionEligibilityErr)
-	if blocked, state, _, _ := am2.isAccountHardBlocked("acct-c", now); !blocked || state != "tos_tripped" {
-		t.Fatalf("real request path must keep original classification, got blocked=%v state=%q", blocked, state)
+	if blocked, state, _, _ := am2.isAccountHardBlocked("acct-c", now); !blocked || state != "auth_error" {
+		t.Fatalf("401 with region eligibility text must classify as auth_error (not tos_tripped), got blocked=%v state=%q", blocked, state)
 	}
 }
 

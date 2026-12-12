@@ -385,18 +385,19 @@ func lookupCachedPeerQuota(cacheKey string) (QuotaSnapshot, time.Time, bool) {
 	return QuotaSnapshot{}, time.Time{}, false
 }
 
-// getPeerQuotaFreshOrTrigger returns a cached QuotaSnapshot for accountID if fresh (<20m)
-// and triggers a throttled non-blocking /api/internal/quota-lite refresh when missing or >60s old.
-func getPeerQuotaFreshOrTrigger(accountID string, dashPort int, now time.Time) (QuotaSnapshot, bool) {
+// getPeerQuotaForScheduler returns the latest cached QuotaSnapshot for accountID, whether it is
+// fresh (<20m), and whether any cached snapshot exists (so callers can still retain active resetAt
+// exhaustion locally after 20m). Triggers a throttled non-blocking refresh when QuotaAutoPoll is enabled.
+func getPeerQuotaForScheduler(accountID string, dashPort int, now time.Time) (snap QuotaSnapshot, fresh bool, hasSnap bool) {
 	if dashPort <= 0 {
-		return QuotaSnapshot{}, false
+		return QuotaSnapshot{}, false, false
 	}
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", dashPort)
 	cacheKey := accountID + "|" + baseURL
 	cachedQuota, fetchedAt, ok := lookupCachedPeerQuota(cacheKey)
 	peerDashCacheMu.Lock()
 	lastAttempt := peerQuotaLiteLastAttempt[cacheKey]
-	shouldTrigger := !testing.Testing() &&
+	shouldTrigger := QuotaAutoPoll && !testing.Testing() &&
 		(!ok || now.Sub(fetchedAt) > 60*time.Second) &&
 		now.Sub(lastAttempt) > 10*time.Second
 	if shouldTrigger {
@@ -415,10 +416,20 @@ func getPeerQuotaFreshOrTrigger(accountID string, dashPort int, now time.Time) (
 			_, _, _ = fetchPeerQuotaLite(p, false, k)
 		}(peer, fallbackKey)
 	}
-	if !ok || now.Sub(fetchedAt) > 20*time.Minute {
+	if !ok {
+		return QuotaSnapshot{}, false, false
+	}
+	return cachedQuota, now.Sub(fetchedAt) <= 20*time.Minute, true
+}
+
+// getPeerQuotaFreshOrTrigger returns a cached QuotaSnapshot for accountID if fresh (<20m)
+// and triggers a throttled non-blocking /api/internal/quota-lite refresh when missing or >60s old.
+func getPeerQuotaFreshOrTrigger(accountID string, dashPort int, now time.Time) (QuotaSnapshot, bool) {
+	snap, fresh, hasSnap := getPeerQuotaForScheduler(accountID, dashPort, now)
+	if !hasSnap || !fresh {
 		return QuotaSnapshot{}, false
 	}
-	return cachedQuota, true
+	return snap, true
 }
 
 // fetchPeerQuotaLite fetches lightweight quota state from a child worker's GET /api/internal/quota-lite
@@ -1039,10 +1050,14 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 			globalLogical = govSnap.GlobalLogicalSessions
 			globalHibernated = govSnap.GlobalHibernatedSessions
 		}
+		poolHalt := GlobalAccountManager.GetPoolHaltState()
 		return map[string]any{
-			"routing": rCfg.ForAPI(),
-			"groups":  sanitizeGroupsForDashboard(GlobalAccountManager.ListGroups()),
+			"routing":  rCfg.ForAPI(),
+			"groups":   sanitizeGroupsForDashboard(GlobalAccountManager.ListGroups()),
+			"poolHalt": poolHalt,
 			"poolStats": map[string]any{
+				"poolHalted":                poolHalt.Halted,
+				"poolHaltReason":            poolHalt.Reason,
 				"totalAccounts":             len(accs),
 				"enabledAccounts":           enabledCnt,
 				"healthyAccounts":           healthyCnt,
@@ -1381,6 +1396,10 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	aggGw["maxConcurrentPrompts"] = totalMaxPrompts
 	aggGw["tosTripped"] = anyTosTripped
 	aggGw["tosTrippedReason"] = tosReason
+	poolHalt := CurrentPoolHaltState()
+	aggGw["poolHalted"] = poolHalt.Halted
+	aggGw["poolHaltReason"] = poolHalt.Reason
+	aggGw["poolHalt"] = poolHalt
 	aggGw["engineAlive"] = anyEngineAlive
 	aggGw["binarySwitchPending"] = anySwitchPending
 	aggGw["agentModeSwitchPending"] = anyModeSwitchPending

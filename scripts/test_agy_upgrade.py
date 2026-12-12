@@ -139,9 +139,10 @@ class UpgradeGateTests(unittest.TestCase):
     def test_failed_install_restores_both_binaries_and_manifest(self):
         (self.root/"bin").mkdir()
         expected = {}
-        for name in [*upgrade.FILES.values(), "agy-acp-900k.manifest.json"]:
+        for name in [*upgrade.FILES.values(), "agy-acp-900k.manifest.json", "patch-state.json"]:
             expected[name] = ("old-"+name).encode()
             (self.root/"bin"/name).write_bytes(expected[name])
+        (self.stage/"patch-state.json").write_text('{"unpatchedOfficial":true,"version":"1.5.30"}\n', encoding="utf-8")
         with patch.object(upgrade, "ROOT", self.root), patch.object(upgrade, "STATE", self.root/"state"), \
              patch.object(upgrade, "run"), patch.object(upgrade, "probe_metadata"), \
              patch.object(probe, "run_probe", return_value={"ok": False}):
@@ -150,6 +151,18 @@ class UpgradeGateTests(unittest.TestCase):
         for name, original in expected.items():
             self.assertEqual((self.root/"bin"/name).read_bytes(), original)
         self.assertTrue((self.root/"state/last-backup.json").exists())
+
+    def test_install_copies_patch_state_json_on_success(self):
+        (self.root/"bin").mkdir()
+        for name in [*upgrade.FILES.values(), "agy-acp-900k.manifest.json"]:
+            (self.root/"bin"/name).write_bytes(("old-"+name).encode())
+        patch_state_body = '{"unpatchedOfficial":true,"version":"1.5.30"}\n'
+        (self.stage/"patch-state.json").write_text(patch_state_body, encoding="utf-8")
+        with patch.object(upgrade, "ROOT", self.root), patch.object(upgrade, "STATE", self.root/"state"), \
+             patch.object(upgrade, "run"), patch.object(upgrade, "probe_metadata"), \
+             patch.object(probe, "run_probe", return_value={"ok": True}):
+            upgrade.install(self.stage)
+        self.assertEqual((self.root/"bin/patch-state.json").read_text(encoding="utf-8"), patch_state_body)
 
     def test_unverified_install_does_not_stop_running_service(self):
         self.manifest["checks"]["contract"]["passed"] = False
@@ -1137,7 +1150,7 @@ class UpgradeGateTests(unittest.TestCase):
         self.assertIn("[Gate 2]", out_full.getvalue())
         self.assertEqual(full_bin.read_bytes()[text_off + g1_off:text_off + g1_off + len(up.RET_TRUE_X64)], up.RET_TRUE_X64)
 
-        # --- 5. scripts/agy_upgrade.py patch_candidate wires --acp-only and G5a media strict check ---
+        # --- 5. scripts/agy_upgrade.py patch_candidate defaults to AGY_UNPATCHED_OFFICIAL=1 and wires patching only when opted out ---
         official_dummy = self.root / "official-agy"
         official_dummy.write_bytes(b"dummy")
         stage_dir = self.root / "stage-acp-wire"
@@ -1152,9 +1165,32 @@ class UpgradeGateTests(unittest.TestCase):
                 rpath.write_text(json.dumps({"ok": True, "generation_requests": 0}), encoding="utf-8")
 
         with patch.dict(os.environ, {}, clear=False), \
+                patch.object(upgrade, "verify_cli_contract_g2") as cli_unpatched, \
+                patch.object(upgrade, "version", return_value="1.5.30"), \
                 patch.object(upgrade, "run", side_effect=fake_patch_run):
             os.environ.pop("AGY_SKIP_G5_MEDIA_CHECK", None)
+            os.environ.pop("AGY_UNPATCHED_OFFICIAL", None)
             upgrade.patch_candidate(official_dummy, stage_dir, dry=False)
+        cli_unpatched.assert_called_once()
+        ps1 = json.loads((stage_dir / "patch-state.json").read_text(encoding="utf-8"))
+        self.assertTrue(ps1["unpatchedOfficial"])
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertTrue(seen_cmds[0][1].endswith("tools/agy_extra_patch.py"))
+        self.assertIn("--inspect-only", seen_cmds[0])
+        self.assertTrue(seen_cmds[1][1].endswith("tools/agy_media_strict_check.py"))
+
+        seen_cmds.clear()
+        stage_dir2 = self.root / "stage-acp-wire-patched"
+        stage_dir2.mkdir()
+        with patch.dict(os.environ, {"AGY_UNPATCHED_OFFICIAL": "0"}, clear=False), \
+                patch.object(upgrade, "verify_cli_contract_g2") as cli_patched, \
+                patch.object(upgrade, "version", return_value="1.5.29"), \
+                patch.object(upgrade, "run", side_effect=fake_patch_run):
+            os.environ.pop("AGY_SKIP_G5_MEDIA_CHECK", None)
+            upgrade.patch_candidate(official_dummy, stage_dir2, dry=False)
+        cli_patched.assert_called_once()
+        ps2 = json.loads((stage_dir2 / "patch-state.json").read_text(encoding="utf-8"))
+        self.assertFalse(ps2["unpatchedOfficial"])
         self.assertIn("--acp-only", seen_cmds[0])
         self.assertTrue(seen_cmds[0][1].endswith("third_party/agy-context-unlock/agy-patch.py"))
         self.assertTrue(seen_cmds[-1][1].endswith("tools/agy_media_strict_check.py"))
@@ -1837,7 +1873,9 @@ class UpgradeGateTests(unittest.TestCase):
         stage_ok = self.root / "stage-g2-unlink"
         stage_ok.mkdir()
         (stage_ok / "agy-official").write_bytes(b"official-bin-payload")
-        with patch.object(mod, "run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")):
+        with patch.object(mod, "verify_cli_contract_g2"), \
+                patch.object(mod, "_detect_candidate_agy_version", return_value="1.5.30"), \
+                patch.object(mod, "run", return_value=types.SimpleNamespace(returncode=0, stdout="", stderr="")):
             mod.patch_g2(stage_ok)
         self.assertTrue((stage_ok / "agy-acp-900k").is_file())
         self.assertFalse((stage_ok / "agy-official").exists())

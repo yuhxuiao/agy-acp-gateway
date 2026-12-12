@@ -695,15 +695,23 @@ func TestTransient32603BackoffRetryPreservesWarmSession(t *testing.T) {
 	rpcRetryBackoffs = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
 	t.Cleanup(func() { rpcRetryBackoffs = origBackoffs })
 
-	// 1. Error classification truth table
+	// 1. Error classification truth table (C5: 429/529 do NOT retry inside session, while preserving warm session)
 	retryableCases := []error{
-		&acpRPCError{Raw: `{"code":-32603,"message":"503 MODEL_CAPACITY_EXHAUSTED: transient upstream rpc failure"}`},
+		&acpRPCError{Raw: `{"code":-32603,"message":"503 service unavailable: transient upstream rpc failure"}`},
 		&acpRPCError{Raw: `{"code":-32603,"message":"Internal error"}`},
-		&acpRPCError{Raw: `{"code":-32603,"message":"429 RESOURCE_EXHAUSTED: rate limit exceeded"}`},
 	}
 	for _, err := range retryableCases {
 		if !isRetryableAcpRpcError(err) || !isTransientWarmRpcError(err) {
 			t.Fatalf("expected retryable & transient warm for %v", err)
+		}
+	}
+	transientNoRetryCases := []error{
+		&acpRPCError{Raw: `{"code":-32603,"message":"503 MODEL_CAPACITY_EXHAUSTED: transient upstream rpc failure"}`},
+		&acpRPCError{Raw: `{"code":-32603,"message":"429 RESOURCE_EXHAUSTED: rate limit exceeded"}`},
+	}
+	for _, err := range transientNoRetryCases {
+		if isRetryableAcpRpcError(err) || !isTransientWarmRpcError(err) {
+			t.Fatalf("expected C5 no in-session retry while preserving warm session for %v", err)
 		}
 	}
 	nonRetryableCases := []error{
@@ -770,7 +778,7 @@ func TestTransient32603BackoffRetryPreservesWarmSession(t *testing.T) {
 		sess.mu.Unlock()
 	})
 
-	// Subtest B: Persistent [FAKE_RPC_529] retries 2x (total 3 prompts), returns 529, preserves warm session
+	// Subtest B: Persistent [FAKE_RPC_529] executes once (no 3x in-session multiplication), returns 529, preserves warm session
 	t.Run("persistent 529 preserves warm session without prompt_rpc_error hibernate", func(t *testing.T) {
 		u1 := map[string]any{"role": "user", "content": "warm up 529"}
 		r1, raw1, e1 := doGatewayJSON(context.Background(), baseURL+"/v1/messages", "x-claude-code-session-id", "m3-529-preserve", map[string]any{
@@ -797,8 +805,8 @@ func TestTransient32603BackoffRetryPreservesWarmSession(t *testing.T) {
 		if e2 != nil || r2.StatusCode != 529 {
 			t.Fatalf("expected HTTP 529, got %v %v %s", r2, e2, raw2)
 		}
-		if pCnt := countRecordedSessionRPCs(off, origSid, "session/prompt"); pCnt != 3 {
-			t.Fatalf("expected 3 session/prompt calls (1+2 retries), got %d", pCnt)
+		if pCnt := countRecordedSessionRPCs(off, origSid, "session/prompt"); pCnt != 1 {
+			t.Fatalf("expected 1 session/prompt call (no in-session 429/529 multiplication), got %d", pCnt)
 		}
 		sess.mu.Lock()
 		if sess.SessionID != origSid || sess.MessageCount != 2 || sess.HistoryFingerprint != origFp {

@@ -45,6 +45,13 @@ func main() {
 	if dashboardCreds.err != nil {
 		LogEvent("DASHBOARD_AUTH_CONFIG_ERR", dashboardCreds.err.Error(), nil)
 	}
+	if cfgWarnings := CheckBinaryConfigAlignment(gwcfg.Current()); len(cfgWarnings) > 0 {
+		LogEvent("BINARY_CONFIG_MISMATCH", "Detected potential mismatch between AGY_UNPATCHED_OFFICIAL and context/transcript limits", map[string]any{
+			"binary":            PatchedAgyBin,
+			"unpatchedOfficial": UnpatchedOfficial,
+			"warnings":          cfgWarnings,
+		})
+	}
 	GlobalAccountManager.Init()
 	syncPrimaryPromptSemBeforeServe()
 	publishLoopbackProbeToken()

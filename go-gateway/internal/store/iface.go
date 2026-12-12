@@ -22,6 +22,10 @@ type TurnUsage struct {
 	GenTtftMs                  int                     `json:"genTtftMs,omitempty"`
 	StreamMs                   int                     `json:"streamMs,omitempty"`
 	DecodeTps                  float64                 `json:"decodeTps,omitempty"`
+	// ClientContextFloorTokens (V1) lifts client-facing cache_read_input_tokens when
+	// upstream native checkpointing or truncated rollover drops upstream ctx below the
+	// client's actual history size, without distorting gateway billing/telemetry ledgers.
+	ClientContextFloorTokens int `json:"-"`
 }
 
 // ContextTotal returns the session's actual single-generation prompt context size after this turn.
@@ -41,9 +45,14 @@ func (u *TurnUsage) ClientTokens() (inTok, crTok, outTok int) {
 		return 0, 0, 16
 	}
 	if u.Generations > 1 && (u.ContextInputTokens > 0 || u.ContextCachedTokens > 0) {
-		return u.ContextInputTokens, u.ContextCachedTokens, u.OutputTokens
+		inTok, crTok, outTok = u.ContextInputTokens, u.ContextCachedTokens, u.OutputTokens
+	} else {
+		inTok, crTok, outTok = u.InputTokens, u.CachedReadTokens, u.OutputTokens
 	}
-	return u.InputTokens, u.CachedReadTokens, u.OutputTokens
+	if u.ClientContextFloorTokens > 0 && inTok+crTok < u.ClientContextFloorTokens {
+		crTok += u.ClientContextFloorTokens - (inTok + crTok)
+	}
+	return inTok, crTok, outTok
 }
 
 // TurnHistoryEntry captures one persisted completed turn in gateway.db.
@@ -77,36 +86,38 @@ type TurnHistoryEntry struct {
 
 // SessionSnapshot captures an immutable point-in-time snapshot of a conversation row for SQLite persistence.
 type SessionSnapshot struct {
-	ConvKey              string
-	SessionID            string
-	TenantKey            string
-	CodecKey             string
-	Cwd                  string
-	ModelID              string
-	ThoughtLevel         string
-	ToolFingerprint      string
-	InitToolsJSON        string
-	CurToolsJSON         string
-	SystemText           string
-	InitSystemText       string
-	InitAppendPrompt     string
-	SessionAgentMode     string
-	HibernatedParkedJSON string
-	MsgCount             int
-	HistoryFp            string
-	LastCachedTok        int
-	LastDbStepIdx        int
-	LastGenMetaIdx       int
-	ClientID             string
-	ClientLabel          string
-	Protocol             string
-	SessionReuses        int
-	Rollovers            int
-	State                string
-	CreatedAtMs          int64
-	UpdatedAtMs          int64
-	BlobGen              uint64
-	SnapSeq              uint64
+	ConvKey               string
+	SessionID             string
+	TenantKey             string
+	CodecKey              string
+	Cwd                   string
+	ModelID               string
+	ThoughtLevel          string
+	ToolFingerprint       string
+	InitToolsJSON         string
+	CurToolsJSON          string
+	SystemText            string
+	InitSystemText        string
+	InitAppendPrompt      string
+	SessionAgentMode      string
+	HibernatedParkedJSON  string
+	MsgCount              int
+	HistoryFp             string
+	LastCachedTok         int
+	LastDbStepIdx         int
+	LastCheckpointStepIdx int
+	NativeCheckpointCount int
+	LastGenMetaIdx        int
+	ClientID              string
+	ClientLabel           string
+	Protocol              string
+	SessionReuses         int
+	Rollovers             int
+	State                 string
+	CreatedAtMs           int64
+	UpdatedAtMs           int64
+	BlobGen               uint64
+	SnapSeq               uint64
 }
 
 // TurnMissKey indexes a persisted turn's cache-miss classification by session + token signature.

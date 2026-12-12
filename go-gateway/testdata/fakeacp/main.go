@@ -1231,7 +1231,7 @@ func main() {
 					send(rpcMsg{
 						JSONRPC: "2.0",
 						ID:      reqID,
-						Error:   map[string]any{"code": -32603, "message": "503 MODEL_CAPACITY_EXHAUSTED: transient upstream rpc failure"},
+						Error:   map[string]any{"code": -32603, "message": "503 service unavailable: transient upstream rpc failure"},
 					})
 					return
 				}
@@ -1251,7 +1251,7 @@ func main() {
 						send(rpcMsg{
 							JSONRPC: "2.0",
 							ID:      reqID,
-							Error:   map[string]any{"code": -32603, "message": "503 MODEL_CAPACITY_EXHAUSTED: transient upstream rpc failure"},
+							Error:   map[string]any{"code": -32603, "message": "503 service unavailable: transient upstream rpc failure"},
 						})
 						return
 					}
@@ -1272,7 +1272,7 @@ func main() {
 						send(rpcMsg{
 							JSONRPC: "2.0",
 							ID:      reqID,
-							Error:   map[string]any{"code": -32603, "message": "503 MODEL_CAPACITY_EXHAUSTED: transient upstream rpc failure"},
+							Error:   map[string]any{"code": -32603, "message": "503 service unavailable: transient upstream rpc failure"},
 						})
 						return
 					}

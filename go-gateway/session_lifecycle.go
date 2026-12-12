@@ -211,6 +211,10 @@ type AcpProjectSession struct {
 	lastTurnAssistant             bool
 	PromptStepCount               int
 	LastSeenDbStepIdx             int
+	LastSeenCheckpointStepIdx     int
+	NativeCheckpointCount         int
+	HistoryTruncatedOnRollover    bool
+	LastEstimatedClientTokens     int
 	LastPlannerBatchIdx           int
 	LastPlannerBatchNextPos       int
 	LastPlannerBatchTotal         int
@@ -716,28 +720,29 @@ func NewAcpProjectSessionWithStore(convKey, cwd, systemText, clientID string, st
 		injectedStore = st
 	}
 	return &AcpProjectSession{
-		ConvKey:             convKey,
-		TenantKey:           tk,
-		CodecKey:            ck,
-		hasExplicitCwd:      hasExplicitCwd,
-		Cwd:                 cwd,
-		ClientID:            strings.TrimSpace(clientID),
-		SystemText:          systemText,
-		InitialSystemText:   systemText,
-		Codec:               NewReversibleSessionCodec(ck),
-		McpToHostMap:        make(map[string]string),
-		ParkedCalls:         make(map[string]*ParkedMcpCall),
-		reportedToolCalls:   make(map[string]reportedToolIdentity),
-		CreatedAt:           time.Now(),
-		LastUsedAt:          time.Now(),
-		PromptStepCount:     1,
-		LastSeenDbStepIdx:   -1,
-		LastPlannerBatchIdx: -1,
-		LastSeenGenMetaIdx:  -1,
-		ModelID:             DefaultModelID,
-		ThoughtLevel:        "medium",
-		queueSem:            make(chan struct{}, 1),
-		Store:               injectedStore,
+		ConvKey:                   convKey,
+		TenantKey:                 tk,
+		CodecKey:                  ck,
+		hasExplicitCwd:            hasExplicitCwd,
+		Cwd:                       cwd,
+		ClientID:                  strings.TrimSpace(clientID),
+		SystemText:                systemText,
+		InitialSystemText:         systemText,
+		Codec:                     NewReversibleSessionCodec(ck),
+		McpToHostMap:              make(map[string]string),
+		ParkedCalls:               make(map[string]*ParkedMcpCall),
+		reportedToolCalls:         make(map[string]reportedToolIdentity),
+		CreatedAt:                 time.Now(),
+		LastUsedAt:                time.Now(),
+		PromptStepCount:           1,
+		LastSeenDbStepIdx:         -1,
+		LastSeenCheckpointStepIdx: -1,
+		LastPlannerBatchIdx:       -1,
+		LastSeenGenMetaIdx:        -1,
+		ModelID:                   DefaultModelID,
+		ThoughtLevel:              "medium",
+		queueSem:                  make(chan struct{}, 1),
+		Store:                     injectedStore,
 	}
 }
 
@@ -3504,6 +3509,7 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 		s.syncPhaseLocked()
 		needGenWatermark := s.LastSeenGenMetaIdx < 0
 		needStepWatermark := s.LastSeenDbStepIdx < 0
+		needCpWatermark := s.LastSeenCheckpointStepIdx < 0 && (s.NativeCheckpointCount > 0 || needGenWatermark || needStepWatermark)
 		if !needGenWatermark && !needStepWatermark {
 			if s.LastPlannerBatchIdx < s.LastSeenDbStepIdx {
 				s.LastPlannerBatchIdx = s.LastSeenDbStepIdx
@@ -3513,8 +3519,8 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 		}
 		s.mu.Unlock()
 
-		// Defer opening s.roDB on session/resume wake whenever both watermarks are already known.
-		if needGenWatermark || needStepWatermark {
+		// Defer opening s.roDB on session/resume wake whenever watermarks are already known.
+		if needGenWatermark || needStepWatermark || needCpWatermark {
 			if needGenWatermark {
 				if maxGen := s.readMaxSessionGenMetadataIdx(hibSid); maxGen >= 0 {
 					s.mu.Lock()
@@ -3524,22 +3530,36 @@ func (s *AcpProjectSession) reloadHibernatedSession(hibSid string, toolsCatalog 
 					s.mu.Unlock()
 				}
 			}
-			if maxStep := s.readMaxSessionStepIdx(hibSid); maxStep >= 0 {
-				s.mu.Lock()
-				if needStepWatermark && s.LastSeenDbStepIdx < maxStep {
-					s.LastSeenDbStepIdx = maxStep
+			if needStepWatermark {
+				if maxStep := s.readMaxSessionStepIdx(hibSid); maxStep >= 0 {
+					s.mu.Lock()
+					if s.LastSeenDbStepIdx < maxStep {
+						s.LastSeenDbStepIdx = maxStep
+					}
+					if s.LastPlannerBatchIdx < maxStep {
+						s.LastPlannerBatchIdx = maxStep
+					}
+					s.LastPlannerBatchNextPos = 0
+					s.LastPlannerBatchTotal = 0
+					s.mu.Unlock()
+				} else {
+					s.mu.Lock()
+					s.LastPlannerBatchNextPos = 0
+					s.LastPlannerBatchTotal = 0
+					s.mu.Unlock()
 				}
-				if s.LastPlannerBatchIdx < maxStep {
-					s.LastPlannerBatchIdx = maxStep
+			}
+			if needCpWatermark {
+				if maxCp, ok := s.readLatestCheckpointStepIdxAfter(hibSid, -1); ok && maxCp >= 0 {
+					s.mu.Lock()
+					if s.LastSeenCheckpointStepIdx < maxCp {
+						s.LastSeenCheckpointStepIdx = maxCp
+					}
+					if s.NativeCheckpointCount < 1 {
+						s.NativeCheckpointCount = 1
+					}
+					s.mu.Unlock()
 				}
-				s.LastPlannerBatchNextPos = 0
-				s.LastPlannerBatchTotal = 0
-				s.mu.Unlock()
-			} else {
-				s.mu.Lock()
-				s.LastPlannerBatchNextPos = 0
-				s.LastPlannerBatchTotal = 0
-				s.mu.Unlock()
 			}
 		}
 
@@ -3787,6 +3807,9 @@ func (s *AcpProjectSession) openFreshSession(toolsCatalog []ToolDef, thoughtLeve
 		s.orphanCapStreak = 0
 		s.wasCancelledTurn = false
 		s.LastSeenDbStepIdx = -1
+		s.LastSeenCheckpointStepIdx = -1
+		s.NativeCheckpointCount = 0
+		s.HistoryTruncatedOnRollover = false
 		s.LastPlannerBatchIdx = -1
 		s.LastPlannerBatchNextPos = 0
 		s.LastPlannerBatchTotal = 0
@@ -3865,8 +3888,14 @@ func (s *AcpProjectSession) setClientIdentityLocked(ci ClientIdentity) {
 	if ci.Protocol != "" && (s.Protocol == "" || !isKnownSpecificClientID(s.ClientID) || ci.Known) {
 		s.Protocol = ci.Protocol
 	}
+	if CleanroomExemptPi && s.ClientID == "pi" {
+		s.Codec = nil
+		return
+	}
 	if s.ClientID != prevClientID && s.canRecomputeUnbootedCodecKeyLocked() {
 		s.refreshWorkspaceCodecKeyLocked()
+	} else if s.Codec == nil && s.CodecKey != "" {
+		s.Codec = NewReversibleSessionCodec(s.CodecKey)
 	}
 }
 

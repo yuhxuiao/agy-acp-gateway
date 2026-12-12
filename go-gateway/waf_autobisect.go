@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -178,11 +179,14 @@ func hashBisectCandidates(cands []bisectCandidate) [32]byte {
 
 // WafBisectResult captures the structured outcome of a WAF auto-bisect run.
 type WafBisectResult struct {
-	Healed        bool
-	Learned       string
-	PromptWaf429  bool
-	CleanCacheHit bool
-	ProbesUsed    int
+	Healed             bool
+	Learned            string
+	PromptWaf429       bool
+	CleanCacheHit      bool
+	ProbesUsed         int
+	EffectiveMaxProbes int
+	RateLimited        bool
+	RateLimitReason    string
 }
 
 // WafPrompt429Error indicates that Probe 1 succeeded (baseOK) and Probe 2 reproduced 429
@@ -606,12 +610,99 @@ func runWafAutoBisectAndPersist(ctx context.Context, convKey, prunedSys string, 
 	return res.Healed, res.Learned
 }
 
+// ManualWafBisectMaxProbes bounds operator-triggered single-session WAF bisect probes.
+const (
+	ManualWafBisectMaxProbes = 6
+	manualWafSessionCooldown = 10 * time.Minute
+	manualWafHourlyMax       = 3
+	manualWafDailyMax        = 10
+)
+
+var (
+	manualWafRateMu      sync.Mutex
+	manualWafSessionLast = make(map[string]time.Time)
+	manualWafGlobalHits  []time.Time
+)
+
+func resetManualWafRateLimitForTest() {
+	manualWafRateMu.Lock()
+	manualWafSessionLast = make(map[string]time.Time)
+	manualWafGlobalHits = nil
+	manualWafRateMu.Unlock()
+}
+
+func checkAndConsumeManualWafQuota(convKey string, now time.Time) (bool, string) {
+	key := strings.TrimSpace(convKey)
+	if key == "" {
+		key = "manual-dashboard-bisect"
+	}
+	manualWafRateMu.Lock()
+	defer manualWafRateMu.Unlock()
+
+	if last, ok := manualWafSessionLast[key]; ok && now.Sub(last) < manualWafSessionCooldown {
+		rem := (manualWafSessionCooldown - now.Sub(last)).Round(time.Second)
+		return false, fmt.Sprintf("manual WAF bisect cooldown active for session %s (retry in %s)", key, rem)
+	}
+	for k, ts := range manualWafSessionLast {
+		if now.Sub(ts) >= manualWafSessionCooldown {
+			delete(manualWafSessionLast, k)
+		}
+	}
+
+	dayCutoff := now.Add(-24 * time.Hour)
+	hourCutoff := now.Add(-1 * time.Hour)
+	kept := manualWafGlobalHits[:0]
+	hourHits := 0
+	for _, ts := range manualWafGlobalHits {
+		if ts.After(dayCutoff) {
+			kept = append(kept, ts)
+			if ts.After(hourCutoff) {
+				hourHits++
+			}
+		}
+	}
+	manualWafGlobalHits = kept
+	if hourHits >= manualWafHourlyMax {
+		return false, fmt.Sprintf("manual WAF bisect global hourly limit reached (%d/hour)", manualWafHourlyMax)
+	}
+	if len(manualWafGlobalHits) >= manualWafDailyMax {
+		return false, fmt.Sprintf("manual WAF bisect global daily limit reached (%d/day)", manualWafDailyMax)
+	}
+	manualWafSessionLast[key] = now
+	manualWafGlobalHits = append(manualWafGlobalHits, now)
+	return true, ""
+}
+
 // RunWafAutoBisectDetailed executes WAF auto-bisect and returns a structured WafBisectResult.
 // When Probe 1 succeeds (baseOK) and Probe 2 reproduces 429 (fullHit429) without healing,
 // PromptWaf429 is set to true and any context flag from WithWafPrompt429Flag is marked so
 // HTTP handlers can stamp X-Agy-Waf-Prompt-429: 1 and skip account family cooldown/failover.
 func RunWafAutoBisectDetailed(ctx context.Context, convKey, prunedSys string, rawPromptBlocks []map[string]any) WafBisectResult {
-	if !WafAutoBisectEnabled || isWafBisectInCooldown() {
+	return runWafBisectInternal(ctx, convKey, prunedSys, rawPromptBlocks, 0, false)
+}
+
+// RunManualWafBisectForSession runs a bounded (<=6 probes) operator-triggered WAF bisect on a
+// single session even when automatic background bisect (AGY_WAF_AUTOBISECT) is disabled.
+// Enforces per-session 10m cooldown and global 3/hour, 10/day caps.
+func RunManualWafBisectForSession(ctx context.Context, convKey, prunedSys string, rawPromptBlocks []map[string]any, maxProbes int) WafBisectResult {
+	if maxProbes <= 0 || maxProbes > ManualWafBisectMaxProbes {
+		maxProbes = ManualWafBisectMaxProbes
+	}
+	if allowed, reason := checkAndConsumeManualWafQuota(convKey, time.Now()); !allowed {
+		LogEvent("WAF_MANUAL_RATE_LIMITED", reason, map[string]any{"convKey": convKey})
+		return WafBisectResult{
+			EffectiveMaxProbes: maxProbes,
+			RateLimited:        true,
+			RateLimitReason:    reason,
+		}
+	}
+	res := runWafBisectInternal(ctx, convKey, prunedSys, rawPromptBlocks, maxProbes, true)
+	res.EffectiveMaxProbes = maxProbes
+	return res
+}
+
+func runWafBisectInternal(ctx context.Context, convKey, prunedSys string, rawPromptBlocks []map[string]any, maxProbesOverride int, manual bool) WafBisectResult {
+	if !manual && (!WafAutoBisectEnabled || isWafBisectInCooldown()) {
 		return WafBisectResult{}
 	}
 	cands := extractBisectCandidates(prunedSys, rawPromptBlocks)
@@ -619,7 +710,7 @@ func RunWafAutoBisectDetailed(ctx context.Context, convKey, prunedSys string, ra
 		return WafBisectResult{}
 	}
 	candHash := hashBisectCandidates(cands)
-	if globalWafCleanCache.isClean(candHash, wafPersistEpoch.Load(), time.Now()) {
+	if !manual && globalWafCleanCache.isClean(candHash, wafPersistEpoch.Load(), time.Now()) {
 		return WafBisectResult{CleanCacheHit: true}
 	}
 	if !wafBisectMu.TryLock() {
@@ -627,16 +718,18 @@ func RunWafAutoBisectDetailed(ctx context.Context, convKey, prunedSys string, ra
 	}
 	defer wafBisectMu.Unlock()
 
-	if isWafBisectInCooldown() {
+	if !manual && isWafBisectInCooldown() {
 		return WafBisectResult{}
 	}
-	if globalWafCleanCache.isClean(candHash, wafPersistEpoch.Load(), time.Now()) {
+	if !manual && globalWafCleanCache.isClean(candHash, wafPersistEpoch.Load(), time.Now()) {
 		return WafBisectResult{CleanCacheHit: true}
 	}
 
 	probesUsed := 0
 	maxProbes := WafBisectMaxProbes
-	if maxProbes < 6 {
+	if maxProbesOverride > 0 {
+		maxProbes = maxProbesOverride
+	} else if maxProbes < 6 {
 		maxProbes = 6
 	}
 	probeFn := wafAutoBisectProbeFn

@@ -115,38 +115,96 @@ rollback() {
 }
 trap rollback EXIT
 
-# Gate tos-tripped only for single-primary mode or when primary is enabled in multi-account mode.
-if [ -e data/tos-tripped ]; then
-  python3 -I - data/accounts.json <<'PY'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
+# Offline pre-release account health gate: inspect persistent tos-tripped & verify-required markers
+# across primary (data/*) and child accounts (data/accounts/<id>/*).
+python3 -I - data <<'PY'
+import json, pathlib, re, sys
+
+data_dir = pathlib.Path(sys.argv[1])
+p = data_dir / "accounts.json"
+prim_tos = (data_dir / "tos-tripped").exists()
+prim_verify = (data_dir / "verify-required").exists() or (data_dir / "runtime" / "verify-required").exists()
+
 if not p.is_file() or p.is_symlink():
-    sys.stderr.write("data/tos-tripped exists in single-primary mode; refusing release\n")
-    raise SystemExit(1)
+    if prim_tos:
+        sys.stderr.write("data/tos-tripped exists in single-primary mode; refusing release\n")
+        raise SystemExit(1)
+    if prim_verify:
+        sys.stderr.write("ALERT: data/verify-required exists in single-primary mode; refusing release until verified\n")
+        raise SystemExit(1)
+    raise SystemExit(0)
+
 try:
     raw = json.loads(p.read_text(encoding="utf-8"))
     accs = raw.get("accounts") if isinstance(raw, dict) else None
 except Exception:
     accs = None
+
 if not isinstance(accs, list) or not accs:
-    sys.stderr.write("data/tos-tripped exists and accounts.json has no accounts; refusing release\n")
-    raise SystemExit(1)
+    if prim_tos:
+        sys.stderr.write("data/tos-tripped exists and accounts.json has no accounts; refusing release\n")
+        raise SystemExit(1)
+    if prim_verify:
+        sys.stderr.write("ALERT: data/verify-required exists and accounts.json has no accounts; refusing release\n")
+        raise SystemExit(1)
+    raise SystemExit(0)
+
+valid_id_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 primary_enabled = False
-enabled_children = 0
+healthy_enabled_children = 0
+healthy_enabled_total = 0
+enabled_tos_children = []
+verify_flagged = []
+
 for a in accs:
     if not isinstance(a, dict):
         continue
+    aid = str(a.get("id") or "").strip().lower()
     en = bool(a.get("enabled", True)) and str(a.get("schedState") or "active").strip().lower() != "disabled"
     if a.get("primary"):
         primary_enabled = en
-    elif en:
-        enabled_children += 1
-if primary_enabled or enabled_children == 0:
-    sys.stderr.write("data/tos-tripped exists with enabled primary or no enabled child accounts; refusing release\n")
+        if prim_verify:
+            verify_flagged.append((aid or "primary", en))
+        if en and not prim_tos and not prim_verify:
+            healthy_enabled_total += 1
+    else:
+        if not valid_id_re.fullmatch(aid):
+            continue
+        adir = data_dir / "accounts" / aid
+        c_tos = (adir / "tos-tripped").exists() or (adir / "runtime" / "tos-tripped").exists()
+        c_ver = (adir / "verify-required").exists() or (adir / "runtime" / "verify-required").exists()
+        if c_ver:
+            verify_flagged.append((aid, en))
+        if en:
+            if c_tos:
+                enabled_tos_children.append(aid)
+            elif not c_ver:
+                healthy_enabled_children += 1
+                healthy_enabled_total += 1
+
+for vid, ven in verify_flagged:
+    state_note = "enabled, will boot hard-blocked" if ven else "disabled"
+    sys.stderr.write(f"warning: account {vid!r} carries persistent verify-required marker ({state_note})\n")
+
+if prim_tos:
+    if primary_enabled or healthy_enabled_children == 0:
+        sys.stderr.write("data/tos-tripped exists with enabled primary or no healthy enabled child accounts; refusing release\n")
+        raise SystemExit(1)
+    sys.stderr.write(f"notice: ignoring primary data/tos-tripped (primary disabled, {healthy_enabled_children} healthy child account(s) enabled)\n")
+
+if enabled_tos_children:
+    sys.stderr.write(f"ALERT: enabled child account(s) carry persistent tos-tripped marker ({', '.join(enabled_tos_children)}); refusing release\n")
     raise SystemExit(1)
-sys.stderr.write(f"notice: ignoring primary data/tos-tripped (primary disabled, {enabled_children} child account(s) enabled)\n")
+
+enabled_verify_ids = [vid for vid, ven in verify_flagged if ven]
+if len(enabled_verify_ids) >= 2:
+    sys.stderr.write(f"ALERT: {len(enabled_verify_ids)} enabled accounts carry persistent verify-required markers ({', '.join(enabled_verify_ids)}); refusing release (pool halt threshold)\n")
+    raise SystemExit(1)
+
+if enabled_verify_ids and healthy_enabled_total == 0:
+    sys.stderr.write(f"ALERT: all enabled account(s) carry persistent verify-required markers ({', '.join(enabled_verify_ids)}); refusing release\n")
+    raise SystemExit(1)
 PY
-fi
 
 test -L data/agy/current
 test "$(sha256sum "$release_dir/bin/agy-acp-gateway" | cut -d ' ' -f1)" = "$GW_SHA"

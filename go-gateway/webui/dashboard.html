@@ -3812,9 +3812,26 @@ function renderPools(d, rootData = d, fromPoll = false) {
 }
 
 /* ---------- Banners ---------- */
+function buildPoolHaltBannerDetails(poolHalt) {
+  if (!poolHalt || !poolHalt.halted) return '';
+  const meta = [];
+  if (poolHalt.triggerAccountId) meta.push('触发账号 ' + poolHalt.triggerAccountId);
+  if (poolHalt.trippedAt) meta.push('时间 ' + fmtLogTime(poolHalt.trippedAt));
+  const detail = [poolHalt.reason, meta.join(' · ')].filter(Boolean).join(' · ');
+  return detail ? '（' + esc(detail) + '）' : '';
+}
+
 function renderBanners(d, rootData = d) {
   const gw = d.gateway || {};
+  const poolHalt = (rootData && rootData.poolRouting && rootData.poolRouting.poolHalt) || gw.poolHalt || null;
+  const isPoolHalted = !!(gw.poolHalted || (poolHalt && poolHalt.halted));
   const parts = [];
+  if (isPoolHalted) {
+    const haltDetail = buildPoolHaltBannerDetails(poolHalt || { halted: true, reason: gw.poolHaltReason || '' });
+    parts.push('<div class="alert-strip bad" data-pool-halt="1"><div class="lhs">' + svg('triangle-alert') +
+      '<span><b>全池停流熔断已触发</b> · 已拒绝新请求路由' + haltDetail + '</span></div>' +
+      '<button type="button" class="mini-link" data-pool-resume="1">' + svg('refresh-cw') + '<span>确认恢复路由</span></button></div>');
+  }
   if (gw.tosTripped) {
     parts.push('<div class="alert-strip bad"><div class="lhs">' + svg('triangle-alert') +
       '<span><b>上游安全熔断已触发</b> · 新请求已暂停放行' + (gw.tosTrippedReason ? '（' + esc(gw.tosTrippedReason) + '）' : '') + '</span></div></div>');
@@ -4358,6 +4375,9 @@ const MISS = {
   rollover_agent_mode_switch: '换会话 (切换 Agent 模式)',
   rollover_session_not_found: '换会话 (上游会话已失效)',
   rollover_hibernated_not_found: '换会话 (休眠会话已失效)',
+  rollover_native_checkpoint: '换会话 (上游内部检查点)',
+  rollover_native_checkpoint_lossless: '换会话 (无损检查点重建)',
+  native_checkpoint: '上游内部检查点 (免降档)',
   model_switch: '切换模型',
   shrink: '上下文缩短',
   gap_ttl: '空闲超过 5 分钟',
@@ -4381,6 +4401,9 @@ const MISS_SHORT = {
   rollover_agent_mode_switch: '模式切换',
   rollover_session_not_found: '失效重建',
   rollover_hibernated_not_found: '唤醒重建',
+  rollover_native_checkpoint: '检查点重建',
+  rollover_native_checkpoint_lossless: '无损重建',
+  native_checkpoint: '检查点',
   model_switch: '切换模型',
   shrink: '缩短提示',
   gap_ttl: '空闲>5m',
@@ -5243,6 +5266,27 @@ document.getElementById('quota-multi').addEventListener('click', (e) => {
   setInstanceView(b.dataset.jumpInst);
 });
 document.getElementById('sys-banners').addEventListener('click', (e) => {
+  const resumeBtn = e.target.closest('[data-pool-resume]');
+  if (resumeBtn) {
+    resumeBtn.blur();
+    resumeBtn.disabled = true;
+    fetch('/api/pool/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify({ note: 'dashboard_operator_resume' }),
+    }).then(r => r.json()).then(res => {
+      if (!res || !res.ok) {
+        alert((res && res.error) || '恢复路由失败');
+        return;
+      }
+      refresh(true);
+    }).catch(err => {
+      alert('恢复路由失败: ' + (err && err.message ? err.message : String(err)));
+    }).finally(() => {
+      resumeBtn.disabled = false;
+    });
+    return;
+  }
   const recheckBtn = e.target.closest('[data-banner-recheck]');
   if (!recheckBtn) return;
   recheckBtn.blur();

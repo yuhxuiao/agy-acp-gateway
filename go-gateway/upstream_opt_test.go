@@ -91,11 +91,14 @@ func TestPureApiHomeSeedingAndClientIdentity(t *testing.T) {
 	raw, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	out := string(raw)
-	if !strings.Contains(out, "client=antigravity/1.5.10") && !strings.Contains(out, "client=antigravity/1.5.9") {
-		t.Fatalf("expected clientInfo antigravity/1.5.10 (or 1.5.9), got: %s", out)
+	if !strings.Contains(out, "client=agy-acp-gateway/1.5.10") && !strings.Contains(out, "client=agy-acp-gateway/1.5.9") {
+		t.Fatalf("expected clientInfo agy-acp-gateway/1.5.10 (or 1.5.9), got: %s", out)
 	}
-	if !strings.Contains(out, "--override_user_agent_name|antigravity") {
-		t.Fatalf("expected --override_user_agent_name antigravity spawn arg, got: %s", out)
+	if strings.Contains(out, "--override_user_agent_name") {
+		t.Fatalf("expected --override_user_agent_name spoofing to be removed, got: %s", out)
+	}
+	if !strings.Contains(out, "--disable-telemetry") {
+		t.Fatalf("expected --disable-telemetry spawn arg, got: %s", out)
 	}
 }
 

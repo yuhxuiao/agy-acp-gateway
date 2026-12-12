@@ -3141,3 +3141,35 @@ func ReadSessionErrorStepsAfter(convDir, sessionID string, afterIdx int) (steps 
 	defer db.Close()
 	return QueryErrorStepsAfterDB(db, afterIdx)
 }
+
+// QueryLatestCheckpointStepIdxDB returns the highest step_type=23 (checkpoint) idx > afterIdx (-1 if none).
+func QueryLatestCheckpointStepIdxDB(db *sql.DB, afterIdx int) (int, bool) {
+	if db == nil {
+		return -1, false
+	}
+	var cpIdx int = -1
+	if err := db.QueryRow("SELECT COALESCE(MAX(idx), -1) FROM steps WHERE step_type = 23 AND idx > ?", afterIdx).Scan(&cpIdx); err != nil {
+		return -1, false
+	}
+	if cpIdx <= afterIdx {
+		return -1, true
+	}
+	return cpIdx, true
+}
+
+// ReadLatestCheckpointStepIdxAfter reads the highest step_type=23 idx > afterIdx from <sessionID>.db.
+func ReadLatestCheckpointStepIdxAfter(convDir, sessionID string, afterIdx int) (int, bool) {
+	if sessionID == "" {
+		return -1, false
+	}
+	dbPath := filepath.Join(convDir, sessionID+".db")
+	if st, err := os.Stat(dbPath); err != nil || st.Size() < 100 {
+		return -1, false
+	}
+	db, err := OpenReadOnlySQLite(dbPath)
+	if err != nil {
+		return -1, false
+	}
+	defer db.Close()
+	return QueryLatestCheckpointStepIdxDB(db, afterIdx)
+}

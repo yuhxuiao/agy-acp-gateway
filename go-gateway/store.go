@@ -387,14 +387,14 @@ var (
 )
 
 type restoredConvRow struct {
-	convKey, sid, tenantKey, cwd, modelID, tier                  string
-	toolFp, initToolsJSON, curToolsJSON, sysText, histFp         string
-	initToolsCAS, curToolsCAS, sysTextCAS                        string
-	initSysText, initSysTextCAS, initAppendPrompt, initAppendCAS string
-	sessionAgentMode, hibParkedJSON, codecKey                    string
-	clientID, clientLabel, protocol                              string
-	msgCnt, lastCached, lastDbIdx, lastGenIdx, reuses, rolls     int
-	createdMs, updatedMs                                         int64
+	convKey, sid, tenantKey, cwd, modelID, tier                                      string
+	toolFp, initToolsJSON, curToolsJSON, sysText, histFp                             string
+	initToolsCAS, curToolsCAS, sysTextCAS                                            string
+	initSysText, initSysTextCAS, initAppendPrompt, initAppendCAS                     string
+	sessionAgentMode, hibParkedJSON, codecKey                                        string
+	clientID, clientLabel, protocol                                                  string
+	msgCnt, lastCached, lastDbIdx, lastCpIdx, nativeCpCnt, lastGenIdx, reuses, rolls int
+	createdMs, updatedMs                                                             int64
 }
 
 var GlobalStore = &StateStore{}
@@ -498,6 +498,8 @@ CREATE TABLE IF NOT EXISTS conversations (
 	history_fp             TEXT NOT NULL,
 	last_cached_tok        INTEGER NOT NULL DEFAULT 0,
 	last_db_step_idx       INTEGER NOT NULL DEFAULT -1,
+	last_checkpoint_step_idx INTEGER NOT NULL DEFAULT -1,
+	native_checkpoint_count INTEGER NOT NULL DEFAULT 0,
 	session_reuses         INTEGER NOT NULL DEFAULT 0,
 	compaction_rollovers   INTEGER NOT NULL DEFAULT 0,
 	state                  TEXT NOT NULL,
@@ -516,6 +518,8 @@ CREATE TABLE IF NOT EXISTS conversation_hot (
 	history_fp             TEXT NOT NULL DEFAULT '',
 	last_cached_tok        INTEGER NOT NULL DEFAULT 0,
 	last_db_step_idx       INTEGER NOT NULL DEFAULT -1,
+	last_checkpoint_step_idx INTEGER NOT NULL DEFAULT -1,
+	native_checkpoint_count INTEGER NOT NULL DEFAULT 0,
 	last_gen_meta_idx      INTEGER NOT NULL DEFAULT -1,
 	client_id              TEXT NOT NULL DEFAULT '',
 	client_label           TEXT NOT NULL DEFAULT '',
@@ -669,6 +673,8 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 				{"init_append_prompt", "TEXT NOT NULL DEFAULT ''"},
 				{"session_agent_mode", "TEXT NOT NULL DEFAULT ''"},
 				{"hibernated_parked_json", "TEXT NOT NULL DEFAULT ''"},
+				{"last_checkpoint_step_idx", "INTEGER NOT NULL DEFAULT -1"},
+				{"native_checkpoint_count", "INTEGER NOT NULL DEFAULT 0"},
 				{"last_gen_meta_idx", "INTEGER NOT NULL DEFAULT -1"},
 				{"client_id", "TEXT NOT NULL DEFAULT ''"},
 				{"client_label", "TEXT NOT NULL DEFAULT ''"},
@@ -707,6 +713,8 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 			table: "conversation_hot",
 			cols: []tableColumnMigration{
 				{"history_fp", "TEXT NOT NULL DEFAULT ''"},
+				{"last_checkpoint_step_idx", "INTEGER NOT NULL DEFAULT -1"},
+				{"native_checkpoint_count", "INTEGER NOT NULL DEFAULT 0"},
 				{"hibernated_parked_json", "TEXT NOT NULL DEFAULT ''"},
 				{"thought_level", "TEXT NOT NULL DEFAULT ''"},
 				{"cwd", "TEXT NOT NULL DEFAULT ''"},
@@ -766,12 +774,12 @@ CREATE TABLE IF NOT EXISTS known_gateway_sids (
 	hotBackfillCutoffMs := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
 	_, _ = db.Exec(`
 INSERT OR IGNORE INTO conversation_hot (
-	conv_key, agy_session_id, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
+	conv_key, agy_session_id, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_checkpoint_step_idx, native_checkpoint_count, last_gen_meta_idx,
 	client_id, client_label, protocol, session_reuses, compaction_rollovers, state, updated_at_ms,
 	hibernated_parked_json, thought_level, cwd, latest_system_text, latest_system_text_cas, codec_key
 )
 SELECT
-	c.conv_key, c.agy_session_id, c.msg_count, c.history_fp, c.last_cached_tok, c.last_db_step_idx, c.last_gen_meta_idx,
+	c.conv_key, c.agy_session_id, c.msg_count, c.history_fp, c.last_cached_tok, c.last_db_step_idx, c.last_checkpoint_step_idx, c.native_checkpoint_count, c.last_gen_meta_idx,
 	c.client_id, c.client_label, c.protocol, c.session_reuses, c.compaction_rollovers, c.state, c.updated_at_ms,
 	'', c.thought_level, c.cwd, '', '', ''
 FROM conversations c
@@ -1400,6 +1408,8 @@ func captureSessionSnapshotForStore(s *AcpProjectSession, st *StateStore) (Sessi
 	histFp := s.HistoryFingerprint
 	lastCached := s.LastCachedReadTokens
 	lastDbIdx := s.LastSeenDbStepIdx
+	lastCpIdx := s.LastSeenCheckpointStepIdx
+	nativeCpCnt := s.NativeCheckpointCount
 	lastGenIdx := s.LastSeenGenMetaIdx
 	clientID := s.ClientID
 	clientLabel := s.ClientLabel
@@ -1412,36 +1422,38 @@ func captureSessionSnapshotForStore(s *AcpProjectSession, st *StateStore) (Sessi
 	updatedMs := s.LastUsedAt.UnixMilli()
 	s.mu.Unlock()
 	return SessionSnapshot{
-		ConvKey:              convKey,
-		SessionID:            sid,
-		TenantKey:            tenantKey,
-		CodecKey:             codecKey,
-		Cwd:                  cwd,
-		ModelID:              modelID,
-		ThoughtLevel:         tier,
-		ToolFingerprint:      toolFp,
-		InitToolsJSON:        initToolsJSON,
-		CurToolsJSON:         curToolsJSON,
-		SystemText:           sysText,
-		InitSystemText:       initSysText,
-		InitAppendPrompt:     initAppendPrompt,
-		SessionAgentMode:     sessionAgentMode,
-		HibernatedParkedJSON: hibParkedJSON,
-		MsgCount:             msgCnt,
-		HistoryFp:            histFp,
-		LastCachedTok:        lastCached,
-		LastDbStepIdx:        lastDbIdx,
-		LastGenMetaIdx:       lastGenIdx,
-		ClientID:             clientID,
-		ClientLabel:          clientLabel,
-		Protocol:             protocol,
-		SessionReuses:        reuses,
-		Rollovers:            rollovers,
-		State:                state,
-		CreatedAtMs:          createdMs,
-		UpdatedAtMs:          updatedMs,
-		BlobGen:              blobGen,
-		SnapSeq:              snapSeq,
+		ConvKey:               convKey,
+		SessionID:             sid,
+		TenantKey:             tenantKey,
+		CodecKey:              codecKey,
+		Cwd:                   cwd,
+		ModelID:               modelID,
+		ThoughtLevel:          tier,
+		ToolFingerprint:       toolFp,
+		InitToolsJSON:         initToolsJSON,
+		CurToolsJSON:          curToolsJSON,
+		SystemText:            sysText,
+		InitSystemText:        initSysText,
+		InitAppendPrompt:      initAppendPrompt,
+		SessionAgentMode:      sessionAgentMode,
+		HibernatedParkedJSON:  hibParkedJSON,
+		MsgCount:              msgCnt,
+		HistoryFp:             histFp,
+		LastCachedTok:         lastCached,
+		LastDbStepIdx:         lastDbIdx,
+		LastCheckpointStepIdx: lastCpIdx,
+		NativeCheckpointCount: nativeCpCnt,
+		LastGenMetaIdx:        lastGenIdx,
+		ClientID:              clientID,
+		ClientLabel:           clientLabel,
+		Protocol:              protocol,
+		SessionReuses:         reuses,
+		Rollovers:             rollovers,
+		State:                 state,
+		CreatedAtMs:           createdMs,
+		UpdatedAtMs:           updatedMs,
+		BlobGen:               blobGen,
+		SnapSeq:               snapSeq,
 	}, true
 }
 
@@ -1450,10 +1462,10 @@ INSERT INTO conversations (
 	conv_key, agy_session_id, tenant_key, cwd, model_id, thought_level,
 	tool_fp, init_tools_json, cur_tools_json, system_text, init_system_text, init_append_prompt,
 	init_tools_cas, cur_tools_cas, system_text_cas, init_system_text_cas, init_append_prompt_cas,
-	session_agent_mode, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
+	session_agent_mode, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_checkpoint_step_idx, native_checkpoint_count, last_gen_meta_idx,
 	client_id, client_label, protocol,
 	session_reuses, compaction_rollovers, state, created_at_ms, updated_at_ms, hibernated_parked_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(conv_key) DO UPDATE SET
 	agy_session_id = excluded.agy_session_id,
 	tenant_key = excluded.tenant_key,
@@ -1476,6 +1488,8 @@ ON CONFLICT(conv_key) DO UPDATE SET
 	history_fp = excluded.history_fp,
 	last_cached_tok = excluded.last_cached_tok,
 	last_db_step_idx = excluded.last_db_step_idx,
+	last_checkpoint_step_idx = excluded.last_checkpoint_step_idx,
+	native_checkpoint_count = excluded.native_checkpoint_count,
 	last_gen_meta_idx = excluded.last_gen_meta_idx,
 	client_id = CASE WHEN excluded.client_id != '' THEN excluded.client_id ELSE conversations.client_id END,
 	client_label = CASE WHEN excluded.client_label != '' THEN excluded.client_label ELSE conversations.client_label END,
@@ -1512,6 +1526,8 @@ UPDATE conversation_hot SET
 	history_fp = ?,
 	last_cached_tok = ?,
 	last_db_step_idx = ?,
+	last_checkpoint_step_idx = ?,
+	native_checkpoint_count = ?,
 	last_gen_meta_idx = ?,
 	client_id = CASE WHEN ? != '' THEN ? ELSE client_id END,
 	client_label = CASE WHEN ? != '' THEN ? ELSE client_label END,
@@ -1531,16 +1547,18 @@ WHERE conv_key = ? AND agy_session_id = ?
 
 const upsertConversationHotSQL = `
 INSERT INTO conversation_hot (
-	conv_key, agy_session_id, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_gen_meta_idx,
+	conv_key, agy_session_id, msg_count, history_fp, last_cached_tok, last_db_step_idx, last_checkpoint_step_idx, native_checkpoint_count, last_gen_meta_idx,
 	client_id, client_label, protocol, session_reuses, compaction_rollovers, state, updated_at_ms,
 	hibernated_parked_json, thought_level, cwd, latest_system_text, latest_system_text_cas, codec_key
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(conv_key) DO UPDATE SET
 	agy_session_id = excluded.agy_session_id,
 	msg_count = excluded.msg_count,
 	history_fp = excluded.history_fp,
 	last_cached_tok = excluded.last_cached_tok,
 	last_db_step_idx = excluded.last_db_step_idx,
+	last_checkpoint_step_idx = excluded.last_checkpoint_step_idx,
+	native_checkpoint_count = excluded.native_checkpoint_count,
 	last_gen_meta_idx = excluded.last_gen_meta_idx,
 	client_id = CASE WHEN excluded.client_id != '' THEN excluded.client_id ELSE conversation_hot.client_id END,
 	client_label = CASE WHEN excluded.client_label != '' THEN excluded.client_label ELSE conversation_hot.client_label END,
@@ -1650,7 +1668,7 @@ func (st *StateStore) hotLatestSystemTextLocked(snap SessionSnapshot) (inline st
 
 func (st *StateStore) snapshotHotUpdateArgsLocked(snap SessionSnapshot, hotSysInline, hotSysCAS, codecKey string) []any {
 	return []any{
-		snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
+		snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastCheckpointStepIdx, snap.NativeCheckpointCount, snap.LastGenMetaIdx,
 		snap.ClientID, snap.ClientID, snap.ClientLabel, snap.ClientLabel, snap.Protocol, snap.Protocol,
 		snap.SessionReuses, snap.Rollovers, snap.State, snap.UpdatedAtMs,
 		encodeHotHibernatedParkedJSON(snap.HibernatedParkedJSON),
@@ -1664,7 +1682,7 @@ func (st *StateStore) snapshotHotUpdateArgsLocked(snap SessionSnapshot, hotSysIn
 
 func snapshotHotUpsertArgs(snap SessionSnapshot, codecKey string) []any {
 	return []any{
-		snap.ConvKey, snap.SessionID, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
+		snap.ConvKey, snap.SessionID, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastCheckpointStepIdx, snap.NativeCheckpointCount, snap.LastGenMetaIdx,
 		snap.ClientID, snap.ClientLabel, snap.Protocol, snap.SessionReuses, snap.Rollovers, snap.State, snap.UpdatedAtMs,
 		encodeHotHibernatedParkedJSON(snap.HibernatedParkedJSON),
 		snap.ThoughtLevel, snap.Cwd, "", "", codecKey,
@@ -1704,7 +1722,7 @@ func (st *StateStore) execSnapshotUpsertOrHotLocked(execer sqlExecer, snap Sessi
 		snap.ConvKey, snap.SessionID, snap.TenantKey, snap.Cwd, snap.ModelID, snap.ThoughtLevel,
 		snap.ToolFingerprint, initTools.inline, curTools.inline, sysText.inline, initSys.inline, initAppend.inline,
 		initTools.cas, curTools.cas, sysText.cas, initSys.cas, initAppend.cas,
-		snap.SessionAgentMode, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastGenMetaIdx,
+		snap.SessionAgentMode, snap.MsgCount, snap.HistoryFp, snap.LastCachedTok, snap.LastDbStepIdx, snap.LastCheckpointStepIdx, snap.NativeCheckpointCount, snap.LastGenMetaIdx,
 		snap.ClientID, snap.ClientLabel, snap.Protocol,
 		snap.SessionReuses, snap.Rollovers, snap.State, snap.CreatedAtMs, snap.UpdatedAtMs, snap.HibernatedParkedJSON,
 	}
@@ -2410,7 +2428,7 @@ func scanRestoredConvRow(scan func(dest ...any) error) (restoredConvRow, error) 
 		&r.initSysText, &r.initSysTextCAS,
 		&r.initAppendPrompt, &r.initAppendCAS,
 		&r.sessionAgentMode,
-		&r.msgCnt, &r.histFp, &r.lastCached, &r.lastDbIdx, &r.lastGenIdx,
+		&r.msgCnt, &r.histFp, &r.lastCached, &r.lastDbIdx, &r.lastCpIdx, &r.nativeCpCnt, &r.lastGenIdx,
 		&r.clientID, &r.clientLabel, &r.protocol,
 		&r.reuses, &r.rolls, &r.createdMs, &r.updatedMs, &r.hibParkedJSON,
 		&r.codecKey,
@@ -2624,6 +2642,8 @@ func buildSessionFromRow(rDB *sql.DB, r restoredConvRow, backfills *[]genMetaBac
 	sess.HistoryFingerprint = r.histFp
 	sess.LastCachedReadTokens = r.lastCached
 	sess.LastSeenDbStepIdx = r.lastDbIdx
+	sess.LastSeenCheckpointStepIdx = r.lastCpIdx
+	sess.NativeCheckpointCount = r.nativeCpCnt
 	sess.LastSeenGenMetaIdx = r.lastGenIdx
 	if sess.LastSeenGenMetaIdx < 0 && r.sid != "" && r.msgCnt > 0 {
 		if maxGen := ReadMaxSessionGenMetadataIdx(r.sid); maxGen >= 0 {
@@ -2822,6 +2842,8 @@ SELECT c.conv_key, c.agy_session_id, c.tenant_key,
        COALESCE(h.history_fp, c.history_fp),
        COALESCE(h.last_cached_tok, c.last_cached_tok),
        COALESCE(h.last_db_step_idx, c.last_db_step_idx),
+       COALESCE(h.last_checkpoint_step_idx, c.last_checkpoint_step_idx),
+       COALESCE(h.native_checkpoint_count, c.native_checkpoint_count),
        COALESCE(h.last_gen_meta_idx, c.last_gen_meta_idx),
        COALESCE(NULLIF(h.client_id, ''), c.client_id),
        COALESCE(NULLIF(h.client_label, ''), c.client_label),
@@ -2973,6 +2995,8 @@ func (st *StateStore) restoreRowFromPendingSnap(rDB *sql.DB, snap SessionSnapsho
 		histFp:           snap.HistoryFp,
 		lastCached:       snap.LastCachedTok,
 		lastDbIdx:        snap.LastDbStepIdx,
+		lastCpIdx:        snap.LastCheckpointStepIdx,
+		nativeCpCnt:      snap.NativeCheckpointCount,
 		lastGenIdx:       snap.LastGenMetaIdx,
 		reuses:           snap.SessionReuses,
 		rolls:            snap.Rollovers,

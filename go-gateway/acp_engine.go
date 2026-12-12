@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -806,8 +807,14 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	snap := gwcfg.Current()
 	gomem := snap.ChildGoMemLimit
 	gogc := snap.ChildGoGC
-	// Upstream proxy for agy -> Google. Respects primary account proxy overrides if configured.
-	proxy := resolvePrimaryUpstreamProxy()
+	// Upstream proxy for agy -> Google. Fail closed if primary has an explicit invalid/unresolved proxy config.
+	proxy, proxyErr := resolvePrimaryUpstreamProxyChecked()
+	if proxyErr != nil {
+		LogEvent("ACP_PROXY_CONFIG_ERR", "Refusing to start primary engine with invalid/unresolved account proxy", map[string]any{
+			"error": proxyErr.Error(),
+		})
+		return proxyErr
+	}
 
 	pureHomeMode := mainMode
 	if (isImageGen || isMediaRelay) && GlobalEngine != nil && GlobalEngine.RequiresDefaultAgentHooks() {
@@ -893,7 +900,6 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 		args = append(args, "--process-per-session")
 	}
 	args = append(args,
-		"--override_user_agent_name", "antigravity",
 		"--disable-telemetry",
 	)
 	cmd := exec.Command(PatchedAgyBin, args...)
@@ -973,14 +979,7 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	go func() { defer close(done); e.readStdoutLoop(stdoutPipe, cmd, myGen) }()
 	tosMu.Unlock()
 
-	rawInit, err := e.RPC("initialize", map[string]any{
-		"protocolVersion": 1,
-		"clientCapabilities": map[string]any{
-			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
-			"terminal": false,
-		},
-		"clientInfo": map[string]any{"name": "antigravity", "version": clientVer},
-	}, 60*time.Second)
+	rawInit, err := e.RPC("initialize", buildAcpInitializeParams(clientVer), 60*time.Second)
 	if err != nil {
 		e.StopEngine()
 		return err
@@ -1176,6 +1175,21 @@ func buildAgySubprocessEnv(baseEnv []string, agyHome, mediaTmpDir, gogc, gomem, 
 		"NO_PROXY=127.0.0.1,localhost,::1",
 		"no_proxy=127.0.0.1,localhost,::1",
 	)
+	snap := gwcfg.Current()
+	maxRetriesRaw := "1"
+	compactOv := ""
+	if snap != nil {
+		maxRetriesRaw = strings.TrimSpace(snap.UpstreamMaxRetries)
+		compactOv = strings.TrimSpace(snap.UpstreamAutoCompactOverride)
+	}
+	if maxRetriesRaw != "" && maxRetriesRaw != "0" && maxRetriesRaw != "-1" {
+		if n, err := strconv.Atoi(maxRetriesRaw); err == nil && n > 0 {
+			env = append(env, "AGY_CLI_MODEL_API_MAX_RETRIES="+strconv.Itoa(n))
+		}
+	}
+	if compactOv != "" && !strings.ContainsAny(compactOv, "\r\n\x00") {
+		env = append(env, "AGY_CLI_AUTO_COMPACT_OVERRIDE="+compactOv)
+	}
 	return env
 }
 
@@ -1184,6 +1198,8 @@ func isStrippedAgyEngineEnv(kv string) bool {
 		"GOGC=", "GOMEMLIMIT=",
 		"MALLOC_ARENA_MAX=", "MALLOC_TRIM_THRESHOLD_=", "MALLOC_MMAP_THRESHOLD_=",
 		"DBUS_SESSION_BUS_ADDRESS=", "AGY_CLI_DISABLE_AUTO_UPDATE=",
+		"AGY_CLI_DISABLE_SAFETY_FILTERING=", "AGY_CLI_VERSION_OVERRIDE=",
+		"AGY_CLI_MODEL_API_MAX_RETRIES=", "AGY_CLI_AUTO_COMPACT_OVERRIDE=",
 		"HTTP_PROXY=", "HTTPS_PROXY=", "http_proxy=", "https_proxy=",
 		"ALL_PROXY=", "all_proxy=", "NO_PROXY=", "no_proxy=",
 		"GEMINI_API_KEY=", "GOOGLE_API_KEY=", "GOOGLE_APPLICATION_CREDENTIALS=",
@@ -1212,6 +1228,8 @@ func isStrippedLeafAgySubprocessEnv(kv string) bool {
 		"AGY_PROXY_PRESETS_FILE=", "AGY_UPSTREAM_PROXY=",
 		"AGY_DASHBOARD_PEERS=",
 		"AGY_ACP_AGENT_MODE=", "AGY_ACP_SHADOW_BUILTIN_SKILLS=",
+		"AGY_UPSTREAM_MAX_RETRIES=", "AGY_UPSTREAM_AUTO_COMPACT_OVERRIDE=",
+		"AGY_POOL_HALT_ON_TOS=", "AGY_POOL_HALT_VERIFY_THRESHOLD=",
 	} {
 		if strings.HasPrefix(kv, prefix) {
 			return true
@@ -2337,6 +2355,8 @@ type activeTurnState struct {
 	dbLastRetryAttempt     int    // max attempt N observed from <sid>.db step_type=17 rows
 	dbLastRetryDetail      string // redacted detail from latest hidden <sid>.db step_type=17 retry row
 	dbLastTerminalDetail   string // redacted detail from latest visible (ShouldShowUser) step_type=17 row
+	dbTerminalHardDetail   string // redacted ToS / Verification detail seen in visible (ShouldShowUser) step_type=17 row
+	dbHiddenHardDetail     string // redacted ToS / Verification detail seen in hidden (!ShouldShowUser) retry row
 	dbSeenErrorStepIdx     int    // highest step_type=17 idx already processed by poller/backfill
 	dbLoggedRetryCount     int    // silent DB retry count already logged via RETRY_NOTICE_FILTERED
 	onRetryNotice          func(attempt int, detail string)
@@ -2575,6 +2595,23 @@ func (t *activeTurnState) applyDBErrorStepsLocked(steps []ParsedErrorStep) (newH
 			continue
 		}
 		t.dbSeenErrorStepIdx = st.StepIdx
+		rawCombined := strings.TrimSpace(strings.Join([]string{st.ShortError, st.UserErrorMessage, st.ModelErrorMessage}, " "))
+		if rawCombined != "" {
+			if IsTosViolationError(rawCombined) || isVerificationRequiredMessage(rawCombined) ||
+				(st.ErrorCode == 403 && strings.Contains(strings.ToLower(rawCombined), "appeal")) {
+				det := sanitizeNoticeDetail(firstNonEmptyString(st.ModelErrorMessage, st.UserErrorMessage, st.ShortError))
+				if det == "" && st.ErrorCode > 0 {
+					det = fmt.Sprintf("HTTP %d", st.ErrorCode)
+				}
+				if det != "" {
+					if st.ShouldShowUser {
+						t.dbTerminalHardDetail = appendTerminalDetail(t.dbTerminalHardDetail, det)
+					} else {
+						t.dbHiddenHardDetail = appendTerminalDetail(t.dbHiddenHardDetail, det)
+					}
+				}
+			}
+		}
 		if !st.ShouldShowUser {
 			att, det, ok := parseRetryErrorText(st.ShortError)
 			if !ok {
@@ -2632,19 +2669,57 @@ func (t *activeTurnState) effectiveTerminalDetailLocked() string {
 	if t == nil {
 		return ""
 	}
+	dbDet := ""
+	if t.dbLastTerminalDetail != "" && !isGenericTerminalNoticeText(t.dbLastTerminalDetail, t.noticeText) {
+		dbDet = t.dbLastTerminalDetail
+	} else if t.dbLastRetryDetail != "" && !isGenericTerminalNoticeText(t.dbLastRetryDetail, t.noticeText) {
+		dbDet = t.dbLastRetryDetail
+	}
+	hardDet := t.dbTerminalHardDetail
+	if hardDet == "" && t.noticeFailed {
+		hardDet = t.dbHiddenHardDetail
+	}
 	if t.lastRetryDetail != "" {
+		if hardDet != "" {
+			return appendTerminalDetail(appendTerminalDetail(dbDet, hardDet), t.lastRetryDetail)
+		}
+		if dbDet != "" && (IsTosViolationError(dbDet) || isVerificationRequiredMessage(dbDet)) {
+			return appendTerminalDetail(dbDet, t.lastRetryDetail)
+		}
 		return t.lastRetryDetail
 	}
-	if !t.noticeFailed {
+	if !t.noticeFailed && hardDet == "" {
 		return ""
 	}
-	if t.dbLastTerminalDetail != "" && !isGenericTerminalNoticeText(t.dbLastTerminalDetail, t.noticeText) {
-		return t.dbLastTerminalDetail
+	if hardDet != "" {
+		return appendTerminalDetail(dbDet, hardDet)
 	}
-	if t.dbLastRetryDetail != "" && !isGenericTerminalNoticeText(t.dbLastRetryDetail, t.noticeText) {
-		return t.dbLastRetryDetail
+	return dbDet
+}
+
+// buildAcpInitializeParams constructs ACP initialize RPC parameters honoring AGY_ACP_CLIENT_INFO_MODE.
+func buildAcpInitializeParams(clientVer string) map[string]any {
+	params := map[string]any{
+		"protocolVersion": 1,
+		"clientCapabilities": map[string]any{
+			"fs":       map[string]any{"readTextFile": false, "writeTextFile": false},
+			"terminal": false,
+		},
 	}
-	return ""
+	mode := strings.TrimSpace(gwcfg.Current().AcpClientInfoMode)
+	low := strings.ToLower(mode)
+	switch {
+	case low == "omit" || low == "none" || low == "off":
+		return params
+	case strings.HasPrefix(low, "custom:"):
+		customName := strings.TrimSpace(mode[len("custom:"):])
+		if customName != "" {
+			params["clientInfo"] = map[string]any{"name": customName, "version": clientVer}
+			return params
+		}
+	}
+	params["clientInfo"] = map[string]any{"name": "agy-acp-gateway", "version": clientVer}
+	return params
 }
 
 func (t *activeTurnState) detachSubscriberInternal(countAsSoftDetach bool) {

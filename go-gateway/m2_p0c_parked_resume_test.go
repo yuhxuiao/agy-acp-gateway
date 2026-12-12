@@ -150,7 +150,7 @@ func TestHotParkedInterruptInPlaceResumeNoRollover(t *testing.T) {
 		if !strings.Contains(txt2, "TOOL_DONE:") || !strings.Contains(txt2, "NEW_INSTRUCTION") {
 			t.Fatalf("expected TOOL_DONE + NEW_INSTRUCTION in-place resume reply, got: %s", txt2)
 		}
-		if strings.Contains(txt2, "Conversation History Restored") {
+		if strings.Contains(txt2, "context:history-restored") {
 			t.Fatalf("unexpected cold rollover replay in reply: %s", txt2)
 		}
 
@@ -353,7 +353,7 @@ func TestHibernatedParkedToolAbortedNoFalseCompaction(t *testing.T) {
 	if !strings.Contains(txt2, "resumes=1") || !strings.Contains(txt2, "sid="+origSid) || !strings.Contains(txt2, "AFTER_HIBERNATE_NEW_PROMPT") {
 		t.Fatalf("expected session/resume on origSid=%q with new prompt, got: %s", origSid, txt2)
 	}
-	if strings.Contains(txt2, "Conversation History Restored") {
+	if strings.Contains(txt2, "context:history-restored") {
 		t.Fatalf("false compaction rollover occurred after hibernated-parked abort: %s", txt2)
 	}
 
@@ -1035,7 +1035,7 @@ func TestTurn1StrippedAssistantHotAndHibernatedNoRollover(t *testing.T) {
 		if !strings.Contains(txt2, "TOOL_DONE:") || !strings.Contains(txt2, "TURN1_HOT_NEW") {
 			t.Fatalf("expected TOOL_DONE + TURN1_HOT_NEW in-place resume, got: %s", txt2)
 		}
-		if strings.Contains(txt2, "Conversation History Restored") {
+		if strings.Contains(txt2, "context:history-restored") {
 			t.Fatalf("unexpected rollover replay on Turn 2: %s", txt2)
 		}
 		sess.mu.Lock()
@@ -1116,7 +1116,7 @@ func TestTurn1StrippedAssistantHotAndHibernatedNoRollover(t *testing.T) {
 		if !strings.Contains(txt2, "resumes=1") || !strings.Contains(txt2, "sid="+origSid) || !strings.Contains(txt2, "TURN1_HIB_NEW") {
 			t.Fatalf("expected session/resume on origSid=%q with TURN1_HIB_NEW, got: %s", origSid, txt2)
 		}
-		if strings.Contains(txt2, "Conversation History Restored") {
+		if strings.Contains(txt2, "context:history-restored") {
 			t.Fatalf("unexpected compaction rollover on Turn 2: %s", txt2)
 		}
 		sess.mu.Lock()
@@ -1136,7 +1136,7 @@ func TestTurn1StrippedAssistantHotAndHibernatedNoRollover(t *testing.T) {
 		}
 		c3, _ := r3["content"].([]any)
 		txt3, _ := c3[0].(map[string]any)["text"].(string)
-		if !strings.Contains(txt3, "turn=3") || strings.Contains(txt3, "Conversation History Restored") {
+		if !strings.Contains(txt3, "turn=3") || strings.Contains(txt3, "context:history-restored") {
 			t.Fatalf("expected Turn 3 sticky turn=3 on resumed session (1=hibernated, 2=resumed, 3=sticky), got: %s", txt3)
 		}
 		sess.mu.Lock()
@@ -1215,7 +1215,7 @@ func TestHotParkedMultiStepToolLoopStrippedAssistantNoRollover(t *testing.T) {
 	if !strings.Contains(txt3, "TOOL_DONE:") || !strings.Contains(txt3, "ABORT_STEP2_NEW_PROMPT") {
 		t.Fatalf("expected multi-step hot interrupt in-place resume, got: %s", txt3)
 	}
-	if strings.Contains(txt3, "Conversation History Restored") {
+	if strings.Contains(txt3, "context:history-restored") {
 		t.Fatalf("false rollover on multi-step stripped assistant: %s", txt3)
 	}
 	sess.mu.Lock()

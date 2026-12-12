@@ -101,6 +101,42 @@ if errors:
     sys.exit(1)
 PY
 
+echo "==> [4b/5] AGY CLI flag contract gate (--disable-telemetry only on agy acp)"
+python3 - <<'PY'
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+
+root = pathlib.Path("go-gateway")
+bad = []
+for path in sorted(root.rglob("*.go")):
+    if path.name.endswith("_test.go") or "testdata" in path.parts:
+        continue
+    text = path.read_text(encoding="utf-8")
+    for idx, line in enumerate(text.splitlines(), 1):
+        if "--disable-telemetry" in line and path.name != "acp_engine.go":
+            bad.append(f"{path}:{idx}: {line.strip()}")
+if bad:
+    print("CLI flag contract gate failed: --disable-telemetry is only supported on `agy acp`, not root `agy` commands:", file=sys.stderr)
+    for item in bad:
+        print("  " + item, file=sys.stderr)
+    sys.exit(1)
+
+agy_bin = shutil.which("agy")
+if agy_bin:
+    root_help = subprocess.run([agy_bin, "--help"], capture_output=True, text=True, timeout=10)
+    acp_help = subprocess.run([agy_bin, "acp", "--help"], capture_output=True, text=True, timeout=10)
+    root_out = (root_help.stdout or "") + "\n" + (root_help.stderr or "")
+    acp_out = (acp_help.stdout or "") + "\n" + (acp_help.stderr or "")
+    if "--disable-telemetry" in root_out:
+        print("Note: local agy root --help unexpectedly lists --disable-telemetry")
+    if acp_help.returncode == 0 and "--disable-telemetry" not in acp_out:
+        print(f"CLI flag contract gate failed: `{agy_bin} acp --help` missing --disable-telemetry", file=sys.stderr)
+        sys.exit(1)
+PY
+
 if [[ "$MODE" == "fast" ]]; then
   echo "==> [5/5] Public hygiene & config parity fast check"
   python3 -W error -m unittest scripts.test_e2e_protocol_and_security -v

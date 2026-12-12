@@ -894,13 +894,75 @@ def download_g1(rel, stage):
     return f"{name} sha256 {digest[7:19]}..., {total} bytes, --version {ver}"
 
 
+def unpatched_official_enabled():
+    return os.environ.get("AGY_UNPATCHED_OFFICIAL", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def verify_cli_contract_g2(binary):
+    """Verify required root and acp CLI flags against staged --help output."""
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": "/tmp"}
+    root_res = run([str(binary), "--help"], env=env, timeout=15, check=False)
+    acp_res = run([str(binary), "acp", "--help"], env=env, timeout=15, check=False)
+    root_out = (root_res.stdout or "") + "\n" + (root_res.stderr or "")
+    acp_out = (acp_res.stdout or "") + "\n" + (acp_res.stderr or "")
+    if root_res.returncode != 0:
+        raise RuntimeError(f"G2 CLI contract check failed: `{binary} --help` exited {root_res.returncode}")
+    if acp_res.returncode != 0:
+        raise RuntimeError(f"G2 CLI contract check failed: `{binary} acp --help` exited {acp_res.returncode}")
+    for flag in ("-p", "--output-format", "--gemini_dir", "--app_data_dir", "models"):
+        if flag not in root_out:
+            raise RuntimeError(f"G2 CLI contract check failed: root --help missing {flag!r}")
+    if "--disable-telemetry" in root_out:
+        raise RuntimeError("G2 CLI contract check failed: root --help unexpectedly exposes --disable-telemetry")
+    for flag in ("--process-per-session", "--agent", "--disable-telemetry"):
+        if flag not in acp_out:
+            raise RuntimeError(f"G2 CLI contract check failed: acp --help missing {flag!r}")
+
+
+def write_patch_state_marker(stage_dir, binary, *, unpatched_official, ver=""):
+    version_str = str(ver or "").strip()
+    if not version_str:
+        version_str = _detect_candidate_agy_version(binary) or "unknown"
+    payload = {
+        "unpatchedOfficial": bool(unpatched_official),
+        "version": version_str,
+        "verifiedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
+    }
+    dst = Path(stage_dir) / "patch-state.json"
+    tmp = dst.with_name(f".patch-state.json.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
+            f.write(json.dumps(payload, indent=2) + "\n")
+            f.flush()
+        os.replace(tmp, dst)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def patch_g2(stage):
     official = stage / "agy-official"
     target = stage / "agy-acp-900k"
     shutil.copy2(official, target)
+    unpatched = unpatched_official_enabled()
+    if unpatched:
+        run([sys.executable, HERE / "tools/agy_extra_patch.py", "--binary", target, "--inspect-only"])
+        verify_cli_contract_g2(target)
+        write_patch_state_marker(stage, target, unpatched_official=True)
+        with contextlib.suppress(FileNotFoundError):
+            official.unlink()
+        return "unpatched official agy retained (AGY_UNPATCHED_OFFICIAL=1, native session-id & CLI contract verified)"
     run([sys.executable, HERE / "third_party/agy-context-unlock/agy-patch.py", "--binary", target, "--in-place", "--acp-only", "--no-env-fix", "--no-backup"])
     run([sys.executable, HERE / "tools/agy_extra_patch.py", "--binary", target, "--in-place"])
     run([sys.executable, HERE / "tools/agy_extra_patch.py", "--binary", target, "--check"])
+    verify_cli_contract_g2(target)
+    write_patch_state_marker(stage, target, unpatched_official=False)
     # Reclaim ~180MB of stage disk/page-cache immediately now that agy-acp-900k is verified.
     with contextlib.suppress(FileNotFoundError):
         official.unlink()
@@ -1192,6 +1254,57 @@ def is_verification_required_failure(detail=None, *, err_code=None):
         if parsed_code in VERIFICATION_ERROR_CODES:
             return True
     return any(p in low for p in VERIFICATION_FAILURE_PHRASES)
+
+
+TOS_ERROR_CODES = frozenset({
+    "tos_circuit_breaker",
+    "tos_violation",
+    "tos_ban_error",
+    "pool_halted",
+})
+TOS_FAILURE_PHRASES = (
+    "tos_circuit_breaker",
+    "tos_violation",
+    "tos violation",
+    "violation of terms of service",
+    "this service has been disabled in this account",
+    "please submit an appeal to continue using this product",
+    "antigravity.google.com/appeal",
+    "account has been suspended",
+    "account is suspended",
+    "permanently suspended",
+)
+
+
+def is_tos_failure(detail=None, *, http_status=None, err_code=None):
+    """True when a probe failed due to an upstream ToS/ban 403 or gateway ToS circuit breaker."""
+    status = http_status
+    code = err_code
+    if isinstance(detail, ProbeError):
+        if status is None and detail.http_status:
+            status = detail.http_status
+        if code is None and detail.err_code:
+            code = detail.err_code
+    text = str(detail or "")
+    low = text.lower()
+    if status is None:
+        m = re.search(r"\bhttp\s+(\d{3})\b", low)
+        if m:
+            status = int(m.group(1))
+    code_norm = str(code or "").strip().lower()
+    if code_norm in TOS_ERROR_CODES:
+        return True
+    if not code_norm and "{" in text:
+        parsed_code, _ = _parse_http_error_body(text[text.find("{"):])
+        if parsed_code in TOS_ERROR_CODES:
+            return True
+    if any(p in low for p in TOS_FAILURE_PHRASES):
+        return True
+    if (status == 403 or "permission_denied" in low or re.search(r"\b403\b", low)) and (
+        "terms of service" in low or "submit an appeal" in low or "suspended" in low or "disabled in this account" in low
+    ):
+        return True
+    return False
 
 
 def gateway_env(name):
@@ -1526,7 +1639,10 @@ def probe_auth_candidates(pool_view=None, from_host=True, allow_monitor_tripped=
             default_proxy = clean_def
         info = view.get("primary", {})
         health = str(info.get("health") or "").strip().lower()
-        if health in ("tos_tripped", "auth_error", "unauthenticated", "disabled", "verification_required") or bool(info.get("verificationRequired")):
+        if (DATA / "verify-required").exists() or (DATA / "runtime" / "verify-required").exists():
+            log("warning: offline verify-required marker present on primary; skipping probe candidate")
+            return []
+        if (DATA / "tos-tripped").exists() or health in ("tos_tripped", "auth_error", "unauthenticated", "disabled", "verification_required") or bool(info.get("verificationRequired")):
             return []
         mon_tripped = bool(info.get("monitorTripped")) or health == "monitor_tripped"
         mon_zone = str(info.get("monitorZone") or "").strip().lower()
@@ -1561,6 +1677,17 @@ def probe_auth_candidates(pool_view=None, from_host=True, allow_monitor_tripped=
             continue
         tok = TOKEN if is_primary else (DATA / "accounts" / acc_id / ".gemini/antigravity-cli/antigravity-oauth-token")
         if not _is_safe_data_file(tok) or not account_allows_flash(a):
+            continue
+        tos_marker = (DATA / "tos-tripped") if is_primary else None
+        if tos_marker is not None and tos_marker.exists():
+            continue
+        if is_primary and ((DATA / "verify-required").exists() or (DATA / "runtime" / "verify-required").exists()):
+            log(f"warning: offline verify-required marker present on primary account {acc_id}; skipping probe candidate")
+            continue
+        if not is_primary and ((DATA / "accounts" / acc_id / "tos-tripped").exists() or (DATA / "accounts" / acc_id / "runtime" / "tos-tripped").exists()):
+            continue
+        if not is_primary and ((DATA / "accounts" / acc_id / "verify-required").exists() or (DATA / "accounts" / acc_id / "runtime" / "verify-required").exists()):
+            log(f"warning: offline verify-required marker present on child account {acc_id}; skipping probe candidate")
             continue
         pxy = _resolve_account_proxy(a, default_proxy, presets, resin, from_host)
         if pxy is None:
@@ -1977,13 +2104,17 @@ def live_g4(stage, agy_binary, pool_view=None):
         try:
             res = _live_g4_on(stage, agy_binary, (tok, pxy))
         except Exception as exc:  # noqa: BLE001
+            if is_verification_required_failure(exc):
+                clean = redact_secrets(str(exc))
+                log(f"ALERT: G4 halted immediately on verification_required for account {acc_id} (no cross-account probe replay): {clean}")
+                raise RuntimeError(f"G4 halted on verification required [{acc_id}] (no cross-account replay): {clean}") from exc
+            if is_tos_failure(exc):
+                clean = redact_secrets(str(exc))
+                log(f"ALERT: G4 halted immediately on ToS 403 for account {acc_id} (no cross-account probe replay): {clean}")
+                raise RuntimeError(f"G4 halted on ToS 403 restriction [{acc_id}] (no cross-account replay): {clean}") from exc
             if is_quota_failure(exc):
                 tried.append(f"{acc_id}: quota")
                 log(f"G4 account {acc_id} is quota-limited, routing to the next account")
-                continue
-            if is_verification_required_failure(exc):
-                tried.append(f"{acc_id}: verification_required")
-                log(f"G4 account {acc_id} requires verification, routing to the next account")
                 continue
             raise RuntimeError(redact_secrets(f"[{acc_id}] {exc}")) from exc
         finally:
@@ -1993,13 +2124,17 @@ def live_g4(stage, agy_binary, pool_view=None):
         else:
             ok, http_status, err_code, detail = True, 200, "", str(res)
         if not ok:
+            if is_verification_required_failure(detail, err_code=err_code):
+                clean = redact_secrets(str(detail))
+                log(f"ALERT: G4 halted immediately on verification_required for account {acc_id} (no cross-account probe replay): {clean}")
+                raise RuntimeError(f"G4 halted on verification required [{acc_id}] (no cross-account replay): {clean}")
+            if is_tos_failure(detail, http_status=http_status, err_code=err_code):
+                clean = redact_secrets(str(detail))
+                log(f"ALERT: G4 halted immediately on ToS 403 for account {acc_id} (no cross-account probe replay): {clean}")
+                raise RuntimeError(f"G4 halted on ToS 403 restriction [{acc_id}] (no cross-account replay): {clean}")
             if is_quota_failure(detail, http_status=http_status, err_code=err_code):
                 tried.append(f"{acc_id}: quota")
                 log(f"G4 account {acc_id} is quota-limited, routing to the next account")
-                continue
-            if is_verification_required_failure(detail, err_code=err_code):
-                tried.append(f"{acc_id}: verification_required")
-                log(f"G4 account {acc_id} requires verification, routing to the next account")
                 continue
             raise RuntimeError(redact_secrets(f"[{acc_id}] {detail}"))
         via = f" via {acc_id}" + (f" (skipped {', '.join(tried)})" if tried else "")

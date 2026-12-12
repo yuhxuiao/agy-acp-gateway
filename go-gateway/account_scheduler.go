@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"agy-acp-gateway-go/internal/cleanroom"
 	gwcfg "agy-acp-gateway-go/internal/config"
 )
 
@@ -693,6 +696,344 @@ type familyCooldownEntry struct {
 	Strikes    int       `json:"strikes"`
 }
 
+const poolHaltVerifyWindow = 24 * time.Hour
+
+// PoolHaltState reports pool-wide safety halt circuit-breaker status exposed via /health,
+// /api/dashboard, and operator POST /api/pool/resume.
+type PoolHaltState struct {
+	Halted            bool     `json:"halted"`
+	Trigger           string   `json:"trigger,omitempty"` // "tos_violation" | "verification_storm"
+	Reason            string   `json:"reason,omitempty"`
+	TriggerAccountID  string   `json:"triggerAccountId,omitempty"`
+	TrippedAt         string   `json:"trippedAt,omitempty"`
+	VerifyCount24h    int      `json:"verifyCount24h"`
+	VerifyAccounts24h []string `json:"verifyAccounts24h,omitempty"`
+	TosAccounts       []string `json:"tosAccounts,omitempty"`
+	HaltOnTos         bool     `json:"haltOnTos"`
+	VerifyThreshold   int      `json:"verifyThreshold"`
+	LastResumedAt     string   `json:"lastResumedAt,omitempty"`
+}
+
+func CurrentPoolHaltState() PoolHaltState {
+	if GlobalAccountManager != nil {
+		return GlobalAccountManager.GetPoolHaltState()
+	}
+	snap := gwcfg.Current()
+	haltOnTos := true
+	verifyThresh := 2
+	if snap != nil {
+		haltOnTos = snap.PoolHaltOnTos
+		verifyThresh = snap.PoolHaltVerifyThreshold
+	}
+	return PoolHaltState{
+		HaltOnTos:       haltOnTos,
+		VerifyThreshold: verifyThresh,
+	}
+}
+
+func formatVerificationBlockReason(reason, verifyURL string) string {
+	r := strings.TrimSpace(reason)
+	u := strings.TrimSpace(verifyURL)
+	if u != "" && !strings.Contains(r, u) {
+		if r == "" {
+			return "VALIDATION_REQUIRED (verify: " + u + ")"
+		}
+		return r + " (verify: " + u + ")"
+	}
+	if r == "" {
+		return "VALIDATION_REQUIRED"
+	}
+	return r
+}
+
+func (am *AccountManager) pruneVerifyHits24hLocked(now time.Time) []string {
+	if am.verifyHits24h == nil {
+		am.verifyHits24h = make(map[string]time.Time)
+	}
+	cutoff := now.Add(-poolHaltVerifyWindow)
+	var ids []string
+	for id, ts := range am.verifyHits24h {
+		if ts.Before(cutoff) {
+			delete(am.verifyHits24h, id)
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func (am *AccountManager) recordVerifyHitAndMaybeHaltLocked(accountID, cleanReason string, hitAt, now time.Time) bool {
+	if am.verifyHits24h == nil {
+		am.verifyHits24h = make(map[string]time.Time)
+	}
+	if hitAt.IsZero() {
+		hitAt = now
+	}
+	if prev, ok := am.verifyHits24h[accountID]; !ok || hitAt.After(prev) {
+		am.verifyHits24h[accountID] = hitAt
+	}
+	ids := am.pruneVerifyHits24hLocked(now)
+	thresh := 2
+	if snap := gwcfg.Current(); snap != nil {
+		thresh = snap.PoolHaltVerifyThreshold
+	}
+	if thresh > 0 && len(ids) >= thresh {
+		wasHalted := am.poolHalted
+		am.poolHalted = true
+		if am.poolHaltTrigger == "" || am.poolHaltTrigger == "verification_storm" {
+			am.poolHaltTrigger = "verification_storm"
+			am.poolHaltAccountID = accountID
+			if am.poolHaltAt.IsZero() {
+				am.poolHaltAt = now
+			}
+			am.poolHaltReason = fmt.Sprintf("%d distinct accounts hit verification_required within 24h (threshold=%d, accounts=%s): %s",
+				len(ids), thresh, strings.Join(ids, ","), cleanReason)
+		}
+		return !wasHalted
+	}
+	return false
+}
+
+func (am *AccountManager) recordTosHitAndMaybeHaltLocked(accountID, cleanReason string, now time.Time) bool {
+	haltOnTos := true
+	if snap := gwcfg.Current(); snap != nil {
+		haltOnTos = snap.PoolHaltOnTos
+	}
+	if !haltOnTos {
+		return false
+	}
+	wasHalted := am.poolHalted && am.poolHaltTrigger == "tos_violation"
+	am.poolHalted = true
+	am.poolHaltTrigger = "tos_violation"
+	am.poolHaltAccountID = accountID
+	if am.poolHaltAt.IsZero() || !wasHalted {
+		am.poolHaltAt = now
+	}
+	am.poolHaltReason = fmt.Sprintf("account %q hit ToS/ban restriction: %s", accountID, cleanReason)
+	return !wasHalted
+}
+
+func (am *AccountManager) GetPoolHaltState() PoolHaltState {
+	snap := gwcfg.Current()
+	haltOnTos := true
+	verifyThresh := 2
+	if snap != nil {
+		haltOnTos = snap.PoolHaltOnTos
+		verifyThresh = snap.PoolHaltVerifyThreshold
+	}
+	out := PoolHaltState{
+		HaltOnTos:       haltOnTos,
+		VerifyThreshold: verifyThresh,
+	}
+	if am == nil {
+		return out
+	}
+	now := time.Now()
+	am.healthMu.Lock()
+	verifyIDs := am.pruneVerifyHits24hLocked(now)
+	var tosIDs []string
+	for id, st := range am.healthStates {
+		if st != nil && st.tosTripped {
+			tosIDs = append(tosIDs, id)
+		}
+	}
+	sort.Strings(tosIDs)
+	out.Halted = am.poolHalted
+	out.Trigger = am.poolHaltTrigger
+	out.Reason = am.poolHaltReason
+	out.TriggerAccountID = am.poolHaltAccountID
+	if !am.poolHaltAt.IsZero() {
+		out.TrippedAt = am.poolHaltAt.UTC().Format(time.RFC3339)
+	}
+	if !am.poolLastResumedAt.IsZero() {
+		out.LastResumedAt = am.poolLastResumedAt.UTC().Format(time.RFC3339)
+	}
+	out.VerifyCount24h = len(verifyIDs)
+	out.VerifyAccounts24h = verifyIDs
+	out.TosAccounts = tosIDs
+	am.healthMu.Unlock()
+	return out
+}
+
+// ResumePoolHalt clears the pool-wide auto-halt latch after operator review while keeping
+// individual flagged accounts hard-blocked until their own verify-required / tos-tripped state is cleared.
+func (am *AccountManager) ResumePoolHalt(note string) PoolHaltState {
+	if am == nil {
+		return CurrentPoolHaltState()
+	}
+	now := time.Now()
+	am.healthMu.Lock()
+	prevReason := am.poolHaltReason
+	prevTrigger := am.poolHaltTrigger
+	am.poolHalted = false
+	am.poolHaltTrigger = ""
+	am.poolHaltReason = ""
+	am.poolHaltAccountID = ""
+	am.poolHaltAt = time.Time{}
+	am.poolLastResumedAt = now
+	clear(am.verifyHits24h)
+	am.healthMu.Unlock()
+	LogEvent("POOL_HALT_RESUMED", "Operator resumed pool routing after safety halt", map[string]any{
+		"previousTrigger": prevTrigger,
+		"previousReason":  prevReason,
+		"note":            gwcfg.RedactSecretsInString(truncateRunes(strings.TrimSpace(note), 200)),
+	})
+	return am.GetPoolHaltState()
+}
+
+func (am *AccountManager) accountMarkerBaseAndPrimary(accountID string) (baseDir string, isPrim bool, valid bool) {
+	id := strings.ToLower(strings.TrimSpace(accountID))
+	if am == nil || id == "" {
+		return "", false, false
+	}
+	am.mu.RLock()
+	baseDir = am.baseDataDir
+	for _, a := range am.accounts {
+		if a.ID == id && a.Primary {
+			isPrim = true
+			break
+		}
+	}
+	am.mu.RUnlock()
+	if baseDir == "" {
+		if testing.Testing() {
+			return "", isPrim, false
+		}
+		_, baseDir = resolveAccountsFilePath()
+	}
+	if baseDir == "" || isWindowsCDrivePath(baseDir) {
+		return "", isPrim, false
+	}
+	if !isPrim && !validAccountIDRe.MatchString(id) {
+		return "", false, false
+	}
+	return baseDir, isPrim, true
+}
+
+func (am *AccountManager) accountVerifyMarkerPath(accountID string) string {
+	id := strings.ToLower(strings.TrimSpace(accountID))
+	baseDir, isPrim, ok := am.accountMarkerBaseAndPrimary(id)
+	if !ok {
+		return ""
+	}
+	if isPrim {
+		return filepath.Join(baseDir, "verify-required")
+	}
+	return filepath.Join(baseDir, "accounts", id, "verify-required")
+}
+
+func (am *AccountManager) accountChildTosMarkerPath(accountID string) string {
+	id := strings.ToLower(strings.TrimSpace(accountID))
+	baseDir, isPrim, ok := am.accountMarkerBaseAndPrimary(id)
+	if !ok || isPrim {
+		return ""
+	}
+	return filepath.Join(baseDir, "accounts", id, "tos-tripped")
+}
+
+func (am *AccountManager) ReloadPersistedAccountMarkers() {
+	if am == nil || isChildAccountWorker() {
+		return
+	}
+	am.restorePersistedAccountMarkers(am.ListAccounts())
+}
+
+func (am *AccountManager) restorePersistedAccountMarkers(accs []AccountProfile) {
+	if am == nil || isChildAccountWorker() || len(accs) == 0 {
+		return
+	}
+	now := time.Now()
+	for _, a := range accs {
+		vPath := am.accountVerifyMarkerPath(a.ID)
+		if vPath != "" {
+			present, unreadable, reason, vURL, detectedAt := cleanroom.ReadVerifyMarker(vPath)
+			if !present && !unreadable && !a.Primary {
+				altPath := filepath.Join(filepath.Dir(vPath), "runtime", "verify-required")
+				present, unreadable, reason, vURL, detectedAt = cleanroom.ReadVerifyMarker(altPath)
+			}
+			if present || unreadable {
+				hitTs := detectedAt
+				if hitTs.IsZero() {
+					hitTs = now
+				}
+				am.healthMu.Lock()
+				st := am.ensureHealthRuntimeLocked(a.ID)
+				st.verificationRequired = true
+				st.verificationReason = reason
+				if vURL != "" {
+					st.verificationURL = vURL
+				}
+				st.lastErrorAt = hitTs
+				st.lastError = reason
+				tripped := false
+				haltReason := ""
+				if a.Enabled && a.EffectiveSchedState() != SchedStateDisabled && now.Sub(hitTs) <= poolHaltVerifyWindow {
+					tripped = am.recordVerifyHitAndMaybeHaltLocked(a.ID, reason, hitTs, now)
+					haltReason = am.poolHaltReason
+				}
+				am.healthMu.Unlock()
+				if tripped {
+					LogEvent("POOL_HALT_TRIPPED", haltReason, map[string]any{"trigger": "verification_storm", "accountId": a.ID, "restored": true})
+				}
+			}
+		}
+		if a.Primary {
+			if tripped, tReason := IsTosTripped(); tripped {
+				if tReason == "" {
+					tReason = "Restored from persistent primary tos-tripped marker"
+				}
+				am.healthMu.Lock()
+				st := am.ensureHealthRuntimeLocked(a.ID)
+				st.tosTripped = true
+				st.tosReason = tReason
+				st.lastErrorAt = now
+				st.lastError = tReason
+				tripped := false
+				haltReason := ""
+				if a.Enabled && a.EffectiveSchedState() != SchedStateDisabled {
+					tripped = am.recordTosHitAndMaybeHaltLocked(a.ID, tReason, now)
+					haltReason = am.poolHaltReason
+				}
+				am.healthMu.Unlock()
+				if tripped {
+					LogEvent("POOL_HALT_TRIPPED", haltReason, map[string]any{"trigger": "tos_violation", "accountId": a.ID, "restored": true})
+				}
+			}
+		} else {
+			tPath := am.accountChildTosMarkerPath(a.ID)
+			if tPath != "" {
+				tPres, tUnread, tReason := cleanroom.ReadTosMarker(tPath)
+				if !tPres && !tUnread {
+					altTos := filepath.Join(filepath.Dir(tPath), "runtime", "tos-tripped")
+					tPres, tUnread, tReason = cleanroom.ReadTosMarker(altTos)
+				}
+				if tPres || tUnread {
+					if tReason == "" {
+						tReason = "Restored from persistent tos-tripped marker"
+					}
+					am.healthMu.Lock()
+					st := am.ensureHealthRuntimeLocked(a.ID)
+					st.tosTripped = true
+					st.tosReason = tReason
+					st.lastErrorAt = now
+					st.lastError = tReason
+					tripped := false
+					haltReason := ""
+					if a.Enabled && a.EffectiveSchedState() != SchedStateDisabled {
+						tripped = am.recordTosHitAndMaybeHaltLocked(a.ID, tReason, now)
+						haltReason = am.poolHaltReason
+					}
+					am.healthMu.Unlock()
+					if tripped {
+						LogEvent("POOL_HALT_TRIPPED", haltReason, map[string]any{"trigger": "tos_violation", "accountId": a.ID, "restored": true})
+					}
+				}
+			}
+		}
+	}
+}
+
 type accountHealthRuntime struct {
 	authErrorUntil       time.Time
 	authErrorReason      string
@@ -991,8 +1332,20 @@ func (am *AccountManager) RecordAccountFailoverOut(accountID string) {
 // NOT a ToS ban or OAuth credential failure.
 func isRegionEligibilityError(errMsg string) bool {
 	message := strings.ToLower(errMsg)
-	if !strings.Contains(message, "eligibility check failed") {
-		return false
+	for _, banMarker := range []string{
+		"disabled",
+		"suspended",
+		"banned",
+		"terminated for violating",
+		"tos_violation",
+		"tos violation",
+		"terms of service",
+		"submit an appeal",
+		"antigravity.google.com/appeal",
+	} {
+		if strings.Contains(message, banMarker) {
+			return false
+		}
 	}
 	for _, phrase := range []string{
 		"not currently available in your location",
@@ -1002,6 +1355,19 @@ func isRegionEligibilityError(errMsg string) bool {
 		"location is not supported",
 		"region is not supported",
 		"country is not supported",
+		"user location is not supported",
+		"unsupported location",
+		"unsupported region",
+		"unsupported country",
+		"region not eligible",
+		"region is not eligible",
+		"location not eligible",
+		"location is not eligible",
+		"country not eligible",
+		"country is not eligible",
+		"not eligible in your location",
+		"not eligible in your region",
+		"not eligible in your country",
 	} {
 		if strings.Contains(message, phrase) {
 			return true
@@ -1017,7 +1383,11 @@ func isToSOrBanError(statusCode int, errType, errMsg string) bool {
 		"tos circuit",
 		"terms of service",
 		"tos violation",
+		"tos_violation",
 		"tos_ban_error",
+		"submit an appeal",
+		"antigravity.google.com/appeal",
+		"this service has been disabled",
 		"account has been disabled",
 		"account is disabled",
 		"account disabled",
@@ -1205,6 +1575,9 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 	now := time.Now()
 	fam := accountCooldownFamily(canonicalModelID)
 
+	verifyMarkerPath := am.accountVerifyMarkerPath(id)
+	childTosMarkerPath := am.accountChildTosMarkerPath(id)
+
 	am.healthMu.Lock()
 	st := am.ensureHealthRuntimeLocked(id)
 	st.totalRequests++
@@ -1220,11 +1593,6 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 			st.authErrorUntil = time.Time{}
 			st.authErrorReason = ""
 			st.authGraceActive = false
-		}
-		if st.verificationRequired {
-			st.verificationRequired = false
-			st.verificationURL = ""
-			st.verificationReason = ""
 		}
 		am.healthMu.Unlock()
 		return
@@ -1244,51 +1612,43 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 	}
 
 	// Google account verification challenge (VALIDATION_REQUIRED / "Verify your account") ->
-	// explicit Google verification URL enters immediate hard-blocked verification_required state;
-	// a single URL-less transient notice on an otherwise healthy account gets a 30s grace cooldown
-	// + non-blocking async /usage re-probe before escalating to hard verification_required.
+	// immediate persistent hard-blocked verification_required state (persisted to <accountDataDir>/verify-required;
+	// cleared only via explicit ClearAccountCooldown or successful manual health_check).
 	if isVerificationRequiredError(errType, errMsg) {
 		verifyURL := extractVerificationURL(errMsg)
-		prevConsec := st.consecutiveFails
-		wasGrace := st.authGraceActive
-		wasVerify := st.verificationRequired
 		st.totalFailures++
 		st.consecutiveFails++
 		st.lastErrorAt = now
 		st.lastError = cleanMsg
-		if verifyURL == "" && !wasVerify && !wasGrace && prevConsec == 0 {
-			graceDur := transientAuthGraceDuration
-			if graceDur <= 0 {
-				graceDur = 30 * time.Second
-			}
-			st.authErrorUntil = now.Add(graceDur)
-			st.authErrorReason = cleanMsg
-			st.authGraceActive = true
-			shouldReprobe := now.Sub(st.lastAuthReprobeAt) >= transientAuthReprobeMinGap
-			if shouldReprobe {
-				st.lastAuthReprobeAt = now
-			}
-			am.healthMu.Unlock()
-			if shouldReprobe {
-				am.triggerAsyncAuthReprobe(id)
-			}
-			return
-		}
 		st.verificationRequired = true
 		st.verificationReason = cleanMsg
 		if verifyURL != "" {
 			st.verificationURL = verifyURL
 		}
+		persistedURL := st.verificationURL
 		st.authErrorUntil = time.Time{}
 		st.authErrorReason = ""
 		st.authGraceActive = false
+		trippedHalt := am.recordVerifyHitAndMaybeHaltLocked(id, cleanMsg, now, now)
+		haltReason := am.poolHaltReason
 		am.healthMu.Unlock()
+		if verifyMarkerPath != "" {
+			if _, _, wErr := cleanroom.WriteVerifyMarker(verifyMarkerPath, cleanMsg, persistedURL); wErr != nil {
+				LogEvent("VERIFY_MARKER_WRITE_ERR", "Failed to persist account verify-required marker", map[string]any{"accountId": id})
+			}
+		}
+		sendSecurityAlertWebhook("verification_required", id, cleanMsg, persistedURL)
+		if trippedHalt {
+			LogEvent("POOL_HALT_TRIPPED", haltReason, map[string]any{"trigger": "verification_storm", "accountId": id})
+			sendSecurityAlertWebhook("pool_halted", id, haltReason, persistedURL)
+		}
 		return
 	}
 
 	// Permanent ban / suspension / ToS circuit breaker -> persistent tosTripped state
-	// (never silently expires after 30 minutes; cleared explicitly on ClearAccountCooldown / health_check / re-auth / enable).
-	if isToSOrBanError(statusCode, errType, errMsg) {
+	// (exclude regional eligibility errors first to align with RecordQuotaSyncOutcome & reprobeAccountUsageOnHealthCheck;
+	// cleared explicitly on ClearAccountCooldown / health_check / re-auth / enable).
+	if (!isRegionEligibilityError(errMsg) || isToSOrBanError(0, errType, "")) && isToSOrBanError(statusCode, errType, errMsg) {
 		st.totalFailures++
 		st.consecutiveFails++
 		st.tosTripped = true
@@ -1296,7 +1656,17 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 		st.authGraceActive = false
 		st.lastErrorAt = now
 		st.lastError = cleanMsg
+		trippedHalt := am.recordTosHitAndMaybeHaltLocked(id, cleanMsg, now)
+		haltReason := am.poolHaltReason
 		am.healthMu.Unlock()
+		if childTosMarkerPath != "" {
+			_, _ = cleanroom.WriteTosMarker(childTosMarkerPath, cleanMsg)
+		}
+		sendSecurityAlertWebhook("tos_tripped", id, cleanMsg, "")
+		if trippedHalt {
+			LogEvent("POOL_HALT_TRIPPED", haltReason, map[string]any{"trigger": "tos_violation", "accountId": id})
+			sendSecurityAlertWebhook("pool_halted", id, haltReason, "")
+		}
 		return
 	}
 
@@ -1359,7 +1729,16 @@ func (am *AccountManager) RecordAccountOutcome(accountID, canonicalModelID strin
 		}
 		dur, ok := parseRetryAfterDuration(retryAfterHdr, 6*time.Hour)
 		if !ok {
-			dur = rateLimitBackoffDuration(strikes)
+			if isNonRetryableQuotaExceeded(errType + " " + errMsg) {
+				hintHdr := extractRetryAfterHeaderValue(errMsg)
+				if hintDur, okH := parseRetryAfterDuration(hintHdr, 6*time.Hour); okH && hintDur > 10*time.Second {
+					dur = hintDur
+				} else {
+					dur = 15 * time.Minute
+				}
+			} else {
+				dur = rateLimitBackoffDuration(strikes)
+			}
 		}
 		until := now.Add(dur)
 		if prev.Until.After(until) {
@@ -1470,7 +1849,15 @@ func (am *AccountManager) RecordQuotaSyncOutcome(accountID, errMsg string) {
 		return
 	}
 	cleanMsg := gwcfg.RedactSecretsInString(truncateRunes(raw, 200))
+	verifyMarkerPath := am.accountVerifyMarkerPath(id)
+	childTosMarkerPath := am.accountChildTosMarkerPath(id)
 	now := time.Now()
+	var (
+		persistedVerifyURL string
+		trippedHalt        bool
+		haltTrigger        string
+		haltReason         string
+	)
 	am.healthMu.Lock()
 	st := am.ensureHealthRuntimeLocked(id)
 	if isVerify {
@@ -1480,13 +1867,20 @@ func (am *AccountManager) RecordQuotaSyncOutcome(accountID, errMsg string) {
 		if verifyURL != "" {
 			st.verificationURL = verifyURL
 		}
+		persistedVerifyURL = st.verificationURL
 		st.authErrorUntil = time.Time{}
 		st.authErrorReason = ""
 		st.authGraceActive = false
+		trippedHalt = am.recordVerifyHitAndMaybeHaltLocked(id, cleanMsg, now, now)
+		haltTrigger = "verification_storm"
+		haltReason = am.poolHaltReason
 	} else if isBan {
 		st.tosTripped = true
 		st.tosReason = cleanMsg
 		st.authGraceActive = false
+		trippedHalt = am.recordTosHitAndMaybeHaltLocked(id, cleanMsg, now)
+		haltTrigger = "tos_violation"
+		haltReason = am.poolHaltReason
 	} else {
 		permDur := permanentAuthCooldownDuration
 		if permDur <= 0 {
@@ -1499,6 +1893,20 @@ func (am *AccountManager) RecordQuotaSyncOutcome(accountID, errMsg string) {
 	st.lastErrorAt = now
 	st.lastError = cleanMsg
 	am.healthMu.Unlock()
+	if isVerify && verifyMarkerPath != "" {
+		_, _, _ = cleanroom.WriteVerifyMarker(verifyMarkerPath, cleanMsg, persistedVerifyURL)
+	} else if isBan && childTosMarkerPath != "" {
+		_, _ = cleanroom.WriteTosMarker(childTosMarkerPath, cleanMsg)
+	}
+	if isVerify {
+		sendSecurityAlertWebhook("verification_required", id, cleanMsg, persistedVerifyURL)
+	} else if isBan {
+		sendSecurityAlertWebhook("tos_tripped", id, cleanMsg, "")
+	}
+	if trippedHalt {
+		LogEvent("POOL_HALT_TRIPPED", haltReason, map[string]any{"trigger": haltTrigger, "accountId": id, "source": "quota_sync"})
+		sendSecurityAlertWebhook("pool_halted", id, haltReason, persistedVerifyURL)
+	}
 }
 
 func (am *AccountManager) clearQuotaSyncAuthErrorLocked(st *accountHealthRuntime) bool {
@@ -1509,19 +1917,14 @@ func (am *AccountManager) clearQuotaSyncAuthErrorLocked(st *accountHealthRuntime
 		st.authGraceActive = false
 		cleared = true
 	}
-	if st.verificationRequired {
-		st.verificationRequired = false
-		st.verificationURL = ""
-		st.verificationReason = ""
-		cleared = true
-	}
 	if cleared {
 		st.consecutiveFails = 0
 	}
 	return cleared
 }
 
-// ClearQuotaSyncAuthError clears transient auth_error and verification_required when /usage succeeds cleanly.
+// ClearQuotaSyncAuthError clears transient auth_error when /usage succeeds cleanly
+// (persistent verification_required and tos_tripped require explicit ClearAccountCooldown or manual health_check).
 func (am *AccountManager) ClearQuotaSyncAuthError(accountID string) {
 	id := strings.ToLower(strings.TrimSpace(accountID))
 	if id == "" || isChildAccountWorker() {
@@ -1557,9 +1960,36 @@ func (am *AccountManager) ClearQuotaSyncAuthErrorIfFresh(accountID string, evide
 // ClearAccountCooldown resets transient rate-limit, overload, monitor-trip, verification, and auth error states for one or all ("*") accounts.
 func (am *AccountManager) ClearAccountCooldown(accountID string) {
 	id := strings.ToLower(strings.TrimSpace(accountID))
+	var markerPaths []string
+	if id == "" || id == "*" {
+		for _, a := range am.ListAccounts() {
+			if vp := am.accountVerifyMarkerPath(a.ID); vp != "" {
+				markerPaths = append(markerPaths, vp)
+				if !a.Primary {
+					markerPaths = append(markerPaths, filepath.Join(filepath.Dir(vp), "runtime", "verify-required"))
+				}
+			}
+			if tp := am.accountChildTosMarkerPath(a.ID); tp != "" {
+				markerPaths = append(markerPaths, tp, filepath.Join(filepath.Dir(tp), "runtime", "tos-tripped"))
+			}
+		}
+	} else {
+		if vp := am.accountVerifyMarkerPath(id); vp != "" {
+			markerPaths = append(markerPaths, vp)
+			if !am.isPrimaryAccountID(id) {
+				markerPaths = append(markerPaths, filepath.Join(filepath.Dir(vp), "runtime", "verify-required"))
+			}
+		}
+		if tp := am.accountChildTosMarkerPath(id); tp != "" {
+			markerPaths = append(markerPaths, tp, filepath.Join(filepath.Dir(tp), "runtime", "tos-tripped"))
+		}
+	}
+
 	am.healthMu.Lock()
 	if id == "" || id == "*" {
-		for _, st := range am.healthStates {
+		clear(am.verifyHits24h)
+		primTripped, primReason := IsTosTripped()
+		for accID, st := range am.healthStates {
 			if st != nil {
 				st.authErrorUntil = time.Time{}
 				st.authErrorReason = ""
@@ -1567,25 +1997,49 @@ func (am *AccountManager) ClearAccountCooldown(accountID string) {
 				st.verificationRequired = false
 				st.verificationURL = ""
 				st.verificationReason = ""
-				st.tosTripped = false
-				st.tosReason = ""
+				if primTripped && am.isPrimaryAccountID(accID) {
+					st.tosTripped = true
+					if st.tosReason == "" {
+						st.tosReason = primReason
+					}
+				} else {
+					st.tosTripped = false
+					st.tosReason = ""
+				}
 				st.consecutiveFails = 0
 				st.familyCooldowns = make(map[string]familyCooldownEntry)
 			}
 		}
-	} else if st := am.healthStates[id]; st != nil {
-		st.authErrorUntil = time.Time{}
-		st.authErrorReason = ""
-		st.authGraceActive = false
-		st.verificationRequired = false
-		st.verificationURL = ""
-		st.verificationReason = ""
-		st.tosTripped = false
-		st.tosReason = ""
-		st.consecutiveFails = 0
-		st.familyCooldowns = make(map[string]familyCooldownEntry)
+	} else {
+		delete(am.verifyHits24h, id)
+		primTripped, primReason := false, ""
+		if am.isPrimaryAccountID(id) {
+			primTripped, primReason = IsTosTripped()
+		}
+		if st := am.healthStates[id]; st != nil {
+			st.authErrorUntil = time.Time{}
+			st.authErrorReason = ""
+			st.authGraceActive = false
+			st.verificationRequired = false
+			st.verificationURL = ""
+			st.verificationReason = ""
+			if primTripped {
+				st.tosTripped = true
+				if st.tosReason == "" {
+					st.tosReason = primReason
+				}
+			} else {
+				st.tosTripped = false
+				st.tosReason = ""
+			}
+			st.consecutiveFails = 0
+			st.familyCooldowns = make(map[string]familyCooldownEntry)
+		}
 	}
 	am.healthMu.Unlock()
+	for _, mp := range markerPaths {
+		_ = cleanroom.RemoveMarkerFile(mp)
+	}
 
 	am.mu.Lock()
 	if id == "" || id == "*" {
@@ -1652,7 +2106,7 @@ func (am *AccountManager) snapshotRoutingHealth(accs []AccountProfile, canonical
 			hardMap[a.ID] = accountHardBlockInfo{
 				blocked: true,
 				state:   "verification_required",
-				reason:  st.verificationReason,
+				reason:  formatVerificationBlockReason(st.verificationReason, st.verificationURL),
 			}
 			continue
 		}
@@ -1701,7 +2155,7 @@ func (am *AccountManager) isAccountHardBlocked(accountID string, now time.Time) 
 		return true, "tos_tripped", st.tosReason, 0
 	}
 	if st.verificationRequired {
-		return true, "verification_required", st.verificationReason, 0
+		return true, "verification_required", formatVerificationBlockReason(st.verificationReason, st.verificationURL), 0
 	}
 	if !st.authErrorUntil.IsZero() && now.Before(st.authErrorUntil) {
 		sec := int(math.Ceil(st.authErrorUntil.Sub(now).Seconds()))
@@ -2004,27 +2458,112 @@ func quotaGroupsModelQuotaState(groups []QuotaGroup, argonPool *ExtraPoolQuota, 
 	return exhausted, minRemFrac, resetAt
 }
 
+var (
+	postResetRefreshMu      sync.Mutex
+	postResetRefreshArmed   = make(map[string]time.Time)
+	postResetRefreshTimers  = make(map[string]*time.Timer)
+	postResetRefreshMinWait = 30 * time.Second
+	postResetRefreshMaxWait = 180 * time.Second
+	postResetRefreshHook    func(accountID string, dashPort int, primary bool)
+)
+
+// schedulePostResetQuotaRefresh arms at most one deduped calibration refresh per (accountID, resetAt)
+// firing at resetAt + random(30s..180s) so exhausted accounts calibrate post-reset without lockstep polling.
+func schedulePostResetQuotaRefresh(accountID string, dashPort int, primary bool, resetAt time.Time, now time.Time) {
+	if accountID == "" || resetAt.IsZero() || !resetAt.After(now) {
+		return
+	}
+	if testing.Testing() && postResetRefreshHook == nil {
+		return
+	}
+	postResetRefreshMu.Lock()
+	if prev, ok := postResetRefreshArmed[accountID]; ok && prev.Equal(resetAt) {
+		postResetRefreshMu.Unlock()
+		return
+	}
+	if oldT := postResetRefreshTimers[accountID]; oldT != nil {
+		oldT.Stop()
+	}
+	postResetRefreshArmed[accountID] = resetAt
+	delay := resetAt.Sub(now)
+	minW := postResetRefreshMinWait
+	maxW := postResetRefreshMaxWait
+	if maxW < minW {
+		maxW = minW
+	}
+	jitter := minW
+	if span := maxW - minW; span > 0 {
+		jitter += time.Duration(rand.Int63n(int64(span) + 1))
+	}
+	wait := delay + jitter
+	hook := postResetRefreshHook
+	postResetRefreshTimers[accountID] = time.AfterFunc(wait, func() {
+		postResetRefreshMu.Lock()
+		if cur, ok := postResetRefreshArmed[accountID]; ok && cur.Equal(resetAt) {
+			delete(postResetRefreshArmed, accountID)
+			delete(postResetRefreshTimers, accountID)
+		}
+		postResetRefreshMu.Unlock()
+		if hook != nil {
+			hook(accountID, dashPort, primary)
+			return
+		}
+		if primary {
+			startBackgroundQuotaRefresh()
+			return
+		}
+		if dashPort > 0 && GlobalAccountManager != nil {
+			peer := gwcfg.DashboardPeerConfig{
+				ID:         accountID,
+				Label:      accountID,
+				BaseURL:    fmt.Sprintf("http://127.0.0.1:%d", dashPort),
+				LocalChild: true,
+			}
+			_, _, _ = fetchPeerQuotaLite(peer, false, GlobalAccountManager.childLoopbackCredential())
+		}
+	})
+	postResetRefreshMu.Unlock()
+}
+
 func (am *AccountManager) evaluateAccountQuota(acc AccountProfile, dashPort int, canonicalModelID string, now time.Time) (exhausted bool, remFrac float64, resetAt time.Time) {
 	if acc.Primary {
 		quotaMu.Lock()
 		snap := cachedQuota
 		snapAt := cachedQuotaAt
 		quotaMu.Unlock()
-		if !testing.Testing() && (snap == nil || now.Sub(snapAt) > 15*time.Minute) {
+		if QuotaAutoPoll && !testing.Testing() && (snap == nil || now.Sub(snapAt) > 15*time.Minute) {
 			go func() {
 				_ = FetchOfficialQuota(false)
 			}()
 		}
-		if snap == nil || now.Sub(snapAt) > 20*time.Minute {
+		if snap == nil {
 			return false, 0.5, time.Time{}
 		}
-		return quotaGroupsModelQuotaState(snap.Groups, snap.ArgonPool, canonicalModelID, now)
+		ex, rf, rt := quotaGroupsModelQuotaState(snap.Groups, snap.ArgonPool, canonicalModelID, now)
+		if ex && !rt.IsZero() && now.Before(rt) {
+			// R6c: Retain known exhaustion locally until resetAt even when snapshot >20m old,
+			// and arm a single jittered post-reset calibration refresh instead of blind 20m amnesia.
+			schedulePostResetQuotaRefresh(acc.ID, dashPort, true, rt, now)
+			return true, rf, rt
+		}
+		if now.Sub(snapAt) > 20*time.Minute {
+			return false, 0.5, time.Time{}
+		}
+		return ex, rf, rt
 	}
-	cachedQuota, ok := getPeerQuotaFreshOrTrigger(acc.ID, dashPort, now)
-	if !ok {
+	cachedQuota, fresh, hasSnap := getPeerQuotaForScheduler(acc.ID, dashPort, now)
+	if !hasSnap {
 		return false, 0.5, time.Time{}
 	}
-	return quotaGroupsModelQuotaState(cachedQuota.Groups, cachedQuota.ArgonPool, canonicalModelID, now)
+	ex, rf, rt := quotaGroupsModelQuotaState(cachedQuota.Groups, cachedQuota.ArgonPool, canonicalModelID, now)
+	if ex && !rt.IsZero() && now.Before(rt) {
+		schedulePostResetQuotaRefresh(acc.ID, dashPort, false, rt, now)
+		return true, rf, rt
+	}
+	if !fresh {
+		return false, 0.5, time.Time{}
+	}
+	return ex, rf, rt
 }
 
 // --- Group Key & Header Resolution ---
@@ -2827,6 +3366,11 @@ func (am *AccountManager) PerformAccountActionEx(req AccountActionRequest) (map[
 			InvalidatePeerDashboardCache()
 			return nil, fmt.Errorf("健康探活失败: %s", gwcfg.RedactSecretsInString(truncateRunes(strings.TrimSpace(usageErr), 200)))
 		}
+		if acc.Primary {
+			if tripped, reason := IsTosTripped(); tripped {
+				return nil, fmt.Errorf("主号磁盘仍存在 ToS 熔断标记 (%s): %s", TosTrippedFile, gwcfg.RedactSecretsInString(reason))
+			}
+		}
 		am.ClearAccountCooldown(acc.ID)
 		clearPeerQuotaErrorSeen(acc.ID)
 		if !acc.Primary && acc.Enabled && !testing.Testing() {
@@ -2978,7 +3522,7 @@ func classifyHealthCheckFailure(rawOut, errText, proxy string, cmdEnv []string) 
 	if isVerificationRequiredMessage(msg) {
 		return http.StatusServiceUnavailable, "verification_required", msg
 	}
-	if isToSOrBanError(0, "probe_error", msg) {
+	if !isRegionEligibilityError(msg) && isToSOrBanError(0, "probe_error", msg) {
 		return http.StatusForbidden, "tos_ban_error", msg
 	}
 	if isAccountAuthFailure(0, "", msg) || isAuthErrorMessage(msg) {
@@ -3361,8 +3905,23 @@ func shouldRetryChildPreStreamFailure(effectiveStatus int, errType, errMsg strin
 	if isGlobalWorkerSlotError(effectiveStatus, errType, errMsg, nil) {
 		return false
 	}
+	low := strings.ToLower(errType + " " + errMsg)
+	if strings.Contains(low, "invalid_request") ||
+		strings.Contains(low, "blocked by antigravity") ||
+		strings.Contains(low, "content policy") ||
+		strings.Contains(low, "safety filter") ||
+		strings.Contains(low, "safety_filter") ||
+		strings.Contains(low, "finish_reason: safety") ||
+		strings.Contains(low, "blocked by safety") ||
+		strings.Contains(low, "prohibited") {
+		return false
+	}
 	if isVerificationRequiredError(errType, errMsg) {
-		return true
+		return false
+	}
+	if (!isRegionEligibilityError(errMsg) || isToSOrBanError(0, errType, "")) &&
+		(IsTosViolationError(errType+" "+errMsg) || isToSOrBanError(effectiveStatus, errType, errMsg)) {
+		return false
 	}
 	switch effectiveStatus {
 	case http.StatusTooManyRequests, 529, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout, http.StatusInternalServerError:
