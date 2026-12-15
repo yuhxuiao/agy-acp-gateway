@@ -760,11 +760,12 @@ func estimateCountTokensFromBody(body map[string]any) (int, error) {
 func isDashboardAuthPath(path string) bool {
 	switch path {
 	case "/", "/dashboard", "/api/dashboard", "/api/quota", "/api/upgrade", "/api/upgrade/approve",
-		"/api/accounts", "/api/client-keys", "/api/waf/bisect", "/api/pool/resume", "/health", "/v1/health", "/metrics":
+		"/api/accounts", "/api/client-keys", "/api/pi-ultra", "/api/waf/bisect", "/api/pool/resume", "/health", "/v1/health", "/metrics":
 		return true
 	}
 	return strings.HasPrefix(path, "/api/accounts/") ||
 		strings.HasPrefix(path, "/api/client-keys/") ||
+		strings.HasPrefix(path, "/api/pi-ultra/") ||
 		strings.HasPrefix(path, "/api/internal/")
 }
 
@@ -809,7 +810,7 @@ func (gs *GatewayServer) DashboardOnlyHandler() http.Handler {
 	})
 }
 
-const allowedCorsRequestHeaders = "Content-Type, Authorization, x-api-key, x-goog-api-key, x-goog-user-project, x-agy-account, x-agy-group, x-agy-requested-with, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, x-claude-code-session-id, x-pi-session-id, x-session-id, session-id, session_id, thread-id, x-conversation-id, conversation_id, openai-conversation-id, x-client-session-id, x-claude-code-agent-id, x-agent-id, x-subagent-id, x-claude-code-compaction, x-claude-code-context-compacted, x-claude-code-request-class"
+const allowedCorsRequestHeaders = "Content-Type, Authorization, x-api-key, x-goog-api-key, x-goog-user-project, x-agy-account, x-agy-group, x-agy-channel, x-agy-pi-account, x-agy-requested-with, anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, OpenAI-Beta, OpenAI-Organization, OpenAI-Project, x-claude-code-session-id, x-pi-session-id, x-session-id, session-id, session_id, thread-id, x-conversation-id, conversation_id, openai-conversation-id, x-client-session-id, x-claude-code-agent-id, x-agent-id, x-subagent-id, x-claude-code-compaction, x-claude-code-context-compacted, x-claude-code-request-class"
 
 func shortItemID(prefix, id string) string {
 	clean := strings.TrimSpace(id)
@@ -1142,6 +1143,11 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		if !ok {
 			return
 		}
+		var piHandled bool
+		r, piHandled = gs.tryHandlePiUltraAPIRequest(w, r, reqID)
+		if piHandled {
+			return
+		}
 		var handled bool
 		var finishRoute func()
 		r, w, finishRoute, handled = GlobalAccountManager.TryRouteAPIRequestWithFinish(w, r)
@@ -1461,6 +1467,11 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		return
 	}
 
+	if path == "/api/pi-ultra" || strings.HasPrefix(path, "/api/pi-ultra/") {
+		gs.handlePiUltraAdminAPI(w, r)
+		return
+	}
+
 	if r.Method == http.MethodGet && (path == "/" || path == "/dashboard") {
 		rawHTML, gzHTML, etag := DashboardHTMLAssets()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1708,6 +1719,11 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 
 	if r.Method == http.MethodGet && path == "/v1/models" {
 		modelsList, boundAccID := GlobalAccountManager.FilterModelsForRequest(r, ListModelsForAPI())
+		if allowed, _ := callerCanAccessPiUltra(r); allowed {
+			if piModels := GlobalPiUltraManager.ListModelsForAPI(); len(piModels) > 0 {
+				modelsList = append(modelsList, filterModelsByClientKey(r, piModels, "id")...)
+			}
+		}
 		if boundAccID != "" {
 			w.Header().Set("X-Agy-Account", boundAccID)
 		}
@@ -1844,6 +1860,17 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 			r = withPrecomputedToolsCatalog(r, *precompTools)
 		}
 		defer invalidateAPIDashboardCache()
+
+		if reqModel, _ := body["model"].(string); IsPiUltraModelName(reqModel) || hasExplicitPiUltraChannelHeader(r) {
+			if allowed, _ := callerCanAccessPiUltra(r); !allowed {
+				writeAccountRouteError(w, path, http.StatusForbidden, "permission_error", "pi_ultra_scope_denied",
+					"Account/group-scoped API keys or headers cannot access the isolated pi-ultra/* lane")
+				return
+			}
+			writePiUltraError(w, path, http.StatusServiceUnavailable, "service_unavailable",
+				"pi-ultra lane requires official pi CLI (@earendil-works/pi-coding-agent >= 1.9.0) installed in PATH", true)
+			return
+		}
 
 		if path == "/v1/chat/completions" {
 			if reqModel, _ := body["model"].(string); isImageGenCanonicalModel(reqModel) {

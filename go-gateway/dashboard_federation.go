@@ -1100,6 +1100,9 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 		if pr := enrichInstancesWithScheduling(instList, selfLiveW, selfLogical, selfHib); pr != nil {
 			self["poolRouting"] = pr
 		}
+		if !isChildAccountWorker() {
+			self["piUltra"] = GlobalPiUltraManager.StatusSnapshot()
+		}
 		self["instances"] = instList
 		return self
 	}
@@ -1448,6 +1451,7 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	if pr := enrichInstancesWithScheduling(instances, totalGlobalLiveWorkers, totalGlobalLogical, totalGlobalHibernated); pr != nil {
 		out["poolRouting"] = pr
 	}
+	out["piUltra"] = GlobalPiUltraManager.StatusSnapshot()
 	out["instances"] = instances
 	return out
 }

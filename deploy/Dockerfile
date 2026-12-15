@@ -6,6 +6,19 @@ RUN apt-get update \
  && useradd -u 10001 -d /data -M -s /bin/bash agy \
  && mkdir -p /data && chown agy:agy /data
 
+# Optional: build with `--build-arg INSTALL_PI_CLI=1` to bundle Node 22 + official `pi` CLI for the isolated `pi-ultra/*` lane.
+ARG INSTALL_PI_CLI=0
+ARG PI_AGENT_VERSION=1.10.0
+RUN if [ "$INSTALL_PI_CLI" = "1" ]; then \
+      apt-get update \
+   && apt-get install -y --no-install-recommends gnupg \
+   && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+   && apt-get install -y --no-install-recommends nodejs \
+   && npm install -g "@earendil-works/pi-coding-agent@${PI_AGENT_VERSION}" \
+   && npm cache clean --force \
+   && rm -rf /var/lib/apt/lists/*; \
+    fi
+
 COPY bin/agy-acp-900k /app/bin/agy-acp-900k
 RUN chmod 555 /app/bin/agy-acp-900k && ln -s /app/bin/agy-acp-900k /usr/local/bin/agy
 COPY bin/agy-acp-gateway /app/bin/agy-acp-gateway
@@ -29,6 +42,7 @@ ENV HOME=/data \
     AGY_PURE_API_HOME=/data/.gemini \
     AGY_DEFAULT_CWD=/data/workspace \
     AGY_STATE_DB=/data/gateway.db \
+    AGY_PI_ACCOUNTS_DIR=/data/pi-accounts \
     AGY_TOS_TRIPPED_FILE=/data/tos-tripped \
     AGY_GW_LOG=/data/logs/gateway.log \
     AGY_CONV_KEEP_DAYS=4 \

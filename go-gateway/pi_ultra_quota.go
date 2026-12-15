@@ -1,0 +1,607 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	PiQuotaStateKnown    = "known"
+	PiQuotaStateStale    = "stale"
+	PiQuotaStateError    = "error"
+	PiQuotaStateNotReady = "not_ready"
+	PiQuotaStateLoading  = "loading"
+
+	piUltraQuotaMaxBodyBytes = 256 * 1024
+)
+
+var (
+	// Overridable in unit tests.
+	piUltraQuotaURL           = "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota"
+	piUltraQuotaCacheTTL      = 10 * time.Minute
+	piUltraQuotaForceDebounce = 30 * time.Second
+	piQuotaModelIDPattern     = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,160}$`)
+)
+
+// PiUltraModelUsageShare records one model's share (%) of the account's consumed monthly pilot allowance.
+type PiUltraModelUsageShare struct {
+	ModelID        string  `json:"modelId"`
+	UsedPercentage float64 `json:"usedPercentage"`
+}
+
+// PiUltraQuotaSnapshot persists the latest secret-free Google AI Ultra monthly allowance readout.
+type PiUltraQuotaSnapshot struct {
+	Status              string                   `json:"status"` // known | stale | error | not_ready | loading
+	RemainingPercentage *float64                 `json:"remainingPercentage,omitempty"`
+	UsedPercentage      *float64                 `json:"usedPercentage,omitempty"`
+	ResetTime           string                   `json:"resetTime,omitempty"` // RFC3339 UTC
+	ModelUsages         []PiUltraModelUsageShare `json:"modelUsages,omitempty"`
+	FetchedAt           int64                    `json:"fetchedAt,omitempty"` // unix sec of last good reading
+	CheckedAt           int64                    `json:"checkedAt,omitempty"` // unix sec of last attempt
+	Error               string                   `json:"error,omitempty"`
+}
+
+type piQuotaFlight struct {
+	done chan struct{}
+	snap *PiUltraQuotaSnapshot
+	err  error
+}
+
+func clonePiQuota(q *PiUltraQuotaSnapshot) *PiUltraQuotaSnapshot {
+	if q == nil {
+		return nil
+	}
+	cp := *q
+	if q.RemainingPercentage != nil {
+		v := *q.RemainingPercentage
+		cp.RemainingPercentage = &v
+	}
+	if q.UsedPercentage != nil {
+		v := *q.UsedPercentage
+		cp.UsedPercentage = &v
+	}
+	if len(q.ModelUsages) > 0 {
+		cp.ModelUsages = append([]PiUltraModelUsageShare(nil), q.ModelUsages...)
+	}
+	return &cp
+}
+
+func clampPiQuotaPct(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	if v < 0 {
+		v = 0
+	}
+	if v > 100 {
+		v = 100
+	}
+	return math.Round(v*10) / 10
+}
+
+func piQuotaIsExhausted(q *PiUltraQuotaSnapshot, now time.Time) bool {
+	if q == nil || q.RemainingPercentage == nil {
+		return false
+	}
+	if q.Status != PiQuotaStateKnown && q.Status != PiQuotaStateStale {
+		return false
+	}
+	if *q.RemainingPercentage > 0.05 {
+		return false
+	}
+	if q.ResetTime != "" {
+		if rt, err := time.Parse(time.RFC3339, q.ResetTime); err == nil && !now.Before(rt) {
+			return false
+		}
+	}
+	return true
+}
+
+func piQuotaNeedsRefresh(q *PiUltraQuotaSnapshot, now time.Time) bool {
+	if q == nil {
+		return true
+	}
+	if q.Status == "" || q.Status == PiQuotaStateLoading {
+		return true
+	}
+	if q.ResetTime != "" {
+		if rt, err := time.Parse(time.RFC3339, q.ResetTime); err == nil && now.After(rt) && (q.FetchedAt == 0 || rt.Unix() > q.FetchedAt) && q.CheckedAt < rt.Unix() {
+			return true
+		}
+	}
+	lastTs := q.CheckedAt
+	if q.FetchedAt > lastTs {
+		lastTs = q.FetchedAt
+	}
+	if lastTs <= 0 {
+		return true
+	}
+	return now.Sub(time.Unix(lastTs, 0)) >= piUltraQuotaCacheTTL
+}
+
+// parsePiUltraQuotaPayload validates and normalizes Google's GET /v1alpha:getUsagePerUserQuota JSON body.
+func parsePiUltraQuotaPayload(body []byte, nowUnix int64) (*PiUltraQuotaSnapshot, error) {
+	var raw struct {
+		RemainingPercentage *float64 `json:"remainingPercentage"`
+		ResetTime           string   `json:"resetTime"`
+		ModelUsages         []struct {
+			ModelID        string   `json:"modelId"`
+			UsedPercentage *float64 `json:"usedPercentage"`
+		} `json:"modelUsages"`
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, errors.New("invalid quota JSON response")
+	}
+	if raw.RemainingPercentage == nil && strings.TrimSpace(raw.ResetTime) == "" && len(raw.ModelUsages) == 0 {
+		return nil, errors.New("empty quota response payload")
+	}
+	remVal := 0.0
+	if raw.RemainingPercentage != nil {
+		if math.IsNaN(*raw.RemainingPercentage) || math.IsInf(*raw.RemainingPercentage, 0) {
+			return nil, errors.New("non-finite remainingPercentage")
+		}
+		remVal = clampPiQuotaPct(*raw.RemainingPercentage)
+	}
+	usedVal := clampPiQuotaPct(100.0 - remVal)
+
+	resetNorm := ""
+	if rs := strings.TrimSpace(raw.ResetTime); rs != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, rs); err == nil {
+			resetNorm = parsed.UTC().Format(time.RFC3339)
+		} else if parsed, err := time.Parse(time.RFC3339, rs); err == nil {
+			resetNorm = parsed.UTC().Format(time.RFC3339)
+		}
+	}
+
+	shares := make([]PiUltraModelUsageShare, 0, len(raw.ModelUsages))
+	for _, item := range raw.ModelUsages {
+		mid := strings.TrimSpace(item.ModelID)
+		if mid == "" || !piQuotaModelIDPattern.MatchString(mid) || item.UsedPercentage == nil {
+			continue
+		}
+		if math.IsNaN(*item.UsedPercentage) || math.IsInf(*item.UsedPercentage, 0) {
+			continue
+		}
+		pct := clampPiQuotaPct(*item.UsedPercentage)
+		if pct <= 0 {
+			continue
+		}
+		shares = append(shares, PiUltraModelUsageShare{
+			ModelID:        mid,
+			UsedPercentage: pct,
+		})
+	}
+	sort.Slice(shares, func(i, j int) bool {
+		if shares[i].UsedPercentage != shares[j].UsedPercentage {
+			return shares[i].UsedPercentage > shares[j].UsedPercentage
+		}
+		return shares[i].ModelID < shares[j].ModelID
+	})
+
+	return &PiUltraQuotaSnapshot{
+		Status:              PiQuotaStateKnown,
+		RemainingPercentage: &remVal,
+		UsedPercentage:      &usedVal,
+		ResetTime:           resetNorm,
+		ModelUsages:         shares,
+		FetchedAt:           nowUnix,
+		CheckedAt:           nowUnix,
+	}, nil
+}
+
+// IsAnyQuotaRefreshing reports whether any Pi Ultra account quota fetch is currently in flight.
+func (m *PiUltraManager) IsAnyQuotaRefreshing() bool {
+	m.quotaMu.Lock()
+	defer m.quotaMu.Unlock()
+	return len(m.quotaFlight) > 0
+}
+
+// IsAccountQuotaRefreshing reports whether a specific account's quota fetch is currently in flight.
+func (m *PiUltraManager) IsAccountQuotaRefreshing(accountID string) bool {
+	cleanID := sanitizePiAccountID(accountID)
+	m.quotaMu.Lock()
+	defer m.quotaMu.Unlock()
+	_, ok := m.quotaFlight[cleanID]
+	return ok
+}
+
+// RefreshAccountQuotaCtx fetches the official monthly allowance for one Pi Ultra account via
+// official `pi auth print-bearer-token` + `GET /v1alpha:getUsagePerUserQuota` over the account's
+// isolated fail-closed proxy. Uses per-account singleflight, 10m TTL cache, and 30s force debounce.
+func (m *PiUltraManager) RefreshAccountQuotaCtx(parentCtx context.Context, id string, force bool) (*PiUltraQuotaSnapshot, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	cleanID := sanitizePiAccountID(id)
+	if cleanID == "" {
+		return nil, errors.New("accountId is required")
+	}
+
+	m.mu.RLock()
+	if !m.initialized || m.piBinPath == "" {
+		m.mu.RUnlock()
+		return nil, errors.New("pi binary not initialized")
+	}
+	acc, ok := m.accounts[cleanID]
+	if !ok || acc == nil {
+		m.mu.RUnlock()
+		return nil, fmt.Errorf("account %q not found", cleanID)
+	}
+	accCopy := clonePiAccount(acc)
+	piBin := m.piBinPath
+	piVer := m.piVersion
+	agentDir := m.effectiveAgentDirLocked(acc)
+	m.mu.RUnlock()
+
+	now := time.Now()
+	nowUnix := now.Unix()
+
+	if accCopy.AuthStatus == "not_ready" || accCopy.AuthStatus == "invalid" {
+		snap := clonePiQuota(accCopy.LastQuota)
+		if snap == nil {
+			snap = &PiUltraQuotaSnapshot{}
+		}
+		snap.Status = PiQuotaStateNotReady
+		snap.CheckedAt = nowUnix
+		if accCopy.AuthStatus == "invalid" {
+			snap.Error = "授权已失效，请重新登录"
+		} else {
+			snap.Error = ""
+		}
+		return snap, nil
+	}
+
+	// Singleflight + cache/debounce check.
+	m.quotaMu.Lock()
+	if m.quotaFlight == nil {
+		m.quotaFlight = make(map[string]*piQuotaFlight)
+	}
+	if m.quotaLastAttempt == nil {
+		m.quotaLastAttempt = make(map[string]time.Time)
+	}
+	if fl, inFlight := m.quotaFlight[cleanID]; inFlight {
+		m.quotaMu.Unlock()
+		select {
+		case <-fl.done:
+			return clonePiQuota(fl.snap), fl.err
+		case <-parentCtx.Done():
+			return clonePiQuota(accCopy.LastQuota), parentCtx.Err()
+		}
+	}
+	lastAtt := m.quotaLastAttempt[cleanID]
+	if !force && accCopy.LastQuota != nil && !piQuotaNeedsRefresh(accCopy.LastQuota, now) {
+		m.quotaMu.Unlock()
+		return clonePiQuota(accCopy.LastQuota), nil
+	}
+	if force && !lastAtt.IsZero() && now.Sub(lastAtt) < piUltraQuotaForceDebounce && accCopy.LastQuota != nil && accCopy.LastQuota.Status == PiQuotaStateKnown {
+		m.quotaMu.Unlock()
+		return clonePiQuota(accCopy.LastQuota), nil
+	}
+	fl := &piQuotaFlight{done: make(chan struct{})}
+	m.quotaFlight[cleanID] = fl
+	m.quotaLastAttempt[cleanID] = now
+	m.quotaMu.Unlock()
+
+	var resultSnap *PiUltraQuotaSnapshot
+	var resultErr error
+	defer func() {
+		fl.snap = clonePiQuota(resultSnap)
+		fl.err = resultErr
+		close(fl.done)
+		m.quotaMu.Lock()
+		if m.quotaFlight[cleanID] == fl {
+			delete(m.quotaFlight, cleanID)
+		}
+		m.quotaMu.Unlock()
+	}()
+
+	proxyURL, proxyErr := m.resolveAccountProxyChecked(&accCopy)
+	if proxyErr != nil {
+		safeErr := fmt.Sprintf("代理配置解析失败: %s", redactProbeError(proxyErr.Error(), accCopy.Proxy, proxyURL))
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+
+	// Obtain short-lived bearer token strictly via official `pi auth print-bearer-token`
+	// through the account's isolated proxy; never read auth.json directly and never log token.
+	token, tokErr := m.obtainPiBearerToken(parentCtx, piBin, agentDir, &accCopy, proxyURL)
+	if tokErr != nil {
+		safeErr := redactProbeError(tokErr.Error(), token, proxyURL, accCopy.Proxy)
+		lowerErr := strings.ToLower(safeErr)
+		if strings.Contains(lowerErr, "not configured") || strings.Contains(lowerErr, "no credentials") || strings.Contains(lowerErr, "not logged in") {
+			resultSnap = m.storeQuotaNotReady(cleanID, nowUnix)
+			return resultSnap, nil
+		}
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+
+	tr := &http.Transport{Proxy: nil}
+	defer tr.CloseIdleConnections()
+	if proxyURL != "" {
+		u, err := url.Parse(proxyURL)
+		if err != nil {
+			safeErr := redactProbeError(err.Error(), token, proxyURL, accCopy.Proxy)
+			resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+			resultErr = errors.New(safeErr)
+			return resultSnap, resultErr
+		}
+		tr.Proxy = http.ProxyURL(u)
+	}
+	cli := &http.Client{
+		Transport: tr,
+		Timeout:   10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	reqCtx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, piUltraQuotaURL, nil)
+	if err != nil {
+		safeErr := redactProbeError(err.Error(), token, proxyURL, accCopy.Proxy)
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	ua := "pi"
+	if piVer != "" {
+		ua = "pi/" + piVer
+	}
+	httpReq.Header.Set("User-Agent", ua)
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, doErr := cli.Do(httpReq)
+	if doErr != nil {
+		safeErr := redactProbeError(doErr.Error(), token, proxyURL, accCopy.Proxy)
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, piUltraQuotaMaxBodyBytes))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		safeErr := redactProbeError(readErr.Error(), token, proxyURL, accCopy.Proxy)
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		safeErr := "HTTP 401: Google 授权已失效或过期，请重新登录"
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		safeErr := "HTTP 403: 账号无 Google AI Ultra 试点资格或被拒"
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+	if resp.StatusCode != http.StatusOK {
+		safeErr := fmt.Sprintf("HTTP %d: 月度额度查询暂时不可用", resp.StatusCode)
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+
+	parsed, parseErr := parsePiUltraQuotaPayload(body, nowUnix)
+	if parseErr != nil {
+		safeErr := redactProbeError(parseErr.Error(), token, proxyURL, accCopy.Proxy)
+		resultSnap = m.storeQuotaFailure(cleanID, safeErr, nowUnix)
+		resultErr = errors.New(safeErr)
+		return resultSnap, resultErr
+	}
+
+	m.mu.Lock()
+	if cur, ok := m.accounts[cleanID]; ok && cur != nil {
+		cur.LastQuota = clonePiQuota(parsed)
+		if cur.ImplicitDefault && cur.AuthStatus == "ready" {
+			m.promoteImplicitDefaultLocked()
+		}
+		_ = m.saveAccountsLocked()
+	}
+	m.mu.Unlock()
+	invalidateAPIDashboardCache()
+	resultSnap = parsed
+	return clonePiQuota(resultSnap), nil
+}
+
+func (m *PiUltraManager) obtainPiBearerToken(parentCtx context.Context, piBin, agentDir string, acc *PiUltraAccount, proxyURL string) (string, error) {
+	args := make([]string, 0, 8)
+	if agentDir != "" {
+		args = append(args, "--agent-dir", agentDir)
+	}
+	args = append(args, "auth", "print-bearer-token", "--provider", PiUltraProviderID)
+
+	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+	defer cancel()
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd := exec.CommandContext(ctx, piBin, args...)
+	cmd.Stdin = nil
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	cmd.Env = m.buildPiSubprocessEnv(acc, proxyURL, nil)
+	err := cmd.Run()
+	if err != nil {
+		msg := strings.TrimSpace(stderrBuf.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		msg = redactProbeError(truncateRunes(msg, 220), proxyURL, acc.Proxy)
+		return "", fmt.Errorf("pi print-bearer-token failed: %s", msg)
+	}
+	// Official CLI prints the bare token on stdout; parse stdout only so stderr warnings never corrupt it.
+	lines := strings.Split(strings.TrimSpace(stdoutBuf.String()), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		tok := strings.TrimSpace(lines[i])
+		if tok != "" {
+			if strings.HasPrefix(strings.ToLower(tok), "bearer ") {
+				tok = strings.TrimSpace(tok[len("bearer "):])
+			}
+			return tok, nil
+		}
+	}
+	return "", errors.New("pi print-bearer-token returned empty token")
+}
+
+func (m *PiUltraManager) storeQuotaFailure(accountID, safeErr string, nowUnix int64) *PiUltraQuotaSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.accounts[accountID]
+	if !ok || cur == nil {
+		return &PiUltraQuotaSnapshot{
+			Status:    PiQuotaStateError,
+			CheckedAt: nowUnix,
+			Error:     safeErr,
+		}
+	}
+	prev := clonePiQuota(cur.LastQuota)
+	if prev != nil && prev.RemainingPercentage != nil && prev.FetchedAt > 0 {
+		// Preserve last good reading as stale rather than wiping valid quota numbers on transient outage.
+		prev.Status = PiQuotaStateStale
+		prev.CheckedAt = nowUnix
+		prev.Error = safeErr
+		cur.LastQuota = prev
+	} else {
+		cur.LastQuota = &PiUltraQuotaSnapshot{
+			Status:    PiQuotaStateError,
+			CheckedAt: nowUnix,
+			Error:     safeErr,
+		}
+	}
+	_ = m.saveAccountsLocked()
+	invalidateAPIDashboardCache()
+	return clonePiQuota(cur.LastQuota)
+}
+
+func (m *PiUltraManager) storeQuotaNotReady(accountID string, nowUnix int64) *PiUltraQuotaSnapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.accounts[accountID]
+	snap := &PiUltraQuotaSnapshot{
+		Status:    PiQuotaStateNotReady,
+		CheckedAt: nowUnix,
+	}
+	if ok && cur != nil {
+		cur.LastQuota = clonePiQuota(snap)
+		_ = m.saveAccountsLocked()
+	}
+	invalidateAPIDashboardCache()
+	return snap
+}
+
+// RefreshAllQuotasCtx refreshes monthly quota snapshots for all eligible ready Pi Ultra accounts
+// using bounded concurrency (max 3 in parallel).
+func (m *PiUltraManager) RefreshAllQuotasCtx(ctx context.Context, force bool) map[string]*PiUltraQuotaSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	now := time.Now()
+	m.mu.RLock()
+	if !m.initialized || m.piBinPath == "" {
+		m.mu.RUnlock()
+		return map[string]*PiUltraQuotaSnapshot{}
+	}
+	ids := make([]string, 0, len(m.order))
+	for _, id := range m.order {
+		acc := m.accounts[id]
+		if acc == nil || !acc.Enabled || acc.EffectiveSchedState() == SchedStateDisabled || acc.Tripped {
+			continue
+		}
+		if acc.AuthStatus != "ready" {
+			continue
+		}
+		if !force && !piQuotaNeedsRefresh(acc.LastQuota, now) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	m.mu.RUnlock()
+
+	results := make(map[string]*PiUltraQuotaSnapshot, len(ids))
+	if len(ids) == 0 {
+		return results
+	}
+	var resMu sync.Mutex
+	sem := make(chan struct{}, 3)
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func(accID string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			snap, _ := m.RefreshAccountQuotaCtx(ctx, accID, force)
+			if snap != nil {
+				resMu.Lock()
+				results[accID] = snap
+				resMu.Unlock()
+			}
+		}(id)
+	}
+	wg.Wait()
+	invalidateAPIDashboardCache()
+	return results
+}
+
+// TriggerAsyncQuotaRefresh schedules a non-blocking quota refresh tracked under m.bgWg
+// so HTTP dashboard endpoints never stall waiting on upstream network calls.
+// Returns true if any eligible account needed a refresh and was kicked off (or already in flight).
+func (m *PiUltraManager) TriggerAsyncQuotaRefresh(force bool) bool {
+	now := time.Now()
+	m.mu.RLock()
+	if !m.initialized || m.piBinPath == "" || m.bgCtx == nil {
+		m.mu.RUnlock()
+		return false
+	}
+	bgCtx := m.bgCtx
+	needAny := false
+	for _, id := range m.order {
+		acc := m.accounts[id]
+		if acc == nil || !acc.Enabled || acc.EffectiveSchedState() == SchedStateDisabled || acc.Tripped || acc.AuthStatus != "ready" {
+			continue
+		}
+		if force || piQuotaNeedsRefresh(acc.LastQuota, now) {
+			needAny = true
+			break
+		}
+	}
+	if !needAny {
+		m.mu.RUnlock()
+		return m.IsAnyQuotaRefreshing()
+	}
+	m.bgWg.Add(1)
+	m.mu.RUnlock()
+
+	go func() {
+		defer m.bgWg.Done()
+		m.RefreshAllQuotasCtx(bgCtx, force)
+	}()
+	return true
+}

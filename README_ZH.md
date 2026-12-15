@@ -381,6 +381,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | `AGY_PER_ACCOUNT_MAX_INFLIGHT` | `0` | 多号池单账号并发请求上限（`0` 表示不启用；正数对超额并发按号排队） |
 | `AGY_ALERT_WEBHOOK_URL` | *(空)* | 异步脱敏安全告警 Webhook 地址（覆盖 `tos_tripped`/`verification_required`/`pool_halted`，自动适配飞书/Lark 文本格式与通用 JSON） |
 | `AGY_UPSTREAM_MAX_RETRIES` | `1` | 向 `agy` 子进程注入的 `AGY_CLI_MODEL_API_MAX_RETRIES` 上限（`0`/`-1` 可关闭） |
+| `AGY_PI_ULTRA_ENABLED` / `AGY_PI_BIN` / `AGY_PI_MAX_WORKERS` / `AGY_PI_IDLE_TTL_SEC` | `auto` / `pi` / `12` / `600` | 可选隔离 `pi-ultra/*` 通道，基于官方 `@earendil-works/pi-coding-agent`（`>=1.9.0`），支持独立多账号目录（`AGY_PI_ACCOUNTS_DIR`）、`AGY_PI_USE_DEFAULT_AGENT_DIR=true`、热进程池与 `:18891` 面板管理 |
 
 #### 升级官方 `agy` 与运行测试
 
@@ -448,6 +449,10 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.8.0` (2026-12-15)**：新增基于官方 `@earendil-works/pi-coding-agent`（`pi --mode rpc`）的隔离 **Pi Ultra (`pi-ultra/*`)** 多账号通道，补齐多号调度、KV 缓存连续性与异常自愈加固：
+  - **四协议 `pi-ultra/*` 接口与热进程池**：在 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、Gemini `/v1beta` 统一接入 `pi-ultra/gemini-4-neon`、`pi-ultra/gemini-4-carbon`、`pi-ultra/gemini-4-hydrogen` 与 `pi-ultra/gemini-3.5-flash-lite`（支持思考档位后缀），通过 `pi_ultra_bridge.js` 挂起恢复完整保留第三方客户端原生工具循环（默认 `AGY_PI_MAX_WORKERS=12`、`AGY_PI_IDLE_TTL_SEC=600`）。
+  - **多账号池、额度监控与 `:18891` 面板对齐**：支持独立多账号浏览器 OAuth 授权、分账号代理预设与出口 IP/地区可用性实时探测（自动拦截 `HK` 等受限出口地区）、月度额度拉取、粘性会话、轮询/最小负载/权重分层/手动主号策略，以及主视图按账号/客户端/模型/会话统一筛选。
+  - **上下文防丢失、子代理隔离与高可用加固**：修复历史注入后多轮热复用丢失 `injectedPrefix` 上下文的问题；为共享 `session_id` 的并发子代理补齐 5 元组会话根槽位隔离；新增 `429` / 地区受限 / 代理传输错误的流前透明换号与 `503` 高负载识别（返回标准 `503 overloaded_error`、30s 短冷却、清除当前会话粘性并支持快速 503 单次跨区切号）；防止客户端启动期主动断开污染账号 `LastError`，并修复流式模式下 worker 首包前异常退出静默返回空 200 的问题。
 - **`v2.7.0` (2026-12-12)**：账户安全隔离、零补丁官方原版适配与防级联停流加固：
   - **Verify / ToS 禁跨号重放与全池硬熔断**：禁止 `verification_required` 与 `ToS 403` 在兄弟账号重放（直接返回 `503` + `x-should-retry: false`），持久化每号 `verify-required` 硬阻断标记（重启保留，仅 `ClearAccountCooldown` / 人工 `health_check` 可清），新增 24h 滑窗 `PoolHaltState`（`AGY_POOL_HALT_ON_TOS=true`、`AGY_POOL_HALT_VERIFY_THRESHOLD=2`）及 `:18891` 面板顶栏停流横幅与 `POST /api/pool/resume` 确认恢复，并支持 `AGY_ALERT_WEBHOOK_URL` 异步脱敏告警（通用 JSON 与飞书/Lark）。
   - **零补丁原版与 `agy 1.5.26–1.5.30` 对齐**：默认 `AGY_UNPATCHED_OFFICIAL=true`（官方 `512K`/`256K` 上下文、`<=155K` 联合单步预算、`O(n)` 确定性中段台账与中性结构化标记、`step_type=23` 自压缩感知校准 `AGY_CALIBRATE_CLIENT_USAGE=true`），升级器与 `CheckBinaryConfigAlignment` 接入 CLI 参数契约与 `patch-state.json` 校验，注入 `AGY_CLI_MODEL_API_MAX_RETRIES` 并剔除危险覆盖环境变量，同时消除路由与 `/usage`/`/credits` 代理配置的静默直连回退。

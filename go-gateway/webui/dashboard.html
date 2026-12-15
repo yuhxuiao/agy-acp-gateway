@@ -1191,9 +1191,145 @@
 }
 .acc-toast.show { opacity: 1; transform: translateY(0); }
 .acc-toast.bad { background: var(--bad); color: #fff; }
+.acc-field-inline .ui-sel { flex: 1; min-width: 0; }
+.piu-top-btn { font-variant-numeric: tabular-nums; }
+.piu-top-btn svg.ic { color: var(--accent); }
+.piu-top-btn.is-warn { border-color: rgba(163, 95, 11, 0.36); }
+.piu-top-btn.is-warn svg.ic { color: var(--warn); }
+.piu-top-btn.is-bad { border-color: rgba(193, 50, 43, 0.36); }
+.piu-top-btn.is-bad svg.ic { color: var(--bad); }
+.pool-ctrl-bar.piu-pool-bar { flex-direction: column; align-items: stretch; gap: 8px; }
+.piu-bar-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.piu-bar-sub { padding-top: 7px; border-top: 1px solid var(--line); }
+.piu-toggles { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.piu-toggle-pill {
+  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px 0 7px;
+  border-radius: var(--r-sm); border: 1px solid var(--line-2); background: var(--surface-pure);
+  font: 500 11.5px/1 var(--sans); color: var(--ink-2); cursor: pointer; user-select: none;
+  box-shadow: var(--sh-ctrl);
+  transition: border-color 0.15s var(--ease), background-color 0.15s var(--ease), color 0.15s;
+}
+.piu-toggle-pill:hover { border-color: var(--line-strong); color: var(--ink); }
+.piu-toggle-pill:has(input:checked) { border-color: rgba(36, 81, 230, 0.34); background: var(--accent-soft); color: var(--ink); }
+.ui-switch.sm { width: 28px; height: 16px; }
+.ui-switch.sm::after { width: 10px; height: 10px; top: 2px; left: 2px; }
+.ui-switch.sm:checked::after { transform: translateX(12px); }
+.piu-stats-strip {
+  display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  font-size: 11.5px; font-family: var(--mono); font-variant-numeric: tabular-nums; color: var(--ink-3);
+}
+.piu-stat-pill {
+  display: inline-flex; align-items: center; gap: 3px; padding: 1.5px 7px;
+  border-radius: var(--r-xs); border: 1px solid var(--line-2); background: var(--card); color: var(--ink-2);
+  white-space: nowrap;
+}
+.piu-stat-pill b { font-weight: 600; color: var(--ink); }
+.piu-stat-pill.ok { color: var(--ok); border-color: rgba(20, 122, 82, 0.3); background: var(--ok-soft); }
+.piu-stat-pill.ok b { color: var(--ok); }
+.piu-stat-pill.warn { color: var(--warn); border-color: rgba(163, 95, 11, 0.32); background: var(--warn-soft); }
+.piu-stat-pill.warn b { color: var(--warn); }
+.piu-stat-pill.bad { color: var(--bad); border-color: rgba(193, 50, 43, 0.32); background: var(--bad-soft); }
+.piu-stat-pill.bad b { color: var(--bad); }
+.piu-filter-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 10px; flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.piu-filter-bar[hidden] { display: none; }
+.piu-search-wrap { position: relative; flex: 1 1 200px; max-width: 280px; min-width: 160px; }
+.piu-search-input {
+  width: 100%; height: 32px; padding: 0 28px 0 10px; border-radius: var(--r-sm);
+  border: 1px solid var(--line-2); background: var(--surface-pure); color: var(--ink);
+  font: 12.5px/1.3 var(--sans); box-shadow: var(--sh-ctrl);
+  transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease);
+}
+.piu-search-input:hover { border-color: var(--line-strong); }
+.piu-search-input:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-ring); }
+.piu-search-clear {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  width: 24px; height: 24px; border: 0; border-radius: 6px; background: transparent;
+  color: var(--ink-3); display: inline-grid; place-items: center; padding: 0;
+}
+.piu-search-clear:hover { background: var(--paper-dim); color: var(--ink); }
+.piu-search-clear svg.ic { width: 12px; height: 12px; }
+.piu-probe-line { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.piu-form-probe {
+  margin-top: 6px; padding: 7px 10px; border-radius: var(--r-sm); border: 1px solid var(--line-2);
+  background: var(--card); font: 11.5px/1.4 var(--mono); color: var(--ink-2);
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.piu-form-probe[hidden] { display: none; }
+.piu-form-probe.ok { border-color: rgba(20, 122, 82, 0.3); background: var(--ok-soft); color: var(--ok); }
+.piu-form-probe.bad { border-color: rgba(193, 50, 43, 0.3); background: var(--bad-soft); color: var(--bad); }
+.chan-seg { margin-left: 8px; }
+.chan-seg[hidden] { display: none; }
+.chan-seg button { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px; font-size: 12px; font-weight: 500; }
+.chan-cnt { font-family: var(--mono); font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.chan-seg button.on .chan-cnt { color: var(--ink-2); }
+.inst-seg button { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.piu-inst-jump-wrap { margin-left: auto; flex: none; }
+.piu-inst-jump-wrap[hidden] { display: none; }
+.piu-multi-bar {
+  grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
+  gap: 8px 12px; flex-wrap: wrap;
+}
+.piu-multi-acts { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.piu-acc-table-wrap {
+  grid-column: 1 / -1; border: 1px solid var(--line-2); border-radius: var(--r-md);
+  background: var(--paper-hi); overflow-x: auto;
+}
+.piu-acc-table {
+  width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.piu-acc-table th {
+  text-align: left; font-size: 11px; font-weight: 600; color: var(--ink-3);
+  padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--card); white-space: nowrap;
+}
+.piu-acc-table td {
+  padding: 7px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; color: var(--ink-2);
+}
+.piu-acc-table tr:last-child td { border-bottom: 0; }
+.piu-acc-table tbody tr { transition: background-color 0.14s var(--ease); }
+.piu-acc-table tbody tr:hover { background: var(--surface-pure); }
+.piu-tbl-name { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
+.piu-tbl-name .inst-qname { font-size: 13px; font-weight: 600; max-width: 165px; }
+.piu-tbl-q { display: grid; grid-template-columns: minmax(68px, 110px) 46px 42px; align-items: center; gap: 8px; }
+.piu-tbl-q .inst-qbar { height: 5px; }
+.piu-tbl-q b { font-family: var(--display); font-size: 13px; text-align: right; }
+.piu-tbl-q span { font-family: var(--mono); font-size: 11px; color: var(--ink-3); text-align: right; white-space: nowrap; }
+.piu-tbl-shares { display: inline-flex; align-items: center; gap: 4px; flex-wrap: nowrap; white-space: nowrap; }
+.piu-tbl-meta { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
+.piu-tbl-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; white-space: nowrap; }
+.piu-acc-kv-compact {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 14px;
+  font-size: 12px; color: var(--ink-2);
+}
+.piu-acc-kv-compact .acc-kv-row { min-width: 0; }
+.piu-share-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 4px; font-size: 11.5px; color: var(--ink-3); }
+.piu-share-chip {
+  display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px;
+  border-radius: var(--r-xs); border: 1px solid var(--line-2); background: var(--paper-hi);
+  font-family: var(--mono); font-size: 11px; color: var(--ink-2); font-variant-numeric: tabular-nums;
+}
+.piu-single-card { display: flex; flex-direction: column; gap: 10px; }
+.piu-single-big { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.piu-single-pct { font: 600 38px/1 var(--display); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.piu-single-bar { height: 10px; border-radius: 999px; background: var(--line); overflow: hidden; }
+.piu-single-bar i { display: block; height: 100%; border-radius: 999px; transition: width 0.25s var(--ease); }
+.piu-single-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; font-size: 12px; color: var(--ink-2); }
+.piu-share-list { display: flex; flex-direction: column; gap: 7px; margin-top: 4px; }
+.piu-share-bar-row { display: grid; grid-template-columns: minmax(110px, 140px) minmax(0, 1fr) 44px; align-items: center; gap: 8px; font-size: 12px; }
+.piu-share-bar-row .inst-qbar { height: 6px; }
+.piu-inst-pct { font-family: var(--mono); font-size: 11px; color: var(--ink-3); margin-left: 4px; font-variant-numeric: tabular-nums; }
+.lane.piu-filterable { cursor: pointer; transition: background 0.14s var(--ease); }
+.lane.piu-filterable:hover { background: var(--paper-hi); }
+.lane.piu-filterable.is-filtered { background: var(--accent-soft, rgba(180, 95, 45, 0.08)); }
 @media (max-width: 768px) {
   .pool-ctrl-bar { flex-direction: column; align-items: stretch; }
   .pool-ctrl-left, .pool-ctrl-right { width: 100%; justify-content: flex-start; }
+  .piu-filter-bar { flex-direction: column; align-items: stretch; }
+  .piu-search-wrap { max-width: none; width: 100%; }
+  .piu-acc-table .col-hide-sm { display: none; }
+  .piu-acc-kv-compact { grid-template-columns: 1fr; }
   .mon-cap-tier { grid-template-columns: 1fr; }
   .acc-backdrop { padding: 8px; }
   .acc-modal { width: 100%; max-height: calc(100dvh - 16px); }
@@ -1217,6 +1353,10 @@
     <div class="brand">
       <div class="brand-mark" data-ic="radar"></div>
       <h1>ACP 网关</h1>
+      <div class="seg chan-seg" id="chan-seg" role="tablist" aria-label="主界面监控通道" hidden>
+        <button type="button" role="tab" data-chan="agy" id="chan-agy-btn" class="on" aria-selected="true">AGY</button>
+        <button type="button" role="tab" data-chan="piultra" id="chan-piu-btn" aria-selected="false"><span class="inst-dot" id="chan-piu-dot"></span><span>Pi Ultra</span><span class="chan-cnt" id="chan-piu-cnt"></span></button>
+      </div>
       <span class="brand-sub" id="def-model-tag">Carbon</span>
     </div>
     <div class="status">
@@ -1228,7 +1368,8 @@
           <button type="button" value="default" data-set-agent-mode="default" aria-pressed="false" title="使用官方默认 Agent + PreToolUse 钩子护栏, 若官方重启自定义 Agent 限流或倍增计费可一键切换">官方默认</button>
         </div>
       </div>
-      <button class="btn" id="acc-btn" onclick="openAccModal()" title="管理隔离账号、代理与渠道分组"><span data-ic="waypoints"></span><span id="acc-btn-txt">账号</span></button>
+      <button class="btn" id="acc-btn" onclick="openAccModal('', state.channel === 'piultra' ? 'piultra' : '')" title="管理隔离账号、代理与渠道分组"><span data-ic="waypoints"></span><span id="acc-btn-txt">账号</span></button>
+      <button class="btn piu-top-btn" id="piu-top-btn" onclick="openAccModal('', 'piultra')" title="管理 Pi Ultra 多账号池、代理与 OAuth 登录" hidden><span data-ic="sparkles"></span><span id="piu-top-txt">Pi Ultra</span></button>
       <button class="btn" id="auto-btn" onclick="toggleAuto()" title="暂停或恢复自动轮询刷新"><span data-ic="pause" id="auto-ic"></span><span id="auto-txt">自动</span></button>
       <button class="btn solid" id="sync-btn" onclick="syncQuota()" title="立即强制刷新官方额度"><span data-ic="refresh-cw"></span>同步</button>
       <div class="up" id="up" hidden>
@@ -1243,6 +1384,9 @@
 
   <div class="inst-bar" id="inst-bar" hidden>
     <div class="seg inst-seg" id="inst-seg" role="tablist" aria-label="网关实例视图"></div>
+    <div class="piu-inst-jump-wrap" id="piu-inst-jump-wrap" hidden>
+      <select class="cli-select" id="piu-inst-jump" aria-label="快速切换账号" title="快速切换 Pi Ultra 账号"></select>
+    </div>
   </div>
 
   <div class="banners" id="sys-banners"></div>
@@ -1293,7 +1437,7 @@
   <div class="grid">
     <section class="module quota-mod" id="quota-module">
       <div class="m-head">
-        <div class="m-title"><span class="ic-wrap" data-ic="gauge"></span>官方额度池</div>
+        <div class="m-title"><span class="ic-wrap" data-ic="gauge"></span><span id="quota-mod-title">官方额度池</span></div>
         <div class="quota-head-right">
           <span id="quota-mon-pills" class="inst-qacts"></span>
           <span class="m-note" id="quota-note"></span>
@@ -1337,6 +1481,9 @@
         <div class="m-title"><span class="ic-wrap" data-ic="list"></span>调用流水</div>
         <div class="filters">
           <button class="btn sess-chip" id="sess-chip" hidden onclick="clearSessionFilter()"></button>
+          <select class="cli-select" id="sess-sel" aria-label="按会话筛选" title="按会话 ID 筛选调用流水">
+            <option value="">全部会话</option>
+          </select>
           <select class="cli-select" id="cli-sel" aria-label="按客户端筛选" title="按调用客户端筛选流水">
             <option value="ALL">全部客户端</option>
           </select>
@@ -1354,6 +1501,13 @@
             <button data-f="gemini">Gemini</button>
             <button data-f="claude">Claude</button>
             <button data-f="gpt" id="fam-gpt-btn" hidden>GPT</button>
+          </div>
+          <div class="seg" id="piu-model-seg" hidden title="按 Pi Ultra 模型筛选流水">
+            <button data-pm="ALL" class="on">全部模型</button>
+            <button data-pm="pi-ultra/gemini-4-neon">Neon</button>
+            <button data-pm="pi-ultra/gemini-4-carbon">Carbon</button>
+            <button data-pm="pi-ultra/gemini-4-hydrogen">Hydrogen</button>
+            <button data-pm="pi-ultra/gemini-3.5-flash-lite">Flash-Lite</button>
           </div>
         </div>
       </div>
@@ -1374,6 +1528,7 @@
         <div class="inst-qacts">
           <button type="button" class="btn" id="acc-add-grp-btn" hidden><span data-ic="plus"></span><span>新增渠道分组</span></button>
           <button type="button" class="btn" id="acc-add-ck-btn" hidden><span data-ic="plus"></span><span>生成客户端 Key</span></button>
+          <button type="button" class="btn" id="acc-add-piu-btn" hidden><span data-ic="plus"></span><span>新增 Pi Ultra 账号</span></button>
           <button type="button" class="btn" id="acc-add-btn"><span data-ic="plus"></span><span>新增账号槽位</span></button>
           <button type="button" class="up-x" id="acc-close-btn" aria-label="关闭"><span data-ic="x"></span></button>
         </div>
@@ -1389,12 +1544,26 @@
           <button type="button" data-acc-tab="accounts" class="on" id="acc-tab-accounts-btn">账号槽位</button>
           <button type="button" data-acc-tab="groups" id="acc-tab-groups-btn">渠道分组池</button>
           <button type="button" data-acc-tab="clientkeys" id="acc-tab-ck-btn">客户端 API Key</button>
+          <button type="button" data-acc-tab="piultra" id="acc-tab-piu-btn">Pi Ultra 通道</button>
         </div>
         <div class="inst-qacts">
-          <button type="button" class="btn" data-toggle-adv-routing="1"><span data-ic="sliders-horizontal"></span><span>高级路由设置</span></button>
+          <button type="button" class="btn" id="acc-adv-routing-btn" data-toggle-adv-routing="1"><span data-ic="sliders-horizontal"></span><span>高级路由设置</span></button>
         </div>
       </div>
       <div class="pool-ctrl-bar" id="acc-pool-bar"></div>
+      <div class="pool-ctrl-bar piu-pool-bar" id="acc-piu-pool-bar" hidden></div>
+      <div class="piu-filter-bar" id="acc-piu-filter-bar" hidden>
+        <div class="seg" id="piu-filter-seg" role="tablist" aria-label="按 Pi Ultra 账号状态筛选">
+          <button type="button" data-piu-filter="all" class="on">全部</button>
+          <button type="button" data-piu-filter="ready">已就绪</button>
+          <button type="button" data-piu-filter="not_ready">未登录</button>
+          <button type="button" data-piu-filter="issue">异常或冷却</button>
+        </div>
+        <div class="piu-search-wrap">
+          <input type="text" id="piu-search-input" class="piu-search-input" placeholder="筛选 ID / 名称 / 代理 / 备注..." aria-label="搜索 Pi Ultra 账号" autocomplete="off">
+          <button type="button" class="piu-search-clear" id="piu-search-clear" aria-label="清空搜索" hidden><span data-ic="x"></span></button>
+        </div>
+      </div>
       <div class="acc-adv-box" id="acc-adv-routing-box" hidden></div>
       <div class="acc-box" id="acc-oauth-box" hidden></div>
       <div class="acc-box" id="acc-edit-box" hidden></div>
@@ -1403,6 +1572,9 @@
       <div class="acc-list" id="acc-groups-list" hidden></div>
       <div class="acc-box" id="acc-ck-edit-box" hidden></div>
       <div class="acc-list" id="acc-ck-list" hidden></div>
+      <div class="acc-box" id="acc-piu-oauth-box" hidden></div>
+      <div class="acc-box" id="acc-piu-edit-box" hidden></div>
+      <div class="acc-list" id="acc-piu-list" hidden></div>
     </div>
   </div>
   <div class="acc-toast" id="acc-toast" role="status" aria-live="polite"></div>
@@ -1651,7 +1823,18 @@ const WIN_MIGRATE = { window5h: 'rolling5h', windowWeekly: 'rolling7d' };
 
 const state = {
   auto: true,
+  channel: (() => {
+    try {
+      const qs = new URLSearchParams(location.search || '');
+      const qch = (qs.get('channel') || '').trim().toLowerCase();
+      if (qch === 'piultra' || qch === 'pi-ultra' || qch === 'pi') return 'piultra';
+      if (qch === 'agy') return 'agy';
+      const v = localStorage.getItem('acp.channel') || 'agy';
+      return v === 'piultra' ? 'piultra' : 'agy';
+    } catch (e) { return 'agy'; }
+  })(),
   inst: (() => { try { const v = localStorage.getItem('acp.inst') || 'ALL'; return (Object.hasOwn(WIN_LABEL, v) || Object.hasOwn(WIN_MIGRATE, v)) ? 'ALL' : v; } catch (e) { return 'ALL'; } })(),
+  piuInst: (() => { try { return localStorage.getItem('acp.piuInst') || 'ALL'; } catch (e) { return 'ALL'; } })(),
   win: (() => { try { const v = localStorage.getItem('acp.win') || 'last24h'; return Object.hasOwn(WIN_MIGRATE, v) ? WIN_MIGRATE[v] : (Object.hasOwn(WIN_LABEL, v) ? v : 'last24h'); } catch (e) { return 'last24h'; } })(),
   tab: 'db',
   userPickedTab: false,
@@ -1660,10 +1843,19 @@ const state = {
   flt: 'all',
   sess: '',
   limit: 30,
+  piuCli: 'ALL',
+  piuModel: 'ALL',
+  piuFlt: 'all',
+  piuSess: '',
+  piuLimit: 30,
+  piuAccFilter: 'all',
+  piuAccSort: 'default',
+  piuAccView: (() => { try { return localStorage.getItem('acp.piuAccView') || 'auto'; } catch (e) { return 'auto'; } })(),
   showZeroModels: false,
   quotaCollapsed: (() => { try { return localStorage.getItem('acp.quotaCollapsed') === '1'; } catch (e) { return false; } })(),
   open: new Set(),
   data: null,
+  piuData: null,
 };
 
 function isInstanceDisabled(inst) {
@@ -1686,6 +1878,7 @@ function instBadgeHTML(item) {
   return '<span class="inst-tag" title="所属网关实例: ' + esc(lbl) + '">' + esc(lbl) + '</span>';
 }
 function setInstanceView(instId) {
+  closeAtelierSelectMenu(false);
   state.inst = instId || 'ALL';
   try { localStorage.setItem('acp.inst', state.inst); } catch (e) {}
   if (state.data) render(state.data, false);
@@ -3322,6 +3515,10 @@ function toggleQuotaCollapse(nextVal) {
   state.quotaCollapsed = nextVal === undefined ? !state.quotaCollapsed : !!nextVal;
   try { localStorage.setItem('acp.quotaCollapsed', state.quotaCollapsed ? '1' : '0'); } catch (e) {}
   applyQuotaCollapseUI();
+  if (state.channel === 'piultra') {
+    if (state.piuData) renderPiUltraMainDashboard(state.piuData, false);
+    return;
+  }
   if (state.data) {
     const view = projectInstanceView(state.data);
     if (state.quotaCollapsed) {
@@ -4479,9 +4676,19 @@ let lastLogRenderSig = '';
 function scanLogRowsSinglePass(dbRows, gwRows, liveSessions, sessLow) {
   let hasGpt = false;
   let liveSessMatched = null;
+  const sessCounts = new Map();
+  const sessLabels = new Map();
+  const trackSess = (sid, clientLbl, inc) => {
+    const id = String(sid || '').trim();
+    if (!id) return;
+    if (!sessCounts.has(id)) sessCounts.set(id, 0);
+    if (inc) sessCounts.set(id, (sessCounts.get(id) || 0) + 1);
+    if (clientLbl && !sessLabels.has(id)) sessLabels.set(id, clientLbl);
+  };
   for (let i = 0; i < liveSessions.length; i++) {
     const s = liveSessions[i];
     if (!hasGpt && modelFamilyOf(s.family, s.model) === 'gpt') hasGpt = true;
+    trackSess(s.sessionId, s.clientLabel || '', false);
     if (sessLow && !liveSessMatched && String(s.sessionId || '').toLowerCase() === sessLow) {
       liveSessMatched = s;
     }
@@ -4504,7 +4711,10 @@ function scanLogRowsSinglePass(dbRows, gwRows, liveSessions, sessLow) {
     if (!labels.has(ck)) {
       labels.set(ck, Object.hasOwn(CLI_FILTER_LABEL, ck) ? CLI_FILTER_LABEL[ck] : rowClientLabel(r));
     }
-    if (wantDb) counts.set(ck, (counts.get(ck) || 0) + 1);
+    if (wantDb) {
+      counts.set(ck, (counts.get(ck) || 0) + 1);
+      trackSess(r.sessionId, rowClientLabel(r), true);
+    }
     const sidMatch = !sessLow || String(r.sessionId || '').toLowerCase() === sessLow;
     if (sessLow && sidMatch && !dbSessMatched) dbSessMatched = r;
     if ((state.fam === 'ALL' || fam === state.fam) && (state.cli === 'ALL' || ck === state.cli) && sidMatch) {
@@ -4528,7 +4738,10 @@ function scanLogRowsSinglePass(dbRows, gwRows, liveSessions, sessLow) {
     if (!labels.has(ck)) {
       labels.set(ck, Object.hasOwn(CLI_FILTER_LABEL, ck) ? CLI_FILTER_LABEL[ck] : rowClientLabel(t));
     }
-    if (!wantDb) counts.set(ck, (counts.get(ck) || 0) + 1);
+    if (!wantDb) {
+      counts.set(ck, (counts.get(ck) || 0) + 1);
+      trackSess(t.sessionId, rowClientLabel(t), true);
+    }
     const sidMatch = !sessLow || String(t.sessionId || '').toLowerCase() === sessLow;
     if (sessLow && sidMatch && !gwSessMatched) gwSessMatched = t;
     if ((state.fam === 'ALL' || fam === state.fam) && (state.cli === 'ALL' || ck === state.cli) && sidMatch) {
@@ -4548,6 +4761,8 @@ function scanLogRowsSinglePass(dbRows, gwRows, liveSessions, sessLow) {
     hasGpt,
     counts,
     labels,
+    sessCounts,
+    sessLabels,
     dbMatchCnt,
     gwMatchCnt,
     canaryCnt,
@@ -4560,6 +4775,30 @@ function syncLogFilterControls(scan, fromPoll = false) {
   let deferred = false;
   const gptBtn = document.getElementById('fam-gpt-btn');
   if (gptBtn) gptBtn.hidden = !scan.hasGpt && state.fam !== 'gpt';
+
+  const sessSel = document.getElementById('sess-sel');
+  if (sessSel) {
+    const sc = scan.sessCounts || new Map();
+    const sl = scan.sessLabels || new Map();
+    if (state.sess && !sc.has(state.sess)) sc.set(state.sess, 0);
+    const sSorted = [...sc.entries()].sort((a, b) => b[1] - a[1]);
+    const sOptHTML = '<option value="">全部会话' + (sSorted.length ? ' (' + sSorted.length + ')' : '') + '</option>' + sSorted.map(([sid, n]) => {
+      const lbl = sl.get(sid) ? (sl.get(sid) + ' · ') : '';
+      const shortId = '#' + String(sid).slice(0, 10);
+      return '<option value="' + esc(sid) + '"' + (state.sess.toLowerCase() === sid.toLowerCase() ? ' selected' : '') + '>' + esc(lbl + shortId + (n > 0 ? ' (' + n + ')' : '')) + '</option>';
+    }).join('');
+    if (domCache.get('sess-sel') !== sOptHTML) {
+      if (fromPoll && (document.activeElement === sessSel || uiSelMenuState.select === sessSel)) {
+        deferred = true;
+      } else {
+        domCache.set('sess-sel', sOptHTML);
+        sessSel.innerHTML = sOptHTML;
+      }
+    }
+    sessSel.value = state.sess || '';
+    sessSel.classList.toggle('active', !!state.sess);
+    syncAtelierSelect(sessSel);
+  }
 
   const cliSel = document.getElementById('cli-sel');
   if (cliSel) {
@@ -4936,6 +5175,9 @@ function render(d, fromPoll = false) {
     }
   }
   state.data = d;
+  if (d && d.piUltra) {
+    applyPiUltraSnapshot(d.piUltra, fromPoll);
+  }
   if (d && d.poolRouting) {
     if (d.poolRouting.routing) {
       accState.routing = d.poolRouting.routing;
@@ -4971,6 +5213,7 @@ function render(d, fromPoll = false) {
     const btnTxt = document.getElementById('acc-btn-txt');
     if (btnTxt && accCnt > 0) btnTxt.textContent = '账号 (' + accCnt + ')';
   }
+  restoreAgyMainChrome();
   const view = projectInstanceView(d);
   renderTop(view, d);
   renderBanners(view, d);
@@ -5035,12 +5278,17 @@ function hasAnyVisibleQuotaRefreshing(d) {
 function updateSyncBtnSpin(d) {
   const b = document.getElementById('sync-btn');
   if (!b) return;
-  const refreshing = hasAnyVisibleQuotaRefreshing(d || state.data);
+  const refreshing = state.channel === 'piultra'
+    ? !!(state.piuData && state.piuData.quotaRefreshing)
+    : hasAnyVisibleQuotaRefreshing(d || state.data);
   b.classList.toggle('spin', refreshInFlight || refreshing);
   if (refreshing && !state.auto && !refreshFollowupTimer) {
     refreshFollowupTimer = setTimeout(() => {
       refreshFollowupTimer = null;
-      if (!hasAnyVisibleQuotaRefreshing(state.data)) return;
+      const stillRef = state.channel === 'piultra'
+        ? !!(state.piuData && state.piuData.quotaRefreshing)
+        : hasAnyVisibleQuotaRefreshing(state.data);
+      if (!stillRef) return;
       if (document.hidden) {
         updateSyncBtnSpin(state.data);
         return;
@@ -5058,7 +5306,9 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   lastUserActivityAt = Date.now();
-  const needQuotaRefresh = hasAnyVisibleQuotaRefreshing(state.data);
+  const needQuotaRefresh = state.channel === 'piultra'
+    ? !!(state.piuData && state.piuData.quotaRefreshing)
+    : hasAnyVisibleQuotaRefreshing(state.data);
   if (needQuotaRefresh && refreshFollowupTimer) {
     if (typeof clearTimeout === 'function') clearTimeout(refreshFollowupTimer);
     refreshFollowupTimer = null;
@@ -5067,7 +5317,7 @@ document.addEventListener('visibilitychange', () => {
     load(false, true).finally(() => {
       if (state.auto) scheduleNextAutoPoll();
     });
-    updateSyncBtnSpin(state.data);
+    updateSyncBtnSpin(state.channel === 'piultra' ? state.piuData : state.data);
   }
 });
 async function load(force = false, fromPoll = false) {
@@ -5078,6 +5328,23 @@ async function load(force = false, fromPoll = false) {
   if (force) refreshInFlight = true;
   try {
     const base = location.protocol.startsWith('http') ? '' : 'http://127.0.0.1:18891/';
+    if (state.channel === 'piultra') {
+      const rPiu = await fetch(base + 'api/pi-ultra/dashboard' + (force ? '?refresh=1' : ''), { credentials: 'same-origin', cache: 'no-cache' });
+      if (!rPiu.ok) throw new Error('HTTP ' + rPiu.status);
+      const pd = await rPiu.json();
+      if (!pd || typeof pd !== 'object' || !pd.ok) throw new Error('Invalid pi-ultra dashboard payload');
+      if (!pd.available) {
+        state.channel = 'agy';
+        try { localStorage.setItem('acp.channel', 'agy'); } catch (_) {}
+      } else {
+        if (mySeq === loadSeq) {
+          state.piuData = pd;
+          applyPiUltraSnapshot(pd, fromPoll);
+          renderPiUltraMainDashboard(pd, fromPoll);
+        }
+        return;
+      }
+    }
     const r = await fetch(base + 'api/dashboard' + (force ? '?refresh=1' : ''), { credentials: 'same-origin', cache: 'no-cache' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
@@ -5118,9 +5385,27 @@ async function syncQuota() {
     updateSyncBtnSpin(state.data);
   }
 }
-function showMore() { state.limit += 30; if (state.data) renderLog(projectInstanceView(state.data), false); }
+function showMore() {
+  if (state.channel === 'piultra') {
+    state.piuLimit += 30;
+    if (state.piuData) renderPiUltraMainLogs(state.piuData, resolveSelectedPiUltraAccount(state.piuData), false);
+    return;
+  }
+  state.limit += 30;
+  if (state.data) renderLog(projectInstanceView(state.data), false);
+}
 function setSessionFilter(sid) {
   if (!sid) return;
+  if (state.channel === 'piultra') {
+    state.piuSess = state.piuSess.toLowerCase() === sid.toLowerCase() ? '' : sid;
+    state.piuLimit = 30;
+    if (state.piuData) {
+      const sel = resolveSelectedPiUltraAccount(state.piuData);
+      renderPiUltraMainSessions(state.piuData, sel);
+      renderPiUltraMainLogs(state.piuData, sel, false);
+    }
+    return;
+  }
   state.sess = state.sess.toLowerCase() === sid.toLowerCase() ? '' : sid;
   state.limit = 30;
   if (state.data) {
@@ -5130,6 +5415,16 @@ function setSessionFilter(sid) {
   }
 }
 function clearSessionFilter() {
+  if (state.channel === 'piultra') {
+    state.piuSess = '';
+    state.piuLimit = 30;
+    if (state.piuData) {
+      const sel = resolveSelectedPiUltraAccount(state.piuData);
+      renderPiUltraMainSessions(state.piuData, sel);
+      renderPiUltraMainLogs(state.piuData, sel, false);
+    }
+    return;
+  }
   state.sess = '';
   state.limit = 30;
   if (state.data) {
@@ -5176,13 +5471,59 @@ function bindSeg(id, attr, apply) {
     apply(b.dataset[attr]);
   });
 }
-bindSeg('win-seg', 'w', (v) => { state.win = v; try { localStorage.setItem('acp.win', v); } catch (e) {} if (state.data) { const view = projectInstanceView(state.data); renderModels(view); renderHero(view); } });
-bindSeg('flt-seg', 'k', (v) => { state.flt = v; state.limit = 30; if (state.data) renderLog(projectInstanceView(state.data), false); });
+bindSeg('win-seg', 'w', (v) => {
+  state.win = v;
+  try { localStorage.setItem('acp.win', v); } catch (e) {}
+  if (state.channel === 'piultra') {
+    if (state.piuData) {
+      const sel = resolveSelectedPiUltraAccount(state.piuData);
+      renderPiUltraMainHero(state.piuData, sel);
+      renderPiUltraMainModels(state.piuData, sel);
+    }
+    return;
+  }
+  if (state.data) { const view = projectInstanceView(state.data); renderModels(view); renderHero(view); }
+});
+bindSeg('flt-seg', 'k', (v) => {
+  if (state.channel === 'piultra') {
+    state.piuFlt = v === 'issue' ? 'issue' : 'all';
+    state.piuLimit = 30;
+    if (state.piuData) renderPiUltraMainLogs(state.piuData, resolveSelectedPiUltraAccount(state.piuData), false);
+    return;
+  }
+  state.flt = v; state.limit = 30; if (state.data) renderLog(projectInstanceView(state.data), false);
+});
 bindSeg('tab-seg', 't', (v) => { state.userPickedTab = true; state.tab = v; state.limit = 30; if (state.data) renderLog(projectInstanceView(state.data), false); });
 bindSeg('fam-seg', 'f', (v) => { state.fam = v; state.limit = 30; if (state.data) renderLog(projectInstanceView(state.data), false); });
+const piuModelSegEl = document.getElementById('piu-model-seg');
+if (piuModelSegEl) {
+  piuModelSegEl.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-pm]');
+    if (!b) return;
+    state.piuModel = b.dataset.pm || 'ALL';
+    state.piuLimit = 30;
+    if (state.piuData) {
+      const sel = resolveSelectedPiUltraAccount(state.piuData);
+      renderPiUltraMainModels(state.piuData, sel);
+      renderPiUltraMainLogs(state.piuData, sel, false);
+    }
+  });
+}
+const chanSegEl = document.getElementById('chan-seg');
+if (chanSegEl) {
+  chanSegEl.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-chan]');
+    if (!b) return;
+    setChannelView(b.dataset.chan);
+  });
+}
 document.getElementById('inst-seg').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-inst]');
   if (!b) return;
+  if (state.channel === 'piultra') {
+    setPiUltraInstView(b.dataset.inst);
+    return;
+  }
   setInstanceView(b.dataset.inst);
 });
 const topAgentModeEl = document.getElementById('top-agent-mode');
@@ -5195,6 +5536,12 @@ if (topAgentModeEl) {
   });
 }
 document.getElementById('pool-ctrl-bar').addEventListener('change', (e) => {
+  const piuStratSel = e.target.closest('[data-piu-strat]');
+  if (piuStratSel) { piuStratSel.blur(); handlePiUltraStrategyChange(piuStratSel.value); return; }
+  const piuActSel = e.target.closest('[data-piu-active]');
+  if (piuActSel) { piuActSel.blur(); handlePiUltraActiveChange(piuActSel.value); return; }
+  const piuToggle = e.target.closest('[data-piu-toggle]');
+  if (piuToggle) { handlePiUltraToggle(piuToggle); return; }
   const stratSel = e.target.closest('[data-pool-strat]');
   if (stratSel) {
     stratSel.blur();
@@ -5218,6 +5565,14 @@ document.getElementById('pool-ctrl-bar').addEventListener('change', (e) => {
   }
 });
 document.getElementById('pool-ctrl-bar').addEventListener('click', (e) => {
+  const openPiuModal = e.target.closest('[data-open-piu-modal]');
+  if (openPiuModal) { openPiuModal.blur(); openAccModal('', 'piultra'); return; }
+  const piuPoolAct = e.target.closest('[data-piu-pool-act]');
+  if (piuPoolAct) {
+    piuPoolAct.blur();
+    runPiUltraAction('', piuPoolAct.dataset.piuPoolAct, {});
+    return;
+  }
   const openGrp = e.target.closest('[data-open-groups]');
   if (openGrp) { openGrp.blur(); openAccModal('', 'groups'); return; }
   const actBtn = e.target.closest('[data-pool-act]');
@@ -5236,9 +5591,86 @@ document.getElementById('quota-collapse-btn').addEventListener('click', () => to
 document.getElementById('quota-mini-bar').addEventListener('click', (e) => {
   const b = e.target.closest('[data-jump-inst]');
   if (!b) return;
+  if (state.channel === 'piultra') {
+    setPiUltraInstView(b.dataset.jumpInst);
+    return;
+  }
   setInstanceView(b.dataset.jumpInst);
 });
+function handlePiUltraQuotaAreaClick(e) {
+  const copyBtn = e.target.closest('[data-copy-txt]');
+  if (copyBtn) { copyTextToClipboard(copyBtn.dataset.copyTxt || ''); return true; }
+  const openModalBtn = e.target.closest('[data-open-piu-modal]');
+  if (openModalBtn) { openAccModal('', 'piultra'); return true; }
+  const fltBtn = e.target.closest('[data-piu-dash-flt]');
+  if (fltBtn) {
+    state.piuAccFilter = fltBtn.dataset.piuDashFlt || 'all';
+    if (state.piuData) {
+      domCache.delete('quota-multi');
+      renderPiUltraMainQuota(state.piuData, resolveSelectedPiUltraAccount(state.piuData), false);
+    }
+    return true;
+  }
+  const sortBtn = e.target.closest('[data-piu-dash-sort]');
+  if (sortBtn) {
+    const order = ['default', 'rem_desc', 'rem_asc'];
+    const cur = order.indexOf(state.piuAccSort);
+    state.piuAccSort = order[(cur + 1) % order.length];
+    if (state.piuData) {
+      domCache.delete('quota-multi');
+      renderPiUltraMainQuota(state.piuData, resolveSelectedPiUltraAccount(state.piuData), false);
+    }
+    return true;
+  }
+  const viewBtn = e.target.closest('[data-piu-dash-view]');
+  if (viewBtn) {
+    state.piuAccView = viewBtn.dataset.piuDashView === 'cards' ? 'cards' : 'table';
+    try { localStorage.setItem('acp.piuAccView', state.piuAccView); } catch (_) {}
+    if (state.piuData) {
+      domCache.delete('quota-multi');
+      renderPiUltraMainQuota(state.piuData, resolveSelectedPiUltraAccount(state.piuData), false);
+    }
+    return true;
+  }
+  const piuAct = e.target.closest('[data-piu-act]');
+  if (piuAct) {
+    const act = piuAct.dataset.piuAct;
+    const id = piuAct.dataset.piuId || '';
+    runPiUltraAction(id, act, act === 'set_active' ? { switchStrategy: true } : {});
+    return true;
+  }
+  const piuProbe = e.target.closest('[data-piu-probe]');
+  if (piuProbe) { probePiUltraIp(piuProbe.dataset.piuProbe); return true; }
+  const piuChk = e.target.closest('[data-piu-check]');
+  if (piuChk) { checkPiUltraAuth(piuChk.dataset.piuCheck); return true; }
+  const piuOauth = e.target.closest('[data-piu-oauth]');
+  if (piuOauth) { openAccModal(piuOauth.dataset.piuOauth, 'piultra'); return true; }
+  const piuEdit = e.target.closest('[data-piu-edit]');
+  if (piuEdit) {
+    openAccModal('', 'piultra').then(() => {
+      const list = (accState.piUltra && Array.isArray(accState.piUltra.accounts)) ? accState.piUltra.accounts : [];
+      openPiUltraEditForm(list.find(x => x.id === piuEdit.dataset.piuEdit) || { id: piuEdit.dataset.piuEdit });
+    });
+    return true;
+  }
+  const piuJump = e.target.closest('[data-piu-jump]');
+  if (piuJump) { setPiUltraInstView(piuJump.dataset.piuJump); return true; }
+  return false;
+}
+const piuInstJumpEl = document.getElementById('piu-inst-jump');
+if (piuInstJumpEl) {
+  piuInstJumpEl.addEventListener('change', () => {
+    if (state.channel === 'piultra') setPiUltraInstView(piuInstJumpEl.value || 'ALL');
+  });
+}
+document.getElementById('quota-single').addEventListener('click', (e) => {
+  if (state.channel === 'piultra') handlePiUltraQuotaAreaClick(e);
+});
 document.getElementById('quota-multi').addEventListener('click', (e) => {
+  if (state.channel === 'piultra') {
+    handlePiUltraQuotaAreaClick(e);
+    return;
+  }
   const instAct = e.target.closest('[data-inst-act]');
   if (instAct) {
     const act = instAct.dataset.instAct;
@@ -5266,6 +5698,14 @@ document.getElementById('quota-multi').addEventListener('click', (e) => {
   setInstanceView(b.dataset.jumpInst);
 });
 document.getElementById('sys-banners').addEventListener('click', (e) => {
+  const copyBtn = e.target.closest('[data-copy-txt]');
+  if (copyBtn) { copyTextToClipboard(copyBtn.dataset.copyTxt || ''); return; }
+  const piuOauth = e.target.closest('[data-piu-oauth]');
+  if (piuOauth) { openAccModal(piuOauth.dataset.piuOauth, 'piultra'); return; }
+  const openPiu = e.target.closest('[data-open-piu-modal]');
+  if (openPiu) { openAccModal('', 'piultra'); return; }
+  const piuSync = e.target.closest('[data-piu-sync-all]');
+  if (piuSync) { syncQuota(); return; }
   const resumeBtn = e.target.closest('[data-pool-resume]');
   if (resumeBtn) {
     resumeBtn.blur();
@@ -5293,7 +5733,36 @@ document.getElementById('sys-banners').addEventListener('click', (e) => {
   recheckBtn.disabled = true;
   runAccountAction(recheckBtn.dataset.bannerRecheck, 'health_check', {}).finally(() => { recheckBtn.disabled = false; });
 });
+const sessSelEl = document.getElementById('sess-sel');
+if (sessSelEl) {
+  sessSelEl.addEventListener('change', (e) => {
+    const val = e.target.value || '';
+    if (state.channel === 'piultra') {
+      state.piuSess = val;
+      state.piuLimit = 30;
+      if (state.piuData) {
+        const sel = resolveSelectedPiUltraAccount(state.piuData);
+        renderPiUltraMainSessions(state.piuData, sel);
+        renderPiUltraMainLogs(state.piuData, sel, false);
+      }
+      return;
+    }
+    state.sess = val;
+    state.limit = 30;
+    if (state.data) {
+      const view = projectInstanceView(state.data);
+      renderSessions(view);
+      renderLog(view, false);
+    }
+  });
+}
 document.getElementById('cli-sel').addEventListener('change', (e) => {
+  if (state.channel === 'piultra') {
+    state.piuCli = e.target.value || 'ALL';
+    state.piuLimit = 30;
+    if (state.piuData) renderPiUltraMainLogs(state.piuData, resolveSelectedPiUltraAccount(state.piuData), false);
+    return;
+  }
   state.cli = e.target.value || 'ALL';
   state.limit = 30;
   if (state.data) renderLog(projectInstanceView(state.data), false);
@@ -5302,9 +5771,28 @@ document.querySelectorAll('#win-seg button').forEach(b => b.classList.toggle('on
 
 document.getElementById('lanes').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-toggle-zero-models]');
-  if (!btn) return;
-  state.showZeroModels = !state.showZeroModels;
-  if (state.data) renderModels(projectInstanceView(state.data));
+  if (btn) {
+    state.showZeroModels = !state.showZeroModels;
+    if (state.channel === 'piultra') {
+      if (state.piuData) renderPiUltraMainModels(state.piuData, resolveSelectedPiUltraAccount(state.piuData));
+      return;
+    }
+    if (state.data) renderModels(projectInstanceView(state.data));
+    return;
+  }
+  if (state.channel === 'piultra') {
+    const lane = e.target.closest('.lane[data-piu-model]');
+    if (lane && lane.dataset.piuModel) {
+      const mid = lane.dataset.piuModel;
+      state.piuModel = state.piuModel === mid ? 'ALL' : mid;
+      state.piuLimit = 30;
+      if (state.piuData) {
+        const sel = resolveSelectedPiUltraAccount(state.piuData);
+        renderPiUltraMainModels(state.piuData, sel);
+        renderPiUltraMainLogs(state.piuData, sel, false);
+      }
+    }
+  }
 });
 document.getElementById('sessions').addEventListener('click', (e) => {
   const card = e.target.closest('.sess[data-sid]');
@@ -5341,6 +5829,10 @@ document.getElementById('log-body').addEventListener('click', async (e) => {
   if (!tr) return;
   const k = tr.dataset.k;
   state.open.has(k) ? state.open.delete(k) : state.open.add(k);
+  if (state.channel === 'piultra') {
+    if (state.piuData) renderPiUltraMainLogs(state.piuData, resolveSelectedPiUltraAccount(state.piuData), false);
+    return;
+  }
   if (state.data) renderLog(projectInstanceView(state.data), false);
 });
 document.getElementById('log-body').addEventListener('keydown', (e) => {
@@ -5351,6 +5843,14 @@ document.getElementById('log-body').addEventListener('keydown', (e) => {
   e.preventDefault();
   const k = tr.dataset.k;
   state.open.has(k) ? state.open.delete(k) : state.open.add(k);
+  if (state.channel === 'piultra') {
+    if (state.piuData) {
+      renderPiUltraMainLogs(state.piuData, resolveSelectedPiUltraAccount(state.piuData), false);
+      const nextTr = [...document.querySelectorAll('#log-body tr.row')].find(x => x.dataset.k === k);
+      if (nextTr) nextTr.focus();
+    }
+    return;
+  }
   if (state.data) {
     renderLog(projectInstanceView(state.data), false);
     const nextTr = [...document.querySelectorAll('#log-body tr.row')].find(x => x.dataset.k === k);
@@ -5370,7 +5870,7 @@ async function loadUpgrade() {
     up.data = await r.json();
     renderUpgrade();
     renderAgentModeControls(state.data);
-    if (state.data) renderBanners(projectInstanceView(state.data), state.data);
+    if (state.data && state.channel !== 'piultra') renderBanners(projectInstanceView(state.data), state.data);
     const bd = document.getElementById('acc-backdrop');
     if (bd && !bd.hidden && typeof accState !== 'undefined' && accState.tab === 'accounts') {
       renderModalPoolBar(false);
@@ -5557,6 +6057,16 @@ const accState = {
   tab: 'accounts',
   clientKeys: [],
   ckMeta: { dashboardAuth: '', dataPlaneAuthActive: false, storeError: '' },
+  piUltra: null,
+  piuLoaded: false,
+  piuFilter: 'all',
+  piuSearch: '',
+  piuProbeMap: {},
+  piuProbePending: {},
+  piuCheckPending: {},
+  piuPoolBusy: false,
+  piuRoutingSaving: false,
+  piuLastPoolStrategy: 'round-robin',
   oauthUrl: '',
   oauthAccId: '',
   msg: ''
@@ -5604,7 +6114,7 @@ function generateRandomApiKey(prefix = 'sk-agy-') {
   return prefix + Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 function closeModalPanels(exceptId = '') {
-  ['acc-adv-routing-box', 'acc-oauth-box', 'acc-edit-box', 'acc-group-edit-box', 'acc-ck-edit-box'].forEach(id => {
+  ['acc-adv-routing-box', 'acc-oauth-box', 'acc-edit-box', 'acc-group-edit-box', 'acc-ck-edit-box', 'acc-piu-edit-box', 'acc-piu-oauth-box'].forEach(id => {
     if (id === exceptId) return;
     const el = document.getElementById(id);
     if (el) {
@@ -5616,7 +6126,7 @@ function closeModalPanels(exceptId = '') {
 function revertPoolBarsFromState() {
   domCache.delete('pool-ctrl-bar');
   domCache.delete('acc-pool-bar');
-  if (state.data) renderMultiInstanceQuotaCards(state.data, false);
+  if (state.data && state.channel !== 'piultra') renderMultiInstanceQuotaCards(state.data, false);
   if (!document.getElementById('acc-backdrop').hidden && accState.tab === 'accounts') {
     renderModalPoolBar(false);
   }
@@ -5653,6 +6163,7 @@ async function loadAccounts(opts = {}) {
   const modalOpen = !document.getElementById('acc-backdrop').hidden;
   const wantKeys = opts.includeKeys !== undefined ? !!opts.includeKeys : modalOpen;
   const ckPromise = wantKeys ? loadClientKeys() : null;
+  const piuPromise = modalOpen ? loadPiUltra() : null;
   try {
     const r = await fetch(apiBaseUrl() + 'api/accounts', { credentials: 'same-origin', cache: 'no-store' });
     if (!r.ok) return;
@@ -5690,12 +6201,13 @@ async function loadAccounts(opts = {}) {
         renderModalPoolBar(false);
         renderAccountsList();
         renderGroupsList();
-      } else if (state.data && state.data.poolRouting) {
+      } else if (state.data && state.data.poolRouting && state.channel !== 'piultra') {
         renderMultiInstanceQuotaCards(state.data, true);
       }
     }
   } catch (_) {}
   if (ckPromise) await ckPromise;
+  if (piuPromise) await piuPromise;
 }
 async function loadClientKeys() {
   try {
@@ -5851,24 +6363,2126 @@ function presetLabelOf(id) {
   const f = (accState.presets || []).find(p => p.id === id);
   return f ? f.label : (id || 'direct');
 }
+const PIU_STRATEGY_OPTIONS = [
+  ['round-robin', '轮询 (round-robin)'],
+  ['least-loaded', '最少并发 (least-loaded)'],
+  ['priority-weighted', '优先级加权 (priority-weighted)'],
+  ['manual-active', '手动指定 (manual-active)'],
+];
+const PIU_DEFAULT_MODELS = [
+  { id: 'pi-ultra/gemini-4-neon', label: 'Gemini 4 Neon' },
+  { id: 'pi-ultra/gemini-4-carbon', label: 'Gemini 4 Carbon' },
+  { id: 'pi-ultra/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+  { id: 'pi-ultra/gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite' },
+];
+function getPiUltraProxyPresets() {
+  const fromPiu = accState.piUltra && Array.isArray(accState.piUltra.proxyPresets) ? accState.piUltra.proxyPresets : [];
+  if (fromPiu.length) return fromPiu;
+  if (Array.isArray(accState.presets) && accState.presets.length) return accState.presets;
+  return [
+    { id: 'direct', label: '宿主机直连 (Direct)' },
+    { id: 'custom', label: '自定义代理 URL (Custom)' },
+  ];
+}
+function getPiUltraModelCatalog() {
+  const snap = accState.piUltra || {};
+  if (Array.isArray(snap.availableModels) && snap.availableModels.length) {
+    return snap.availableModels.map(m => ({
+      id: String((m && m.id) || '').trim(),
+      label: String((m && (m.displayName || m.label || m.id)) || '').trim(),
+    })).filter(m => m.id);
+  }
+  if (Array.isArray(snap.models) && snap.models.length) {
+    return snap.models.map(id => ({ id: String(id || '').trim(), label: String(id || '').trim() })).filter(m => m.id);
+  }
+  return PIU_DEFAULT_MODELS;
+}
+function piuPresetLabelOf(id) {
+  const key = String(id || '').trim();
+  if (!key) return '跟随全局默认';
+  const found = getPiUltraProxyPresets().find(p => p && p.id === key);
+  if (found) return found.label || found.id;
+  if (key === 'direct') return '宿主机直连 (Direct)';
+  if (key === 'custom') return '自定义代理 (Custom)';
+  return key;
+}
+function piuStrategyLabelOf(strat) {
+  const found = PIU_STRATEGY_OPTIONS.find(([v]) => v === strat);
+  return found ? found[1] : (strat || '轮询 (round-robin)');
+}
+function piuSchedStateOf(a) {
+  if (!a) return 'active';
+  if (a.schedState === 'draining' || a.schedState === 'disabled' || a.schedState === 'active') return a.schedState;
+  return a.enabled === false ? 'disabled' : 'active';
+}
+function piuRoleOf(a) {
+  return String((a && a.role) || '').trim().toLowerCase() === 'standby' ? 'standby' : 'primary';
+}
+function piuIsReadyAccount(a) {
+  if (!a) return false;
+  const sched = piuSchedStateOf(a);
+  return a.authStatus === 'ready' && !a.tripped && Number(a.cooldownLeftSec || 0) <= 0 && sched === 'active';
+}
+function piuIsNotReadyAccount(a) {
+  if (!a) return false;
+  return a.authStatus === 'not_ready' || a.authStatus === 'unknown' || !a.authStatus;
+}
+function piuRealLastError(a) {
+  if (!a || !a.lastError) return '';
+  const err = String(a.lastError).trim();
+  if (!err) return '';
+  if (err === 'credentials_not_configured' && piuIsNotReadyAccount(a)) return '';
+  return err;
+}
+function piuIsIssueAccount(a) {
+  if (!a) return false;
+  const sched = piuSchedStateOf(a);
+  return !!(a.tripped || Number(a.cooldownLeftSec || 0) > 0 || a.authStatus === 'invalid' || sched === 'disabled' || sched === 'draining' || piuRealLastError(a));
+}
+function piuProxyDisplayText(a) {
+  if (!a) return '跟随全局默认';
+  const rawPreset = String(a.proxyPreset || '').trim();
+  const effPreset = String(a.effectiveProxyPreset || '').trim();
+  const isInherited = a.inheritedProxy === true || (!rawPreset && a.hasCustomProxy === false && !!a.hasProxy);
+  if (isInherited) {
+    return '跟随全局默认' + (a.proxyMasked ? (' (' + a.proxyMasked + ')') : '');
+  }
+  const presetKey = rawPreset || effPreset;
+  const presetLabel = piuPresetLabelOf(presetKey);
+  const proxyDetail = a.proxyMasked ? (' (' + a.proxyMasked + ')') : '';
+  return presetLabel + proxyDetail;
+}
+function computePiUltraPoolStats(snap) {
+  const accounts = Array.isArray(snap && snap.accounts) ? snap.accounts : [];
+  const ps = (snap && snap.poolStats) || {};
+  const total = ps.totalAccounts ?? snap.totalCount ?? accounts.length;
+  const ready = ps.readyAccounts ?? snap.readyCount ?? accounts.filter(a => a && a.authStatus === 'ready').length;
+  const notReady = ps.notReadyAccounts ?? accounts.filter(a => piuIsNotReadyAccount(a)).length;
+  const cooling = ps.coolingAccounts ?? accounts.filter(a => a && !a.tripped && Number(a.cooldownLeftSec || 0) > 0).length;
+  const tripped = ps.trippedAccounts ?? accounts.filter(a => a && a.tripped).length;
+  const liveWorkers = ps.liveWorkers ?? snap.liveWorkers ?? 0;
+  const totalInflight = ps.totalInflight ?? accounts.reduce((sum, a) => sum + Number((a && a.inflight) || 0), 0);
+  const stickySessions = ps.stickySessions ?? accounts.reduce((sum, a) => sum + Number((a && a.stickySessions) || 0), 0);
+  return { total, ready, notReady, cooling, tripped, liveWorkers, totalInflight, stickySessions };
+}
+function nextPiUltraAccountSuggestion(accounts) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  const existing = new Set(list.map(a => String((a && a.id) || '').trim().toLowerCase()).filter(Boolean));
+  let n = (existing.has('default') && !existing.has('ultra-1')) ? 2 : 1;
+  while (existing.has('ultra-' + n)) n++;
+  return { id: 'ultra-' + n, label: 'Google AI Ultra #' + n };
+}
+function updateChannelSwitcher(snap) {
+  const seg = document.getElementById('chan-seg');
+  if (!seg) return;
+  const available = !!(snap && snap.available);
+  seg.hidden = !available;
+  if (!available) return;
+  const st = computePiUltraPoolStats(snap);
+  const qs = (snap && snap.quotaSummary) || {};
+  const cntEl = document.getElementById('chan-piu-cnt');
+  const dotEl = document.getElementById('chan-piu-dot');
+  const agyBtn = document.getElementById('chan-agy-btn');
+  const piuBtn = document.getElementById('chan-piu-btn');
+  if (cntEl) {
+    const pctPart = qs.knownCount > 0 && qs.avgRemainingPct != null
+      ? (' · ' + Number(qs.avgRemainingPct).toFixed(0) + '%')
+      : '';
+    cntEl.textContent = st.ready + '/' + st.total + pctPart;
+  }
+  if (dotEl) {
+    const isBad = (st.tripped > 0 && st.ready === 0) || (qs.exhaustedCount > 0 && qs.exhaustedCount >= st.ready && st.ready > 0);
+    const isWarn = !isBad && ((st.total > 0 && st.ready === 0) || st.cooling > 0 || st.tripped > 0 || qs.exhaustedCount > 0 || (qs.minRemainingPct != null && qs.minRemainingPct < 20));
+    dotEl.className = 'inst-dot' + (isBad ? ' bad' : isWarn ? ' warn' : '');
+  }
+  const isPiu = state.channel === 'piultra';
+  if (agyBtn) { agyBtn.classList.toggle('on', !isPiu); agyBtn.setAttribute('aria-selected', !isPiu ? 'true' : 'false'); }
+  if (piuBtn) { piuBtn.classList.toggle('on', isPiu); piuBtn.setAttribute('aria-selected', isPiu ? 'true' : 'false'); }
+}
+function updatePiUltraTopBtn(snap) {
+  updateChannelSwitcher(snap);
+  const btn = document.getElementById('piu-top-btn');
+  const txt = document.getElementById('piu-top-txt');
+  if (!btn || !txt) return;
+  const available = !!(snap && snap.available);
+  btn.hidden = !available;
+  if (!available) return;
+  const st = computePiUltraPoolStats(snap);
+  txt.textContent = 'Pi Ultra ' + st.ready + '/' + st.total;
+  btn.classList.toggle('is-bad', st.tripped > 0 && st.ready === 0);
+  btn.classList.toggle('is-warn', !(st.tripped > 0 && st.ready === 0) && ((st.total > 0 && st.ready === 0) || st.cooling > 0 || st.tripped > 0));
+  const ver = snap.piVersion ? ('v' + snap.piVersion) : '';
+  btn.title = 'Pi Ultra 多账号池' + (ver ? ' (' + ver + ')' : '') + ': 就绪 ' + st.ready + '/' + st.total + ' · 常驻进程 ' + st.liveWorkers + ' · 点击管理';
+}
+function applyPiUltraSnapshot(snap, fromPoll = false) {
+  if (!snap || typeof snap !== 'object') return;
+  const prev = accState.piUltra || {};
+  const merged = Object.assign({}, snap);
+  if ((!Array.isArray(merged.proxyPresets) || !merged.proxyPresets.length) && Array.isArray(prev.proxyPresets) && prev.proxyPresets.length) {
+    merged.proxyPresets = prev.proxyPresets;
+  }
+  if ((!Array.isArray(merged.availableModels) || !merged.availableModels.length) && Array.isArray(prev.availableModels) && prev.availableModels.length) {
+    merged.availableModels = prev.availableModels;
+  }
+  accState.piUltra = merged;
+  accState.piuLoaded = true;
+  if (merged.routing && merged.routing.strategy && merged.routing.strategy !== 'manual-active') {
+    accState.piuLastPoolStrategy = merged.routing.strategy;
+  }
+  if (Array.isArray(merged.accounts)) {
+    merged.accounts.forEach(a => {
+      if (a && a.id && a.lastProbe) {
+        const prevProbe = accState.piuProbeMap[a.id];
+        const nextTs = Number(a.lastProbe.checkedAt || 0);
+        const prevTs = Number((prevProbe && prevProbe.checkedAt) || 0);
+        if (!prevProbe || nextTs >= prevTs) {
+          accState.piuProbeMap[a.id] = a.lastProbe;
+        }
+      }
+    });
+  }
+  updatePiUltraTopBtn(merged);
+  const tabBtn = document.getElementById('acc-tab-piu-btn');
+  if (tabBtn) {
+    const st = computePiUltraPoolStats(merged);
+    tabBtn.textContent = st.total > 0 ? ('Pi Ultra 通道 (' + st.ready + '/' + st.total + ')') : 'Pi Ultra 通道';
+  }
+  if (!document.getElementById('acc-backdrop').hidden && accState.tab === 'piultra') {
+    renderPiUltraPoolBar(fromPoll);
+    renderPiUltraFilterBar();
+    renderPiUltraList(fromPoll);
+  }
+}
+async function loadPiUltra() {
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/accounts', { credentials: 'same-origin', cache: 'no-store' });
+    if (!r.ok) return;
+    const d = await r.json();
+    applyPiUltraSnapshot(d, false);
+  } catch (_) {}
+}
+function fmtPiuRemain(sec) {
+  const n = Number(sec || 0);
+  if (n <= 0) return '';
+  if (n >= 86400) return Math.floor(n / 86400) + 'd ' + Math.floor((n % 86400) / 3600) + 'h';
+  if (n >= 3600) return Math.floor(n / 3600) + 'h ' + Math.floor((n % 3600) / 60) + 'm';
+  return Math.max(1, Math.ceil(n / 60)) + 'm';
+}
+function formatPiUltraProbeLine(probe) {
+  if (!probe || typeof probe !== 'object') return '';
+  if (!probe.ok) {
+    const errTxt = String(probe.error || '出口探测失败');
+    return '<span class="pool-badge bad" title="' + esc(errTxt) + '">探测失败: ' + esc(errTxt.length > 36 ? errTxt.slice(0, 36) + '...' : errTxt) + '</span>';
+  }
+  const geo = [probe.country, probe.region || probe.city].filter(Boolean).join('/');
+  const mainParts = [probe.ip || '', geo, probe.latencyMs ? (probe.latencyMs + 'ms') : ''].filter(Boolean);
+  const tipParts = [
+    probe.ip ? ('IP: ' + probe.ip) : '',
+    probe.country ? ('地区: ' + [probe.country, probe.region, probe.city].filter(Boolean).join(' / ')) : '',
+    probe.org ? ('运营商: ' + probe.org) : '',
+    probe.latencyMs ? ('延迟: ' + probe.latencyMs + 'ms') : '',
+    probe.proxyMasked ? ('代理: ' + probe.proxyMasked) : '',
+  ].filter(Boolean);
+  return '<span class="pool-badge ok mono" title="' + esc(tipParts.join(' · ')) + '">' + svg('radar') + '<span>' + esc(mainParts.join(' · ') || '出口正常') + '</span></span>';
+}
+function buildPiUltraPoolBarHTML(snap, scope = 'modal') {
+  const s = snap || {};
+  const routing = s.routing || {};
+  const accounts = Array.isArray(s.accounts) ? s.accounts : [];
+  const st = computePiUltraPoolStats(s);
+  const curStrat = routing.strategy || 'round-robin';
+  const curActive = routing.activeAccountId || '';
+  const stickyOn = routing.stickySession !== undefined ? !!routing.stickySession : true;
+  const tierOn = routing.priorityTiering !== undefined ? !!routing.priorityTiering : true;
+  const failoverOn = routing.failoverOn429 !== undefined ? !!routing.failoverOn429 : true;
+  const busyAttr = (accState.piuRoutingSaving || accState.piuPoolBusy) ? ' disabled' : '';
+
+  const stratOpts = PIU_STRATEGY_OPTIONS.map(([v, lbl]) =>
+    '<option value="' + esc(v) + '"' + (curStrat === v ? ' selected' : '') + '>' + esc(lbl) + '</option>'
+  ).join('');
+
+  const emptyActiveLbl = (curStrat === 'manual-active' && !curActive) ? '请选择当前主力号' : '当前主力: 自动调度';
+  const activeOpts = '<option value="">' + esc(emptyActiveLbl) + '</option>' + accounts.map(a => {
+    const sched = piuSchedStateOf(a);
+    const isSel = curActive === a.id;
+    const tags = [];
+    if (a.tripped) tags.push('熔断');
+    else if (Number(a.cooldownLeftSec || 0) > 0) tags.push('冷却');
+    if (sched === 'disabled') tags.push('禁用');
+    else if (sched === 'draining') tags.push('排空');
+    if (a.authStatus === 'invalid') tags.push('失效');
+    else if (a.authStatus !== 'ready') tags.push('未登录');
+    const q = a.lastQuota;
+    if (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale')) {
+      tags.push('余' + Number(q.remainingPercentage).toFixed(0) + '%');
+    }
+    const disAttr = (sched === 'disabled' && !isSel) ? ' disabled' : '';
+    const suffix = tags.length ? (' [' + tags.join('/') + ']') : '';
+    return '<option value="' + esc(a.id) + '"' + (isSel ? ' selected' : '') + disAttr + '>' + esc((a.label || a.id) + ' (' + a.id + ')' + suffix) + '</option>';
+  }).join('');
+
+  const clearStyle = (st.cooling + st.tripped) > 0 ? ' style="color:var(--warn);border-color:rgba(163,95,11,0.36)"' : '';
+  const checkSpinCls = accState.piuPoolBusy === 'check_all' ? ' spin' : '';
+  const quotaSpinCls = (accState.piuPoolBusy === 'sync_quota' || !!s.quotaRefreshing) ? ' spin' : '';
+
+  const statPills = [
+    '<span class="piu-stat-pill' + (st.ready > 0 ? ' ok' : '') + '">就绪 <b>' + fmt(st.ready) + '/' + fmt(st.total) + '</b></span>',
+  ];
+  const qs = s.quotaSummary || {};
+  if (qs.knownCount > 0 && qs.avgRemainingPct != null) {
+    statPills.push('<span class="piu-stat-pill">均余 <b>' + Number(qs.avgRemainingPct).toFixed(1) + '%</b></span>');
+  }
+  if (st.notReady > 0) statPills.push('<span class="piu-stat-pill warn">未登录 <b>' + fmt(st.notReady) + '</b></span>');
+  if (st.cooling > 0) statPills.push('<span class="piu-stat-pill warn">冷却 <b>' + fmt(st.cooling) + '</b></span>');
+  if (st.tripped > 0) statPills.push('<span class="piu-stat-pill bad">熔断 <b>' + fmt(st.tripped) + '</b></span>');
+  if (st.liveWorkers > 0) statPills.push('<span class="piu-stat-pill">常驻 <b>' + fmt(st.liveWorkers) + '</b></span>');
+  const statsHTML =
+    '<div class="piu-stats-strip" title="并发 ' + fmt(st.totalInflight) + ' · 粘性会话 ' + fmt(st.stickySessions) + '">' +
+    statPills.join('') +
+    '</div>';
+
+  const dashManageBtn = scope === 'dash'
+    ? '<button type="button" class="btn" data-open-piu-modal="1" title="打开 Pi Ultra 账号管理与批量 OAuth 登录">' + svg('waypoints') + '<span>管理账号</span></button>'
+    : '<button type="button" class="btn' + checkSpinCls + '" data-piu-pool-act="check_all" title="批量校验全部 Pi Ultra 账号的 OAuth 授权状态"' + (accounts.length > 0 && !accState.piuPoolBusy ? '' : ' disabled') + '>' + svg('check') + '<span>全部校验</span></button>';
+
+  return '<div class="piu-bar-row">' +
+    '<div class="pool-ctrl-left">' +
+    '<select class="cli-select" data-piu-strat="1" aria-label="Pi Ultra 路由策略" title="Pi Ultra 多账号池调度策略"' + busyAttr + '>' + stratOpts + '</select>' +
+    '<select class="cli-select" data-piu-active="1" aria-label="当前主力号" title="手动指定当前主力号 (选择后自动切为手动指定模式)"' + (accounts.length ? busyAttr : ' disabled') + '>' + activeOpts + '</select>' +
+    '</div>' +
+    '<div class="pool-ctrl-right">' +
+    '<button type="button" class="btn" data-piu-pool-act="rotate_next" title="将当前活跃账号轮切至下一个健康已授权账号"' + (accounts.length > 1 && !accState.piuPoolBusy ? '' : ' disabled') + '>' + svg('git-compare') + '<span>轮切下一号</span></button>' +
+    '<button type="button" class="btn" data-piu-pool-act="drain_and_rotate" title="将当前主力号置为平滑排空, 并立即切至下一个健康已授权账号"' + (accounts.length > 1 && !accState.piuPoolBusy ? '' : ' disabled') + '>' + svg('zap') + '<span>排空并切号</span></button>' +
+    '<button type="button" class="btn' + quotaSpinCls + '" data-piu-pool-act="sync_quota" title="向 Google 官方接口 (:getUsagePerUserQuota) 刷新全部就绪账号月度剩余额度"' + (st.ready > 0 && !accState.piuPoolBusy ? '' : ' disabled') + '>' + svg('refresh-cw') + '<span>刷新额度</span></button>' +
+    dashManageBtn +
+    '<button type="button" class="btn" data-piu-pool-act="clear_all_cooldown"' + clearStyle + ' title="清除全部 Pi Ultra 账号的 429 冷却与熔断状态"' + (accounts.length > 0 && !accState.piuPoolBusy ? '' : ' disabled') + '>' + svg('shield') + '<span>清全部冷却</span></button>' +
+    '</div></div>' +
+    '<div class="piu-bar-row piu-bar-sub">' +
+    '<div class="piu-toggles">' +
+    '<label class="piu-toggle-pill" title="同一多轮对话固定粘在原账号以保住 KV 缓存">' +
+    '<input type="checkbox" class="ui-switch sm" data-piu-toggle="stickySession"' + (stickyOn ? ' checked' : '') + busyAttr + '><span>会话粘性</span></label>' +
+    '<label class="piu-toggle-pill" title="优先分配主力 (primary) 账号, 主力满载或不可用时再溢出到备用 (standby)">' +
+    '<input type="checkbox" class="ui-switch sm" data-piu-toggle="priorityTiering"' + (tierOn ? ' checked' : '') + busyAttr + '><span>主力优先</span></label>' +
+    '<label class="piu-toggle-pill" title="首字输出前遇到 429 限流时自动将当前号置冷却并切至下一健康号重试">' +
+    '<input type="checkbox" class="ui-switch sm" data-piu-toggle="failoverOn429"' + (failoverOn ? ' checked' : '') + busyAttr + '><span>429 自动切号</span></label>' +
+    '</div>' +
+    statsHTML +
+    '</div>';
+}
+function renderPiUltraPoolBar(fromPoll = false) {
+  const bar = document.getElementById('acc-piu-pool-bar');
+  if (!bar) return;
+  if (accState.tab !== 'piultra') {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  if (fromPoll) {
+    if (uiSelMenuState && uiSelMenuState.select && bar.contains(uiSelMenuState.select)) {
+      return;
+    }
+    const ae = document.activeElement;
+    if (ae && (ae.tagName === 'SELECT' || (ae.tagName === 'INPUT' && ae.type !== 'checkbox')) && bar.contains(ae)) {
+      return;
+    }
+  }
+  if (setHTML('acc-piu-pool-bar', buildPiUltraPoolBarHTML(accState.piUltra || {}))) {
+    hydrateIcons(bar);
+  }
+}
+function renderPiUltraFilterBar() {
+  const bar = document.getElementById('acc-piu-filter-bar');
+  if (!bar) return;
+  const accounts = (accState.piUltra && Array.isArray(accState.piUltra.accounts)) ? accState.piUltra.accounts : [];
+  const show = accState.tab === 'piultra' && accounts.length >= 4;
+  bar.hidden = !show;
+  const searchInp = document.getElementById('piu-search-input');
+  const clearBtn = document.getElementById('piu-search-clear');
+  if (!show) {
+    if (accState.piuFilter !== 'all') accState.piuFilter = 'all';
+    if (accState.piuSearch) {
+      accState.piuSearch = '';
+      if (searchInp && searchInp.value) searchInp.value = '';
+    }
+    if (clearBtn) clearBtn.hidden = true;
+    return;
+  }
+  const readyCnt = accounts.filter(a => piuIsReadyAccount(a)).length;
+  const notReadyCnt = accounts.filter(a => piuIsNotReadyAccount(a)).length;
+  const issueCnt = accounts.filter(a => piuIsIssueAccount(a)).length;
+  const labels = {
+    all: '全部 (' + accounts.length + ')',
+    ready: '已就绪 (' + readyCnt + ')',
+    not_ready: '未登录 (' + notReadyCnt + ')',
+    issue: '异常或冷却 (' + issueCnt + ')',
+  };
+  bar.querySelectorAll('[data-piu-filter]').forEach(btn => {
+    const key = btn.dataset.piuFilter;
+    if (Object.hasOwn(labels, key)) btn.textContent = labels[key];
+    btn.classList.toggle('on', accState.piuFilter === key);
+  });
+  if (clearBtn) clearBtn.hidden = !accState.piuSearch;
+}
+function filterPiUltraAccounts(accounts) {
+  const list = Array.isArray(accounts) ? accounts : [];
+  const flt = accState.piuFilter || 'all';
+  const q = String(accState.piuSearch || '').trim().toLowerCase();
+  return list.filter(a => {
+    if (!a) return false;
+    if (flt === 'ready' && !piuIsReadyAccount(a)) return false;
+    if (flt === 'not_ready' && !piuIsNotReadyAccount(a)) return false;
+    if (flt === 'issue' && !piuIsIssueAccount(a)) return false;
+    if (!q) return true;
+    const probe = accState.piuProbeMap[a.id] || a.lastProbe || null;
+    const hay = [
+      a.id, a.label, a.proxyPreset, a.effectiveProxyPreset, piuProxyDisplayText(a),
+      a.proxyMasked, a.notes, probe && probe.ip, probe && probe.country, probe && probe.region, probe && probe.city,
+    ].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+}
+function summarizePiUltraModels(allowedModels) {
+  const list = Array.isArray(allowedModels) ? allowedModels.filter(Boolean) : [];
+  const total = getPiUltraModelCatalog().length || 4;
+  if (!list.length || list.length >= total) {
+    return '全部 ' + total + ' 款 pi-ultra/*';
+  }
+  const shortNames = list.map(m => String(m).replace(/^pi-ultra\//i, ''));
+  return '<span title="' + esc(list.join(', ')) + '">' + esc(shortNames.join(', ')) + '</span>';
+}
+function renderPiUltraList(fromPoll = false) {
+  const listEl = document.getElementById('acc-piu-list');
+  if (!listEl) return;
+  if (fromPoll && listEl.querySelector('details.acc-more[open]')) {
+    return;
+  }
+  const snap = accState.piUltra || {};
+  const available = !!snap.available;
+  const accounts = Array.isArray(snap.accounts) ? snap.accounts : [];
+
+  let html = '';
+  if (!available) {
+    html += '<div class="alert-strip canary" style="grid-column:1/-1"><div class="lhs">' + svg('triangle-alert') +
+      '<span>未检测到官方 <code>pi</code> CLI, 请安装 <code>@earendil-works/pi-coding-agent</code> 后重启网关</span></div></div>';
+  }
+
+  if (!accounts.length) {
+    html += '<div class="empty" style="grid-column:1/-1">' + svg('sparkles') + '<span>暂无 Pi Ultra 账号</span></div>';
+    if (setHTML('acc-piu-list', html, fromPoll)) hydrateIcons(listEl);
+    return;
+  }
+
+  const filtered = filterPiUltraAccounts(accounts);
+  if (!filtered.length) {
+    html += '<div class="empty" style="grid-column:1/-1">' + svg('filter') + '<span>无匹配账号</span>' +
+      '<button type="button" class="btn-sm" data-piu-reset-filter="1">重置筛选</button></div>';
+    if (setHTML('acc-piu-list', html, fromPoll)) hydrateIcons(listEl);
+    return;
+  }
+
+  html += filtered.map(a => {
+    const sched = piuSchedStateOf(a);
+    const role = piuRoleOf(a);
+    const isCooling = Number(a.cooldownLeftSec || 0) > 0;
+    const isTripped = !!a.tripped;
+    const isInvalid = a.authStatus === 'invalid';
+    const isReady = a.authStatus === 'ready';
+    const dotCls = (sched === 'disabled' || isTripped || isInvalid)
+      ? 'bad'
+      : (!isReady || sched === 'draining' || isCooling)
+        ? 'warn'
+        : '';
+
+    const badges = [];
+    if (a.isActiveTarget) badges.push('<span class="pool-badge active">当前主力</span>');
+    if (role === 'standby') badges.push('<span class="pool-badge standby">备用</span>');
+    if (sched === 'disabled') badges.push('<span class="pool-badge bad">禁用</span>');
+    else if (sched === 'draining') badges.push('<span class="pool-badge warn">排空</span>');
+    if (isTripped) badges.push('<span class="pool-badge bad">熔断</span>');
+    else if (isCooling) badges.push('<span class="pool-badge warn">冷却 ' + esc(fmtPiuRemain(a.cooldownLeftSec)) + '</span>');
+    else if (isInvalid) badges.push('<span class="pool-badge bad">失效</span>');
+    else if (!isReady) badges.push('<span class="pool-badge warn">未登录</span>');
+
+    const q = a.lastQuota;
+    let quotaBadge = '';
+    if (a.quotaRefreshing) {
+      quotaBadge = '<span class="pool-badge warn">同步中</span>';
+    } else if (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale')) {
+      const rem = Number(q.remainingPercentage);
+      const qCls = rem <= 0.05 ? 'bad' : (rem < 20 ? 'warn' : 'ok');
+      const qTip = '月度剩余 ' + rem.toFixed(1) + '%' + (q.resetTime ? (' · 重置 ' + left(q.resetTime)) : '') + (q.status === 'stale' ? ' (缓存)' : '');
+      quotaBadge = '<span class="pool-badge ' + qCls + ' mono" title="' + esc(qTip) + '">余 ' + (rem >= 99.95 ? '100%' : rem.toFixed(1) + '%') + '</span>';
+    } else if (q && q.status === 'error') {
+      quotaBadge = '<span class="pool-badge bad" title="' + esc(q.error || '额度查询失败') + '">额度异常</span>';
+    }
+
+    const expSec = Number(a.expiresInSec || 0);
+    const expWarn = expSec > 0 && expSec < 86400;
+    const expTxt = expSec > 0
+      ? '<span style="' + (expWarn ? 'color:var(--warn);font-weight:600' : '') + '">' + svg('clock') + ' ' + esc(fmtPiuRemain(expSec)) + '</span>'
+      : (isReady ? '<span class="dim">已授权</span>' : '<span style="color:var(--warn)">未登录</span>');
+    const dirTxt = (a.useDefaultDir || a.implicitDefault) ? '<span class="tag">默认目录</span>' : '';
+
+    const proxyDisplay = piuProxyDisplayText(a);
+    const proxyShort = (a.effectiveProxyPreset || a.proxyPreset) && (a.effectiveProxyPreset || a.proxyPreset) !== 'custom'
+      ? piuPresetLabelOf(a.effectiveProxyPreset || a.proxyPreset)
+      : proxyDisplay;
+    const probePending = !!accState.piuProbePending[a.id];
+    const probeData = accState.piuProbeMap[a.id] || a.lastProbe || null;
+    const probeBadge = probePending ? '<span class="pool-badge">探测中</span>' : formatPiUltraProbeLine(probeData);
+
+    const maxConc = Number(a.maxConcurrency || 0);
+    const inflight = Number(a.inflight || 0);
+    const prio = Number(a.priority || 100);
+    const wt = Number(a.weight || 1);
+    const stickyN = Number(a.stickySessions || 0);
+    const metaRight = ['P' + fmt(prio) + '·W' + fmt(wt), '并发 ' + inflight + '/' + (maxConc > 0 ? maxConc : '不限')];
+    if (stickyN > 0) metaRight.push('粘性 ' + fmt(stickyN));
+
+    const totTok = Number(a.inputTokens || 0) + Number(a.cacheReadTokens || 0) + Number(a.outputTokens || 0);
+    const usageTxt = fmt(Number(a.requestCount || 0)) + ' 次 · ' + unit(totTok) +
+      (Number(a.cacheReadTokens || 0) > 0 ? (' (缓存 ' + unit(Number(a.cacheReadTokens)) + ')') : '');
+
+    const realLastErr = piuRealLastError(a);
+    const errHtml = a.trippedReason
+      ? '<div class="m-note" style="color:var(--bad);margin-top:2px">熔断: ' + esc(a.trippedReason) + '</div>'
+      : (a.cooldownReason
+        ? '<div class="m-note" style="color:var(--warn);margin-top:2px">冷却: ' + esc(a.cooldownReason) + '</div>'
+        : (realLastErr ? '<div class="m-note" style="color:var(--warn);margin-top:2px">' + esc(realLastErr) + '</div>' : ''));
+
+    const checkBusy = !!accState.piuCheckPending[a.id];
+    const canSetActive = !a.isActiveTarget && sched !== 'disabled' && isReady && !isTripped;
+
+    const moreItems = [];
+    if (canSetActive) {
+      moreItems.push('<button type="button" class="acc-more-item" data-piu-act="set_active" data-piu-id="' + esc(a.id) + '">' + svg('circle-dot') + '<span>设为当前主力</span></button>');
+    }
+    moreItems.push('<button type="button" class="acc-more-item" data-piu-probe="' + esc(a.id) + '"' + (probePending ? ' disabled' : '') + '>' + svg('radar') + '<span>探测出口 IP</span></button>');
+    moreItems.push('<button type="button" class="acc-more-item" data-piu-check="' + esc(a.id) + '"' + (checkBusy ? ' disabled' : '') + '>' + svg('refresh-cw') + '<span>校验授权</span></button>');
+    moreItems.push('<button type="button" class="acc-more-item" data-copy-txt="X-Agy-Pi-Account: ' + esc(a.id) + '">' + svg('copy') + '<span>复制指定请求头</span></button>');
+    if (sched !== 'disabled') {
+      moreItems.push('<button type="button" class="acc-more-item danger" data-piu-act="disable" data-piu-id="' + esc(a.id) + '">' + svg('x') + '<span>禁用账号</span></button>');
+    }
+    if (!a.implicitDefault) {
+      moreItems.push('<button type="button" class="acc-more-item danger" data-piu-del="' + esc(a.id) + '">' + svg('trash-2') + '<span>删除账号</span></button>');
+    }
+
+    return '<div class="acc-item">' +
+      '<div class="acc-item-top">' +
+      '<div class="acc-item-title"><span class="inst-dot ' + dotCls + '"></span><span>' + esc(a.label || a.id) + '</span><code class="tag">' + esc(a.id) + '</code>' + badges.join('') + quotaBadge + '</div>' +
+      '<span class="m-note mono">' + esc(metaRight.join(' · ')) + '</span>' +
+      '</div>' +
+      '<div class="piu-acc-kv-compact">' +
+      '<div class="acc-kv-row" style="grid-column:1/-1"><b>出口</b><span class="piu-probe-line" title="' + esc(proxyDisplay) + '"><span>' + esc(proxyShort) + '</span>' + probeBadge + '</span></div>' +
+      '<div class="acc-kv-row"><b>凭据</b><span class="piu-probe-line">' + expTxt + ' ' + dirTxt + '</span></div>' +
+      '<div class="acc-kv-row"><b>用量</b><span class="mono">' + esc(usageTxt) + '</span></div>' +
+      '<div class="acc-kv-row" style="grid-column:1/-1"><b>模型</b><span>' + summarizePiUltraModels(a.allowedModels) + (a.notes ? (' · ' + esc(a.notes)) : '') + '</span></div>' +
+      '</div>' +
+      errHtml +
+      '<div class="acc-item-acts">' +
+      '<button type="button" class="btn-sm' + (isReady ? '' : ' solid') + '" data-piu-oauth="' + esc(a.id) + '">' + svg('external-link') + '<span>' + (isReady ? '重登' : 'OAuth 登录') + '</span></button>' +
+      (isReady ? '<button type="button" class="btn-sm' + (a.quotaRefreshing ? ' spin' : '') + '" data-piu-act="sync_quota" data-piu-id="' + esc(a.id) + '">' + svg('gauge') + '<span>查额度</span></button>' : '') +
+      ((isTripped || isCooling)
+        ? '<button type="button" class="btn-sm warn" data-piu-clear="' + esc(a.id) + '">' + svg('zap') + '<span>解冷却</span></button>'
+        : (sched === 'active'
+          ? '<button type="button" class="btn-sm" data-piu-act="drain" data-piu-id="' + esc(a.id) + '">' + svg('pause') + '<span>排空</span></button>'
+          : '<button type="button" class="btn-sm" data-piu-act="enable" data-piu-id="' + esc(a.id) + '">' + svg('play') + '<span>启用</span></button>')) +
+      '<button type="button" class="btn-sm" data-piu-edit="' + esc(a.id) + '">' + svg('sliders-horizontal') + '<span>编辑</span></button>' +
+      '<details class="acc-more" style="margin-left:auto"><summary class="btn-sm">更多</summary><div class="acc-more-menu">' + moreItems.join('') + '</div></details>' +
+      '</div></div>';
+  }).join('');
+  if (setHTML('acc-piu-list', html, fromPoll)) {
+    hydrateIcons(listEl);
+  }
+}
+function openPiUltraEditForm(acc) {
+  closeModalPanels('acc-piu-edit-box');
+  const box = document.getElementById('acc-piu-edit-box');
+  if (!box) return;
+  const isEdit = !!(acc && acc.id);
+  const existingAccounts = (accState.piUltra && Array.isArray(accState.piUltra.accounts)) ? accState.piUltra.accounts : [];
+  const sug = isEdit ? { id: acc.id, label: acc.label || '' } : nextPiUltraAccountSuggestion(existingAccounts);
+  const a = isEdit ? acc : {
+    id: sug.id, label: sug.label, proxyPreset: '', proxyMasked: '', hasProxy: false, hasCustomProxy: false, inheritedProxy: false,
+    role: 'primary', schedState: 'active', priority: 100, weight: 1, maxConcurrency: 0,
+    allowedModels: [], notes: '', useDefaultDir: false, implicitDefault: false, enabled: true,
+  };
+
+  const hasCustomProxy = a.hasCustomProxy === true || (a.hasCustomProxy === undefined && a.proxyPreset === 'custom' && !!a.hasProxy && !!a.proxyMasked);
+  let initPreset = String(a.proxyPreset || '').trim();
+  if (!initPreset && isEdit && a.hasCustomProxy === true) {
+    initPreset = 'custom';
+  }
+  const presets = getPiUltraProxyPresets();
+  const hasInitInPresets = !initPreset || presets.some(p => p && p.id === initPreset);
+  const presetOpts =
+    '<option value=""' + (initPreset === '' ? ' selected' : '') + '>跟随全局默认出口 (Inherit)</option>' +
+    presets.map(p => {
+      const desc = p.region ? (' [' + p.region + ']') : '';
+      return '<option value="' + esc(p.id) + '"' + (initPreset === p.id ? ' selected' : '') + '>' + esc((p.label || p.id) + desc) + '</option>';
+    }).join('') +
+    (!hasInitInPresets ? '<option value="' + esc(initPreset) + '" selected>' + esc(initPreset) + ' (当前配置)</option>' : '');
+
+  const curRole = piuRoleOf(a);
+  const roleOpts = [
+    ['primary', '主力 (Primary)'],
+    ['standby', '备用 (Standby)'],
+  ].map(([v, lbl]) => '<option value="' + esc(v) + '"' + (curRole === v ? ' selected' : '') + '>' + esc(lbl) + '</option>').join('');
+
+  const curSched = piuSchedStateOf(a);
+  const schedOpts = [
+    ['active', '活跃接单 (Active)'],
+    ['draining', '平滑排空 (Draining · 仅续接已有对话)'],
+    ['disabled', '禁用停用 (Disabled)'],
+  ].map(([v, lbl]) => '<option value="' + esc(v) + '"' + (curSched === v ? ' selected' : '') + '>' + esc(lbl) + '</option>').join('');
+
+  const catalog = getPiUltraModelCatalog();
+  const curModels = new Set((Array.isArray(a.allowedModels) ? a.allowedModels : []).map(m => String(m).toLowerCase()));
+  const modelChecks = catalog.map(m => {
+    const chk = curModels.has(m.id.toLowerCase()) ? ' checked' : '';
+    return '<label class="acc-mchk" title="' + esc(m.label || m.id) + '"><input type="checkbox" value="' + esc(m.id) + '"' + chk + '><span class="mdot" style="background:var(--gem)"></span><span>' + esc(m.id) + '</span></label>';
+  }).join('');
+
+  const isCustomProxy = initPreset === 'custom';
+  const useDefDir = isEdit ? !!(a.useDefaultDir || a.implicitDefault) : false;
+
+  box.hidden = false;
+  box.dataset.isEdit = isEdit ? '1' : '';
+  box.dataset.editId = isEdit ? a.id : '';
+  box.dataset.hadCustomProxy = (isEdit && hasCustomProxy) ? '1' : '';
+  box.innerHTML =
+    '<h4><span>' + (isEdit ? ('编辑 Pi Ultra 账号 · ' + esc(a.label || a.id) + ' (<code>' + esc(a.id) + '</code>)') : '新增 Pi Ultra 隔离账号') + '</span>' +
+    '<button type="button" class="up-x" data-close-box="acc-piu-edit-box" aria-label="关闭">' + svg('x') + '</button></h4>' +
+    '<div class="acc-form-grid">' +
+    '<label class="acc-field"><span>账号 ID</span><input id="piu-id" class="mono" type="text" value="' + esc(a.id || '') + '" ' + (isEdit ? 'readonly' : 'placeholder="ultra-2"') + '></label>' +
+    '<label class="acc-field"><span>显示名称</span><input id="piu-label" type="text" value="' + esc(a.label || '') + '" placeholder="Ultra #2"></label>' +
+    '<div class="acc-field" style="grid-column:1/-1"><span>出口代理</span>' +
+    '<div class="acc-field-inline">' +
+    '<select id="piu-proxy-preset">' + presetOpts + '</select>' +
+    '<button type="button" class="btn-sm" id="piu-form-probe-btn" data-piu-form-probe="1">' + svg('radar') + '<span>探测 IP</span></button>' +
+    '</div>' +
+    '<div class="piu-form-probe" id="piu-form-probe-res" hidden></div>' +
+    '</div>' +
+    '<label class="acc-field" id="piu-proxy-custom-wrap" style="grid-column:1/-1"' + (isCustomProxy ? '' : ' hidden') + '><span>自定义代理 URL</span>' +
+    '<input id="piu-proxy" class="mono" type="text" value="" placeholder="' + esc(isEdit && hasCustomProxy && a.proxyMasked ? ('留空保持: ' + a.proxyMasked) : 'http://user:pass@host:port') + '"></label>' +
+    '<label class="acc-field"><span>角色</span><select id="piu-role">' + roleOpts + '</select></label>' +
+    '<label class="acc-field"><span>调度状态</span><select id="piu-sched">' + schedOpts + '</select></label>' +
+    '<label class="acc-field"><span>优先级 (越小越先)</span><input id="piu-priority" type="number" min="1" max="1000" value="' + Number(a.priority || 100) + '"></label>' +
+    '<label class="acc-field"><span>权重</span><input id="piu-weight" type="number" min="1" max="100" value="' + Number(a.weight || 1) + '"></label>' +
+    '<label class="acc-field"><span>最大并发 (0=不限)</span><input id="piu-maxconc" type="number" min="0" max="64" value="' + Number(a.maxConcurrency || 0) + '"></label>' +
+    '<label class="acc-field"><span>备注</span><input id="piu-notes" type="text" maxlength="240" value="' + esc(a.notes || '') + '" placeholder="可选"></label>' +
+    '<div class="acc-field" style="grid-column:1/-1">' +
+    '<div class="acc-model-bar"><span>模型白名单 (留空=全部)</span>' +
+    '<div class="inst-qacts">' +
+    '<button type="button" class="btn-sm" data-piu-model-preset="all">全选</button>' +
+    '<button type="button" class="btn-sm" data-piu-model-preset="none">清空</button>' +
+    '</div></div>' +
+    '<div class="acc-model-grid" id="piu-model-grid">' + modelChecks + '</div>' +
+    '</div>' +
+    '<div class="acc-field" style="grid-column:1/-1">' +
+    '<label class="acc-switch-row">' +
+    '<span class="acc-switch-copy"><b>复用宿主机默认 ~/.pi/agent</b></span>' +
+    '<input type="checkbox" class="ui-switch" id="piu-default-dir"' + (useDefDir ? ' checked' : '') + '>' +
+    '</label></div>' +
+    '<div class="acc-field" style="grid-column:1/-1">' +
+    '<label class="acc-switch-row">' +
+    '<span class="acc-switch-copy"><b>保存后立即打开 OAuth 登录</b></span>' +
+    '<input type="checkbox" class="ui-switch" id="piu-open-oauth-after"' + (!isEdit ? ' checked' : '') + '>' +
+    '</label></div>' +
+    '</div>' +
+    '<div class="up-act"><button type="button" class="btn" data-close-box="acc-piu-edit-box">取消</button>' +
+    '<button type="button" class="btn solid" data-save-piu="1">' + svg('check') + '<span>' + (isEdit ? '保存配置' : '保存账号') + '</span></button></div>' +
+    '<div class="up-msg" id="piu-edit-msg"></div>';
+  hydrateIcons(box);
+  const presetSel = document.getElementById('piu-proxy-preset');
+  const customWrap = document.getElementById('piu-proxy-custom-wrap');
+  if (presetSel && customWrap) {
+    presetSel.addEventListener('change', () => {
+      customWrap.hidden = presetSel.value !== 'custom';
+      const probeRes = document.getElementById('piu-form-probe-res');
+      if (probeRes) probeRes.hidden = true;
+    });
+  }
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+async function probePiUltraFormProxy() {
+  const box = document.getElementById('acc-piu-edit-box');
+  const presetSel = document.getElementById('piu-proxy-preset');
+  const proxyInp = document.getElementById('piu-proxy');
+  const btn = document.getElementById('piu-form-probe-btn');
+  const resEl = document.getElementById('piu-form-probe-res');
+  if (!presetSel || !resEl) return;
+  const isEdit = !!(box && box.dataset.isEdit === '1');
+  const editId = (box && box.dataset.editId) || '';
+  const hadCustomProxy = !!(box && box.dataset.hadCustomProxy === '1');
+  const proxyPreset = presetSel.value || '';
+  const proxy = proxyPreset === 'custom' && proxyInp ? (proxyInp.value || '').trim() : '';
+  if (proxyPreset === 'custom' && !proxy && !(isEdit && hadCustomProxy)) {
+    resEl.hidden = false;
+    resEl.className = 'piu-form-probe bad';
+    resEl.textContent = '请先填写自定义代理 URL 再探测';
+    return;
+  }
+  resEl.hidden = false;
+  resEl.className = 'piu-form-probe';
+  resEl.textContent = '正在通过所选代理探测实测出口 IP 与延迟...';
+  if (btn) btn.disabled = true;
+  try {
+    const body = { proxyPreset };
+    if (proxyPreset === 'custom') {
+      if (proxy) body.proxy = proxy;
+      else if (isEdit && editId && hadCustomProxy) body.accountId = editId;
+    } else if (!proxyPreset) {
+      body.proxy = '-';
+    }
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/probe-ip', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const parts = [d.ip, [d.country, d.region, d.city].filter(Boolean).join('/'), d.org, d.latencyMs ? (d.latencyMs + 'ms') : ''].filter(Boolean);
+    resEl.className = 'piu-form-probe ok';
+    resEl.textContent = '探测成功: ' + parts.join(' · ') + (d.proxyMasked ? (' (代理 ' + d.proxyMasked + ')') : '');
+  } catch (e) {
+    resEl.className = 'piu-form-probe bad';
+    resEl.textContent = '探测失败: ' + e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function savePiUltraForm() {
+  const box = document.getElementById('acc-piu-edit-box');
+  const isEdit = !!(box && box.dataset.isEdit === '1');
+  const hadCustomProxy = !!(box && box.dataset.hadCustomProxy === '1');
+  const id = (document.getElementById('piu-id').value || '').trim().toLowerCase();
+  const label = (document.getElementById('piu-label').value || '').trim();
+  const proxyPreset = (document.getElementById('piu-proxy-preset').value || '').trim();
+  const proxyRaw = (document.getElementById('piu-proxy').value || '').trim();
+  const role = (document.getElementById('piu-role').value || 'primary').trim();
+  const schedState = (document.getElementById('piu-sched').value || 'active').trim();
+  const enabled = schedState !== 'disabled';
+  const priority = Math.max(1, Math.min(1000, parseInt(document.getElementById('piu-priority').value, 10) || 100));
+  const weight = Math.max(1, Math.min(100, parseInt(document.getElementById('piu-weight').value, 10) || 1));
+  const maxConcRaw = parseInt(document.getElementById('piu-maxconc').value, 10);
+  const maxConcurrency = Number.isFinite(maxConcRaw) ? Math.max(0, Math.min(64, maxConcRaw)) : 0;
+  const notes = (document.getElementById('piu-notes').value || '').trim();
+  const allowedModels = [...document.querySelectorAll('#piu-model-grid input[type="checkbox"]:checked')].map(cb => cb.value);
+  const useDefaultDir = !!document.getElementById('piu-default-dir').checked;
+  const openOAuthAfter = !!document.getElementById('piu-open-oauth-after').checked;
+  const msg = document.getElementById('piu-edit-msg');
+  if (!id) {
+    if (msg) { msg.className = 'up-msg bad'; msg.textContent = '请填写账号 ID'; }
+    return;
+  }
+  if (proxyPreset === 'custom' && !proxyRaw && (!isEdit || !hadCustomProxy)) {
+    if (msg) { msg.className = 'up-msg bad'; msg.textContent = '已选择自定义代理, 请填写代理 URL'; }
+    return;
+  }
+  const payload = {
+    id, label, proxyPreset, enabled, useDefaultDir,
+    role, schedState, priority, weight, maxConcurrency, allowedModels, notes,
+  };
+  if (proxyPreset === 'custom') {
+    if (proxyRaw) payload.proxy = proxyRaw;
+  } else if (isEdit && hadCustomProxy && proxyPreset === '') {
+    payload.proxy = '-';
+  }
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/accounts', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify(payload),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const savedId = d.accountId || id;
+    box.hidden = true;
+    applyPiUltraSnapshot(d.snapshot, false);
+    if (state.channel === 'piultra') load(false, false);
+    showAccToast('Pi Ultra 账号 ' + savedId + ' 已保存');
+    if (openOAuthAfter) {
+      openPiUltraOAuthBox(savedId);
+    }
+  } catch (e) {
+    if (msg) { msg.className = 'up-msg bad'; msg.textContent = '保存失败: ' + e.message; }
+  }
+}
+function openPiUltraOAuthBox(accId) {
+  closeModalPanels('acc-piu-oauth-box');
+  const box = document.getElementById('acc-piu-oauth-box');
+  if (!box) return;
+  const list = (accState.piUltra && Array.isArray(accState.piUltra.accounts)) ? accState.piUltra.accounts : [];
+  const acc = list.find(x => x && x.id === accId) || { id: accId, label: accId };
+  const proxyInfo = piuProxyDisplayText(acc);
+  box.hidden = false;
+  box.innerHTML =
+    '<h4><span>Pi Ultra 官方 OAuth 登录 · ' + esc(acc.label || acc.id) + ' (<code>' + esc(accId) + '</code>)</span>' +
+    '<button type="button" class="up-x" data-close-box="acc-piu-oauth-box" aria-label="关闭">' + svg('x') + '</button></h4>' +
+    '<div class="m-note">出口代理: <b>' + esc(proxyInfo) + '</b> · 授权有效期 7 天</div>' +
+    '<div class="acc-form-grid" style="margin-top:10px">' +
+    '<div class="acc-field" style="grid-column:1/-1"><span>第 1 步: 生成 Google OAuth 链接</span>' +
+    '<div class="inst-qacts"><button type="button" class="btn solid" id="piu-oa-start-btn" data-piu-oa-start="' + esc(accId) + '">' + svg('external-link') + '<span>生成授权链接</span></button>' +
+    '<a class="btn" id="piu-oa-open-link" target="_blank" rel="noopener noreferrer" hidden>' + svg('arrow-up-right') + '<span>在新窗口打开登录</span></a>' +
+    '<button type="button" class="btn" id="piu-oa-copy-btn" data-copy-txt="" hidden>' + svg('copy') + '<span>复制链接</span></button></div></div>' +
+    '<label class="acc-field" id="piu-oa-url-wrap" style="grid-column:1/-1" hidden><span>授权链接 (可复制后在任意浏览器打开)</span><input id="piu-oa-url-input" class="mono" type="text" readonly></label>' +
+    '<label class="acc-field" style="grid-column:1/-1"><span>第 2 步: 登录完成后粘贴浏览器地址栏的 <code>http://127.0.0.1:.../oauth2callback?...</code> 完整 URL</span>' +
+    '<div class="acc-field-inline"><input id="piu-oa-code-input" class="mono" type="text" placeholder="http://127.0.0.1:.../oauth2callback?state=...&code=...">' +
+    '<button type="button" class="btn solid" data-piu-oa-submit="' + esc(accId) + '">' + svg('check') + '<span>提交回调完成登录</span></button></div></label>' +
+    '</div>' +
+    '<div class="up-act">' +
+    '<button type="button" class="btn" id="piu-oa-add-next" data-piu-add-next="1" hidden>' + svg('plus') + '<span>继续新增下一号</span></button>' +
+    '<button type="button" class="btn" data-close-box="acc-piu-oauth-box">关闭</button></div>' +
+    '<div class="up-msg" id="piu-oa-msg"></div>';
+  hydrateIcons(box);
+  box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  const startBtn = document.getElementById('piu-oa-start-btn');
+  if (startBtn && startBtn.focus) startBtn.focus();
+}
+async function startPiUltraOAuth(accId) {
+  const msg = document.getElementById('piu-oa-msg');
+  const btn = document.getElementById('piu-oa-start-btn');
+  if (msg) { msg.className = 'up-msg'; msg.textContent = '正在启动官方 pi auth login 生成 PKCE 授权链接...'; }
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/oauth/start', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify({ id: accId }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const urlWrap = document.getElementById('piu-oa-url-wrap');
+    const urlIn = document.getElementById('piu-oa-url-input');
+    const openLink = document.getElementById('piu-oa-open-link');
+    const copyBtn = document.getElementById('piu-oa-copy-btn');
+    if (urlWrap) urlWrap.hidden = false;
+    if (urlIn) urlIn.value = d.authUrl || '';
+    if (openLink && d.authUrl) { openLink.href = d.authUrl; openLink.hidden = false; }
+    if (copyBtn && d.authUrl) { copyBtn.dataset.copyTxt = d.authUrl; copyBtn.hidden = false; }
+    if (msg) { msg.className = 'up-msg ok'; msg.textContent = '授权链接已生成: 完成 Google 登录后将地址栏回调 URL 粘贴到第 2 步提交。'; }
+  } catch (e) {
+    if (msg) { msg.className = 'up-msg bad'; msg.textContent = '生成授权链接失败: ' + e.message; }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+async function submitPiUltraOAuth(accId) {
+  const code = (document.getElementById('piu-oa-code-input').value || '').trim();
+  const msg = document.getElementById('piu-oa-msg');
+  if (!code) {
+    if (msg) { msg.className = 'up-msg bad'; msg.textContent = '请先粘贴完整回调 URL'; }
+    return;
+  }
+  if (msg) { msg.className = 'up-msg'; msg.textContent = '正在完成登录并校验 google-ai-ultra 授权状态...'; }
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/oauth/submit', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify({ id: accId, code }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (msg) { msg.className = 'up-msg ok'; msg.textContent = 'Google AI Ultra 授权成功并已激活。可继续点击“继续新增下一号”批量录入。'; }
+    const addNext = document.getElementById('piu-oa-add-next');
+    if (addNext) addNext.hidden = false;
+    applyPiUltraSnapshot(d.snapshot, false);
+    if (state.channel === 'piultra') load(false, false);
+    showAccToast('Pi Ultra 账号 ' + accId + ' 授权成功');
+  } catch (e) {
+    if (msg) { msg.className = 'up-msg bad'; msg.textContent = '提交回调失败: ' + e.message; }
+  }
+}
+function syncPiUltraMainPoolBar() {
+  if (state.channel !== 'piultra') return;
+  domCache.delete('pool-ctrl-bar');
+  const cur = state.piuData || accState.piUltra;
+  if (!cur || state.quotaCollapsed) return;
+  if (resolveSelectedPiUltraAccount(cur)) return;
+  const ctrlBar = document.getElementById('pool-ctrl-bar');
+  if (ctrlBar && !ctrlBar.hidden) {
+    if (setHTML('pool-ctrl-bar', buildPiUltraPoolBarHTML(cur, 'dash'))) {
+      hydrateIcons(ctrlBar);
+    }
+  }
+}
+async function updatePiUltraRouting(patch, opts = {}) {
+  if (accState.piuRoutingSaving) return false;
+  accState.piuRoutingSaving = true;
+  domCache.delete('acc-piu-pool-bar');
+  renderPiUltraPoolBar(false);
+  syncPiUltraMainPoolBar();
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/routing', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify(patch || {}),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    if (d.snapshot) applyPiUltraSnapshot(d.snapshot, false);
+    else await loadPiUltra();
+    if (state.channel === 'piultra') load(false, false);
+    const stratTxt = piuStrategyLabelOf((d.routing && d.routing.strategy) || (patch && patch.strategy) || '');
+    showAccToast(opts.toastText || ('Pi Ultra 路由已更新: ' + stratTxt));
+    return true;
+  } catch (e) {
+    showAccToast('Pi Ultra 路由更新失败: ' + e.message, true);
+    domCache.delete('acc-piu-pool-bar');
+    renderPiUltraPoolBar(false);
+    syncPiUltraMainPoolBar();
+    return false;
+  } finally {
+    accState.piuRoutingSaving = false;
+    domCache.delete('acc-piu-pool-bar');
+    renderPiUltraPoolBar(false);
+    syncPiUltraMainPoolBar();
+  }
+}
+function handlePiUltraStrategyChange(nextStrat) {
+  const routing = (accState.piUltra && accState.piUltra.routing) || {};
+  const accounts = (accState.piUltra && Array.isArray(accState.piUltra.accounts)) ? accState.piUltra.accounts : [];
+  if (nextStrat === 'manual-active') {
+    let pickId = routing.activeAccountId || '';
+    if (!pickId) {
+      const firstReadyPrim = accounts.find(a => piuIsReadyAccount(a) && piuRoleOf(a) === 'primary');
+      const firstReady = accounts.find(a => piuIsReadyAccount(a));
+      const firstEnabled = accounts.find(a => piuSchedStateOf(a) !== 'disabled');
+      pickId = (firstReadyPrim || firstReady || firstEnabled || {}).id || '';
+    }
+    updatePiUltraRouting({ strategy: 'manual-active', activeAccountId: pickId });
+  } else {
+    accState.piuLastPoolStrategy = nextStrat;
+    updatePiUltraRouting({ strategy: nextStrat, activeAccountId: '' });
+  }
+}
+function handlePiUltraActiveChange(nextActiveId) {
+  const routing = (accState.piUltra && accState.piUltra.routing) || {};
+  if (nextActiveId) {
+    runPiUltraAction(nextActiveId, 'set_active', { switchStrategy: true });
+    return;
+  }
+  const curStrat = routing.strategy || 'round-robin';
+  const fallbackStrat = (accState.piuLastPoolStrategy && accState.piuLastPoolStrategy !== 'manual-active')
+    ? accState.piuLastPoolStrategy
+    : 'round-robin';
+  updatePiUltraRouting(
+    curStrat === 'manual-active'
+      ? { strategy: fallbackStrat, activeAccountId: '' }
+      : { activeAccountId: '' },
+    { toastText: '已切换为自动调度' }
+  );
+}
+function handlePiUltraToggle(cb) {
+  const key = cb && cb.dataset ? cb.dataset.piuToggle : '';
+  if (!key) return;
+  if (cb && typeof cb.blur === 'function') cb.blur();
+  const labels = {
+    stickySession: '会话粘性',
+    priorityTiering: '主力优先',
+    failoverOn429: '429 自动切号',
+  };
+  const nextVal = !!cb.checked;
+  const patch = {};
+  patch[key] = nextVal;
+  updatePiUltraRouting(patch, {
+    toastText: (nextVal ? '已开启 ' : '已关闭 ') + (labels[key] || key),
+  });
+}
+async function runPiUltraAction(accountId, action, extra = {}) {
+  if (action === 'disable') {
+    const accounts = (accState.piUltra && Array.isArray(accState.piUltra.accounts)) ? accState.piUltra.accounts : [];
+    const acc = accounts.find(a => a && a.id === accountId);
+    const lbl = acc ? ((acc.label || acc.id) + ' (' + acc.id + ')') : accountId;
+    const inflight = Number((acc && acc.inflight) || 0);
+    const warnMsg = inflight > 0
+      ? '账号 ' + lbl + ' 当前仍有 ' + inflight + ' 个在途请求, 禁用将停止新调度并回收进程 (建议先平滑排空)。确认禁用?'
+      : '确认禁用 Pi Ultra 账号 ' + lbl + '?';
+    if (!window.confirm(warnMsg)) return;
+  }
+  const isPoolAct = action === 'rotate_next' || action === 'drain_and_rotate' || action === 'clear_all_cooldown' || action === 'check_all' || (action === 'sync_quota' && !accountId);
+  if (isPoolAct) {
+    accState.piuPoolBusy = action;
+    domCache.delete('acc-piu-pool-bar');
+    renderPiUltraPoolBar(false);
+    syncPiUltraMainPoolBar();
+    if (action === 'check_all') showAccToast('正在批量校验全部 Pi Ultra 账号授权状态...');
+    if (action === 'sync_quota') showAccToast('正在刷新全部就绪账号的官方月度剩余额度...');
+  }
+  try {
+    const body = Object.assign({ action }, extra || {});
+    if (accountId) body.accountId = accountId;
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/action', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify(body),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || (!d.ok && action !== 'sync_quota')) throw new Error(d.error || ('HTTP ' + r.status));
+    if (d.snapshot) applyPiUltraSnapshot(d.snapshot, false);
+    else await loadPiUltra();
+    if (state.channel === 'piultra') load(false, false);
+    if (action === 'sync_quota') {
+      if (accountId) {
+        const q = d.quota || {};
+        if (d.ok && q.remainingPercentage != null) {
+          showAccToast(accountId + ' 官方月度剩余: ' + Number(q.remainingPercentage).toFixed(1) + '%');
+        } else {
+          showAccToast(accountId + ' 额度刷新异常: ' + (d.error || q.error || '暂不可用'), true);
+        }
+      } else {
+        const cnt = d.results && typeof d.results === 'object' ? Object.keys(d.results).length : 0;
+        showAccToast('Pi Ultra 官方月度额度已刷新' + (cnt > 0 ? (' (' + fmt(cnt) + ' 个账号)') : ''));
+      }
+    } else if (action === 'set_active') {
+      showAccToast('已设当前主力号: ' + (d.activeAccountId || accountId));
+    } else if (action === 'rotate_next') {
+      showAccToast('已轮切主力号至: ' + (d.activeAccountId || '下一号'));
+    } else if (action === 'drain_and_rotate') {
+      showAccToast('已切至主力号: ' + (d.activeAccountId || '下一号') + (d.drainedAccountId ? (' (原 ' + d.drainedAccountId + ' 已排空)') : ''));
+    } else if (action === 'drain') {
+      showAccToast('账号 ' + accountId + ' 已进入平滑排空');
+    } else if (action === 'enable') {
+      showAccToast('账号 ' + accountId + ' 已恢复活跃接单');
+    } else if (action === 'disable') {
+      showAccToast('账号 ' + accountId + ' 已禁用');
+    } else if (action === 'clear_cooldown') {
+      showAccToast('已解除 ' + accountId + ' 的冷却/熔断状态');
+    } else if (action === 'clear_all_cooldown') {
+      showAccToast('已清除全部冷却/熔断状态' + (d.clearedCount != null ? (' (' + fmt(d.clearedCount) + ' 个)') : ''));
+    } else if (action === 'check_all') {
+      const cnt = Array.isArray(d.results) ? d.results.length : (d.results && typeof d.results === 'object' ? Object.keys(d.results).length : 0);
+      showAccToast('全部账号校验完成' + (cnt > 0 ? (' (' + fmt(cnt) + ' 个)') : ''));
+    } else {
+      showAccToast('操作已完成: ' + action);
+    }
+  } catch (e) {
+    showAccToast('操作失败: ' + e.message, true);
+  } finally {
+    if (isPoolAct) {
+      accState.piuPoolBusy = false;
+      domCache.delete('acc-piu-pool-bar');
+      renderPiUltraPoolBar(false);
+      syncPiUltraMainPoolBar();
+    }
+  }
+}
+async function probePiUltraIp(accId) {
+  if (!accId || accState.piuProbePending[accId]) return;
+  accState.piuProbePending[accId] = true;
+  renderPiUltraList(false);
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/probe-ip', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+      body: JSON.stringify({ accountId: accId }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    accState.piuProbeMap[accId] = d;
+    if (accState.piUltra && Array.isArray(accState.piUltra.accounts)) {
+      const found = accState.piUltra.accounts.find(a => a && a.id === accId);
+      if (found) found.lastProbe = d;
+    }
+    if (d.ok) {
+      const geo = [d.country, d.region || d.city].filter(Boolean).join('/');
+      showAccToast(accId + ' 实测出口: ' + [d.ip, geo, d.latencyMs ? (d.latencyMs + 'ms') : ''].filter(Boolean).join(' · '));
+    } else {
+      showAccToast(accId + ' 探测失败: ' + (d.error || '网络异常'), true);
+    }
+  } catch (e) {
+    accState.piuProbeMap[accId] = { ok: false, error: e.message, checkedAt: Math.floor(Date.now() / 1000) };
+    showAccToast(accId + ' 探测失败: ' + e.message, true);
+  } finally {
+    delete accState.piuProbePending[accId];
+    renderPiUltraList(false);
+    if (state.channel === 'piultra') load(false, false);
+  }
+}
+async function checkPiUltraAuth(accId) {
+  if (!accId || accState.piuCheckPending[accId]) return;
+  accState.piuCheckPending[accId] = true;
+  renderPiUltraList(false);
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/accounts/' + encodeURIComponent(accId) + '/check', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    applyPiUltraSnapshot(d.snapshot, false);
+    if (state.channel === 'piultra') load(false, false);
+    showAccToast('Pi Ultra ' + accId + ' 授权状态: ' + (d.status || 'unknown'));
+  } catch (e) {
+    showAccToast('校验失败: ' + e.message, true);
+  } finally {
+    delete accState.piuCheckPending[accId];
+    renderPiUltraList(false);
+  }
+}
+async function clearPiUltraCooldown(accId) {
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/accounts/' + encodeURIComponent(accId) + '/clear-cooldown', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', 'X-Agy-Requested-With': 'dashboard' },
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    applyPiUltraSnapshot(d.snapshot, false);
+    if (state.channel === 'piultra') load(false, false);
+    showAccToast('已解除 ' + accId + ' 的冷却/熔断状态');
+  } catch (e) {
+    showAccToast('解除失败: ' + e.message, true);
+  }
+}
+async function deletePiUltraAccount(accId) {
+  if (!confirm('确认删除 Pi Ultra 账号 ' + accId + '? (仅移出调度列表并停止其子进程)')) return;
+  try {
+    const r = await fetch(apiBaseUrl() + 'api/pi-ultra/accounts/' + encodeURIComponent(accId), {
+      method: 'DELETE', credentials: 'same-origin',
+      headers: { 'X-Agy-Requested-With': 'dashboard' },
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    delete accState.piuProbeMap[accId];
+    delete accState.piuProbePending[accId];
+    delete accState.piuCheckPending[accId];
+    if (state.piuInst === accId) {
+      state.piuInst = 'ALL';
+      try { localStorage.setItem('acp.piuInst', 'ALL'); } catch (_) {}
+    }
+    applyPiUltraSnapshot(d.snapshot, false);
+    if (state.channel === 'piultra') load(false, false);
+    showAccToast('已删除 Pi Ultra 账号 ' + accId);
+  } catch (e) {
+    showAccToast('删除失败: ' + e.message, true);
+  }
+}
+
+/* ---------- Pi Ultra Main Dashboard View (AGY / Pi Ultra Channel Switcher) ---------- */
+let piuMainChromeActive = false;
+const PIU_SHARED_DOM_CACHE_KEYS = [
+  'inst-seg', 'sys-banners', 'pool-ctrl-bar', 'quota-multi', 'quota-mini-bar', 'quota-mon-pills',
+  'pool-gem', 'pool-3p', 'b-gem', 'f-gem', 'a-gem', 'b-tp', 'f-tp', 'a-tp',
+  'lanes', 'usage', 'sessions', 'log-head', 'log-body', 'cli-sel', 'sess-sel'
+];
+function restoreAgyMainChrome() {
+  if (!piuMainChromeActive) return;
+  piuMainChromeActive = false;
+  const qTitle = document.getElementById('quota-mod-title');
+  if (qTitle) qTitle.textContent = '官方额度池';
+  const tabSeg = document.getElementById('tab-seg');
+  if (tabSeg) tabSeg.hidden = false;
+  const famSeg = document.getElementById('fam-seg');
+  if (famSeg) famSeg.hidden = false;
+  const piuModSeg = document.getElementById('piu-model-seg');
+  if (piuModSeg) piuModSeg.hidden = true;
+  const canaryBtn = document.getElementById('flt-canary-btn');
+  if (canaryBtn) canaryBtn.hidden = false;
+  const issueBtn = document.getElementById('flt-issue-btn');
+  if (issueBtn) issueBtn.textContent = '异常';
+  const piuJumpWrap = document.getElementById('piu-inst-jump-wrap');
+  if (piuJumpWrap) piuJumpWrap.hidden = true;
+  const topMode = document.getElementById('top-agent-mode');
+  if (topMode) topMode.hidden = false;
+  const syncBtn = document.getElementById('sync-btn');
+  if (syncBtn) syncBtn.title = '立即强制刷新官方额度';
+  PIU_SHARED_DOM_CACHE_KEYS.forEach(k => domCache.delete(k));
+  lastLogRenderSig = '';
+  buildPools();
+}
+function applyPiUltraMainChrome() {
+  if (!piuMainChromeActive) {
+    piuMainChromeActive = true;
+    PIU_SHARED_DOM_CACHE_KEYS.forEach(k => domCache.delete(k));
+    lastLogRenderSig = '';
+  }
+  const qTitle = document.getElementById('quota-mod-title');
+  if (qTitle) qTitle.textContent = '月度额度池';
+  const tabSeg = document.getElementById('tab-seg');
+  if (tabSeg) tabSeg.hidden = true;
+  const famSeg = document.getElementById('fam-seg');
+  if (famSeg) famSeg.hidden = true;
+  const piuModSeg = document.getElementById('piu-model-seg');
+  if (piuModSeg) piuModSeg.hidden = false;
+  const canaryBtn = document.getElementById('flt-canary-btn');
+  if (canaryBtn) canaryBtn.hidden = true;
+  const topMode = document.getElementById('top-agent-mode');
+  if (topMode) topMode.hidden = true;
+  const syncBtn = document.getElementById('sync-btn');
+  if (syncBtn) syncBtn.title = '立即刷新 Pi Ultra 全部就绪账号的 Google 官方月度剩余额度';
+}
+function setChannelView(nextChan) {
+  const ch = nextChan === 'piultra' ? 'piultra' : 'agy';
+  if (state.channel === ch) return;
+  closeAtelierSelectMenu(false);
+  state.channel = ch;
+  try { localStorage.setItem('acp.channel', ch); } catch (_) {}
+  updateChannelSwitcher(accState.piUltra || state.piuData || (state.data && state.data.piUltra));
+  if (ch === 'piultra') {
+    applyPiUltraMainChrome();
+    if (state.piuData) renderPiUltraMainDashboard(state.piuData, false);
+    load(false, false);
+  } else {
+    restoreAgyMainChrome();
+    if (state.data) render(state.data, false);
+    load(false, false);
+  }
+}
+function setPiUltraInstView(accId) {
+  closeAtelierSelectMenu(false);
+  state.piuInst = accId || 'ALL';
+  state.piuLimit = 30;
+  try { localStorage.setItem('acp.piuInst', state.piuInst); } catch (_) {}
+  if (state.piuData) renderPiUltraMainDashboard(state.piuData, false);
+}
+function resolveSelectedPiUltraAccount(d) {
+  const accounts = Array.isArray(d && d.accounts) ? d.accounts : [];
+  if (state.piuInst === 'ALL') return null;
+  const found = accounts.find(a => a && a.id === state.piuInst);
+  if (!found) {
+    state.piuInst = 'ALL';
+    try { localStorage.setItem('acp.piuInst', 'ALL'); } catch (_) {}
+    return null;
+  }
+  return found;
+}
+function piuAccountDotClass(a) {
+  if (!a) return 'warn';
+  const sched = piuSchedStateOf(a);
+  const isCooling = Number(a.cooldownLeftSec || 0) > 0;
+  const q = a.lastQuota;
+  const rem = (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale')) ? Number(q.remainingPercentage) : null;
+  if (sched === 'disabled' || a.tripped || a.authStatus === 'invalid' || (rem !== null && rem <= 0.05)) return 'bad';
+  if (a.authStatus !== 'ready' || sched === 'draining' || isCooling || (rem !== null && rem < 20) || (q && q.status === 'error')) return 'warn';
+  return '';
+}
+function piuQuotaColor(pct) {
+  if (pct <= 0.05 || pct < 15) return 'var(--bad)';
+  if (pct < 35) return 'var(--warn)';
+  return 'var(--gem)';
+}
+function piuModelShortName(id) {
+  const s = String(id || '').replace(/^pi-ultra\//i, '').toLowerCase();
+  if (s === 'gemini-4-neon') return 'Gemini 4 Neon';
+  if (s === 'gemini-4-carbon') return 'Gemini 4 Carbon';
+  if (s === 'gemini-4-hydrogen') return 'Gemini 4 Hydrogen';
+  if (s === 'gemini-3.5-flash-lite') return '3.5 Flash-Lite';
+  return id || '--';
+}
+function renderPiUltraMainTop(d, selAcc) {
+  document.getElementById('sync-time').textContent = hhmm(d.now);
+  const workers = Array.isArray(d.liveWorkersList) ? d.liveWorkersList : [];
+  const visWorkers = selAcc ? workers.filter(w => w && w.accountId === selAcc.id) : workers;
+  document.getElementById('live-dot').className = 'dot' + (visWorkers.length ? '' : ' off');
+  document.getElementById('live-txt').textContent = visWorkers.length ? (visWorkers.length + ' 驻留') : '待命';
+
+  const defTag = document.getElementById('def-model-tag');
+  if (defTag) {
+    defTag.classList.remove('warn');
+    defTag.textContent = d.piVersion ? ('pi ' + d.piVersion) : 'Pi Ultra';
+    defTag.title = 'Pi Ultra';
+  }
+
+  const accounts = Array.isArray(d.accounts) ? d.accounts : [];
+  const instBar = document.getElementById('inst-bar');
+  const instSeg = document.getElementById('inst-seg');
+  const jumpWrap = document.getElementById('piu-inst-jump-wrap');
+  const jumpSel = document.getElementById('piu-inst-jump');
+  if (instSeg) {
+    if (accounts.length <= 1) {
+      if (instBar) instBar.hidden = true;
+      instSeg.hidden = true;
+      if (jumpWrap) jumpWrap.hidden = true;
+    } else {
+      if (instBar) instBar.hidden = false;
+      instSeg.hidden = false;
+      const useJump = accounts.length >= 6;
+      let tabAccounts = accounts;
+      if (useJump) {
+        const picked = [];
+        const seen = new Set();
+        const pushAcc = (a) => { if (a && !seen.has(a.id) && picked.length < 5) { seen.add(a.id); picked.push(a); } };
+        if (selAcc) pushAcc(selAcc);
+        accounts.filter(a => a && a.isActiveTarget).forEach(pushAcc);
+        accounts.forEach(pushAcc);
+        tabAccounts = picked;
+      }
+      const btns = [
+        '<button type="button" role="tab" aria-selected="' + (state.piuInst === 'ALL' ? 'true' : 'false') + '" data-inst="ALL" class="' + (state.piuInst === 'ALL' ? 'on' : '') + '">全部 (' + accounts.length + ')</button>'
+      ];
+      for (const a of tabAccounts) {
+        const dotCls = piuAccountDotClass(a);
+        const onCls = state.piuInst === a.id ? 'on' : '';
+        const q = a.lastQuota;
+        const pctTag = (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale'))
+          ? '<span class="piu-inst-pct">' + (Number(q.remainingPercentage) >= 99.95 ? '100%' : Number(q.remainingPercentage).toFixed(0) + '%') + '</span>'
+          : '';
+        btns.push('<button type="button" role="tab" aria-selected="' + (onCls ? 'true' : 'false') + '" data-inst="' + esc(a.id) + '" class="' + onCls + '" title="' + esc(a.label || a.id) + '"><span class="inst-dot ' + dotCls + '"></span>' + esc(a.label || a.id) + pctTag + '</button>');
+      }
+      setHTML('inst-seg', btns.join(''));
+      if (jumpWrap && jumpSel) {
+        jumpWrap.hidden = !useJump;
+        if (useJump) {
+          const opts = ['<option value="ALL"' + (state.piuInst === 'ALL' ? ' selected' : '') + '>全部账号 (' + accounts.length + ')</option>'];
+          for (const a of accounts) {
+            const q = a.lastQuota;
+            const pct = (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale'))
+              ? (' · ' + (Number(q.remainingPercentage) >= 99.95 ? '100%' : Number(q.remainingPercentage).toFixed(0) + '%'))
+              : (a.authStatus !== 'ready' ? ' · 未登录' : '');
+            opts.push('<option value="' + esc(a.id) + '"' + (state.piuInst === a.id ? ' selected' : '') + '>' + esc((a.label || a.id) + pct) + '</option>');
+          }
+          const optHtml = opts.join('');
+          if (jumpSel._lastOptHtml !== optHtml) {
+            jumpSel.innerHTML = optHtml;
+            jumpSel._lastOptHtml = optHtml;
+          }
+          if (jumpSel.value !== state.piuInst) jumpSel.value = state.piuInst;
+          syncAtelierSelect(jumpSel);
+        }
+      }
+    }
+  }
+}
+function renderPiUltraMainBanners(d, selAcc) {
+  const accounts = Array.isArray(d.accounts) ? d.accounts : [];
+  const scopeAccs = selAcc ? [selAcc] : accounts.filter(a => a && piuSchedStateOf(a) !== 'disabled');
+  const out = [];
+
+  const badAuth = scopeAccs.filter(a => a && (a.tripped || a.authStatus === 'invalid'));
+  if (badAuth.length) {
+    const names = badAuth.map(a => a.label || a.id).join(', ');
+    out.push(
+      '<div class="alert-strip bad"><div class="lhs">' + svg('triangle-alert') +
+      '<span><b>授权失效或熔断 (' + badAuth.length + ')</b> · ' + esc(names) + '</span></div>' +
+      '<button type="button" class="mini-link" data-piu-oauth="' + esc(badAuth[0].id) + '">' + svg('external-link') + '<span>重新登录</span></button></div>'
+    );
+  }
+  const exhausted = scopeAccs.filter(a => a && a.authStatus === 'ready' && a.lastQuota && a.lastQuota.remainingPercentage != null && Number(a.lastQuota.remainingPercentage) <= 0.05);
+  if (exhausted.length) {
+    const names = exhausted.map(a => a.label || a.id).join(', ');
+    out.push(
+      '<div class="alert-strip canary"><div class="lhs">' + svg('gauge') +
+      '<span><b>月度额度耗尽 (' + exhausted.length + ')</b> · ' + esc(names) + '</span></div>' +
+      '<button type="button" class="mini-link" data-piu-sync-all="1">' + svg('refresh-cw') + '<span>刷新额度</span></button></div>'
+    );
+  }
+  const expiring = scopeAccs.filter(a => a && a.authStatus === 'ready' && Number(a.expiresInSec || 0) > 0 && Number(a.expiresInSec) < 86400);
+  if (expiring.length) {
+    const names = expiring.map(a => (a.label || a.id) + ' (' + fmtPiuRemain(a.expiresInSec) + ')').join(', ');
+    out.push(
+      '<div class="alert-strip canary"><div class="lhs">' + svg('clock') +
+      '<span><b>授权即将到期</b> · ' + esc(names) + '</span></div>' +
+      '<button type="button" class="mini-link" data-piu-oauth="' + esc(expiring[0].id) + '">' + svg('external-link') + '<span>去续登</span></button></div>'
+    );
+  }
+
+  if (setHTML('sys-banners', out.join(''))) {
+    hydrateIcons(document.getElementById('sys-banners'));
+  }
+}
+function renderPiUltraMainHero(d, selAcc) {
+  const wins = (selAcc && selAcc.windows) ? selAcc.windows : (d.windows || {});
+  const w = wins[state.win] || {};
+  const visOut = Math.max(0, (w.outTok || 0) - (w.thTok || 0));
+  const totTok = (w.alignedCr || 0) + (w.alignedIn || 0) + (w.outTok || 0);
+
+  document.getElementById('hero-heading').textContent = (selAcc ? ((selAcc.label || selAcc.id) + ' · ') : 'Pi Ultra · ') + WIN_LABEL[state.win] + '吞吐';
+  document.getElementById('hero-tokens').textContent = unit(totTok);
+  document.getElementById('hero-steps').textContent = fmt(w.stepsCount || 0);
+  document.getElementById('hero-cost').textContent = usd(w.costUsd || 0);
+  document.getElementById('hero-saved').textContent = '+' + usd(w.savedUsd || 0);
+
+  setNum('st-hit', w.alignedHitRate || 0, v => v.toFixed(1), '%');
+  document.getElementById('st-hit-s').textContent = (w.steadySteps || 0) > 0
+    ? ('稳态 ' + Number(w.steadyHitRate || 0).toFixed(1) + '% · ' + fmt(w.steadySteps) + '/' + fmt(w.stepsCount || 0) + ' 步')
+    : ('命中 0 / ' + fmt(w.stepsCount || 0) + ' 步');
+
+  const t = w.avgTtftMs || 0;
+  const ttftUnit = t >= 1000 ? '秒' : '毫秒';
+  setNum('st-ttft', t >= 1000 ? t / 1000 : t, v => t >= 1000 ? v.toFixed(1) : String(Math.round(v)), ttftUnit);
+  document.getElementById('st-ttft-u').textContent = ttftUnit;
+  const spd = w.avgDecodeTps || w.avgTps || 0;
+  const ttftSub = document.getElementById('st-ttft-s');
+  ttftSub.textContent = (w.avgDecodeTps ? '流式生成 ' : '平均输出 ') + spd + ' tok/s';
+  ttftSub.title = 'Pi Ultra 输出生成速率';
+
+  const workers = Array.isArray(d.liveWorkersList) ? d.liveWorkersList : [];
+  const visWorkers = selAcc ? workers.filter(s => s && s.accountId === selAcc.id) : workers;
+  const busyCnt = visWorkers.filter(s => s.status === 'BUSY').length;
+  const parkedCnt = visWorkers.filter(s => s.status === 'PARKED').length;
+  const cap = Number(d.maxLiveWorkers || 8);
+  document.getElementById('st-sess').textContent = String(visWorkers.length);
+  document.getElementById('st-sess-cap').textContent = '/ ' + cap;
+  document.getElementById('st-sess-s').textContent = (busyCnt || parkedCnt)
+    ? (busyCnt + ' 推理中 · ' + parkedCnt + ' 等待工具')
+    : (visWorkers.length ? '全部空闲' : '暂无驻留进程');
+
+  const parts = [
+    ['命中缓存', w.alignedCr || 0, 'var(--c-cache)'],
+    ['新增输入', w.alignedIn || 0, 'var(--gem)'],
+    ['可见输出', visOut, 'var(--cla)'],
+    ['思考输出', w.thTok || 0, 'var(--c-think)'],
+  ];
+  const tot = parts.reduce((a, p) => a + p[1], 0);
+  const bar = document.getElementById('river-bar');
+  if (!bar.children.length) {
+    bar.innerHTML = parts.map(p => '<i style="background:' + p[2] + ';width:0"></i>').join('');
+  }
+  [...bar.children].forEach((el, i) => {
+    const val = parts[i][1];
+    const pct = tot > 0 ? (val / tot * 100) : 0;
+    el.style.width = pct > 0 ? Math.max(pct, 0.35).toFixed(3) + '%' : '0%';
+    el.style.display = val > 0 || tot === 0 ? 'block' : 'none';
+    el.title = parts[i][0] + ': ' + fmt(val) + ' Token (' + pct.toFixed(2) + '%)';
+  });
+  setHTML('river-legend', parts.map(p => {
+    const pct = tot > 0 ? (p[1] / tot * 100) : 0;
+    const pctTxt = pct >= 0.1 ? pct.toFixed(1) + '%' : (p[1] > 0 ? '<0.1%' : '0%');
+    return '<span><i style="background:' + p[2] + '"></i>' + p[0] + ' <b>' + unit(p[1]) + '</b> <em>' + pctTxt + '</em></span>';
+  }).join(''));
+}
+function renderPiUltraQuotaMiniBar(d, selAcc) {
+  const mini = document.getElementById('quota-mini-bar');
+  if (!mini || !state.quotaCollapsed) return;
+  const accounts = selAcc ? [selAcc] : (Array.isArray(d.accounts) ? d.accounts : []);
+  const chips = accounts.map(a => {
+    const dotCls = piuAccountDotClass(a);
+    const q = a.lastQuota;
+    let pctTxt = '--';
+    let pctClr = 'var(--ink-3)';
+    if (piuSchedStateOf(a) === 'disabled') pctTxt = '禁用';
+    else if (a.authStatus !== 'ready') pctTxt = '未登录';
+    else if (a.quotaRefreshing) pctTxt = '同步中';
+    else if (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale')) {
+      const rem = Number(q.remainingPercentage);
+      pctTxt = rem >= 99.95 ? '100%' : rem.toFixed(0) + '%';
+      pctClr = piuQuotaColor(rem);
+    }
+    return '<button type="button" class="qmini-chip" data-jump-inst="' + esc(a.id) + '" title="' + esc((a.label || a.id) + ' · 点击查看该账号详情') + '">' +
+      '<span class="inst-dot ' + dotCls + '"></span>' +
+      '<span class="qm-name">' + esc(a.label || a.id) + '</span>' +
+      '<span class="qm-pct" style="color:' + pctClr + '">' + esc(pctTxt) + '</span>' +
+      '</button>';
+  }).join('');
+  setHTML('quota-mini-bar', chips || '<span class="m-note">暂无 Pi Ultra 账号</span>');
+}
+function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
+  const accounts = Array.isArray(d.accounts) ? d.accounts : [];
+  const qs = d.quotaSummary || {};
+  setHTML('quota-mon-pills', '');
+  const noteEl = document.getElementById('quota-note');
+  if (noteEl) {
+    const parts = [];
+    if (d.quotaRefreshing) parts.push('同步中...');
+    else if (qs.knownCount > 0 && qs.avgRemainingPct != null) {
+      const eligCnt = qs.eligibleCount != null ? qs.eligibleCount : (d.readyCount || 0);
+      parts.push('均余 ' + Number(qs.avgRemainingPct).toFixed(1) + '%');
+      if (accounts.length > 1) parts.push(fmt(qs.knownCount) + '/' + fmt(eligCnt) + ' 账号');
+    } else {
+      parts.push('月度共享池');
+    }
+    noteEl.textContent = parts.join(' · ');
+  }
+
+  if (state.quotaCollapsed) {
+    renderPiUltraQuotaMiniBar(d, selAcc);
+    return;
+  }
+
+  const single = document.getElementById('quota-single');
+  const wrap = document.getElementById('quota-multi');
+  const ctrlBar = document.getElementById('pool-ctrl-bar');
+  if (!single || !wrap) return;
+
+  const singleAcc = selAcc || (accounts.length === 1 ? accounts[0] : null);
+  if (singleAcc) {
+    single.hidden = false;
+    wrap.hidden = true;
+    if (ctrlBar) ctrlBar.hidden = true;
+
+    const q = singleAcc.lastQuota || {};
+    const hasPct = q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale');
+    const rem = hasPct ? Number(q.remainingPercentage) : null;
+    const used = hasPct ? Number(q.usedPercentage != null ? q.usedPercentage : (100 - rem)) : null;
+    const barClr = rem != null ? piuQuotaColor(rem) : 'var(--line-2)';
+    const statusBadge = singleAcc.quotaRefreshing
+      ? '<span class="pool-badge warn">同步中</span>'
+      : (singleAcc.authStatus !== 'ready'
+        ? '<span class="pool-badge warn">未登录</span>'
+        : (q.status === 'known'
+          ? '<span class="pool-badge ok">实时</span>'
+          : (q.status === 'stale'
+            ? '<span class="pool-badge warn">缓存</span>'
+            : (q.status === 'error'
+              ? '<span class="pool-badge bad">异常</span>'
+              : '<span class="pool-badge">待同步</span>'))));
+    const resetTxt = q.resetTime ? left(q.resetTime) : '重置时间待更新';
+    const checkedTxt = q.fetchedAt ? ('更新 ' + hhmm(new Date(q.fetchedAt * 1000).toISOString())) : '--';
+
+    const leftHTML =
+      '<div class="pool-head">' +
+      '<div class="pool-name"><span class="swatch" style="background:var(--gem)"></span><span>' + esc(singleAcc.label || singleAcc.id) + '</span>' + statusBadge + '</div>' +
+      '<div class="pool-meta"><span class="pool-models">月度共享池</span></div>' +
+      '</div>' +
+      '<div class="piu-single-card" style="margin-top:14px">' +
+      '<div class="piu-single-big">' +
+      '<div class="piu-single-pct" style="color:' + (rem != null ? barClr : 'var(--ink-3)') + '">' + (rem != null ? (rem >= 99.95 ? '100%' : rem.toFixed(1) + '%') : '--') + '</div>' +
+      '<span class="m-note">' + (used != null ? ('已用 ' + used.toFixed(1) + '%') : (singleAcc.authStatus === 'ready' ? '待拉取' : '未登录')) + '</span>' +
+      '</div>' +
+      '<div class="piu-single-bar"><i style="width:' + (rem != null ? Math.max(0, Math.min(100, rem)).toFixed(1) : '0') + '%;background:' + barClr + '"></i></div>' +
+      '<div class="piu-single-meta"><span>' + esc(resetTxt) + '</span><span class="mono">' + esc(checkedTxt) + '</span></div>' +
+      (q.error ? '<div class="pool-alert warn">' + svg('triangle-alert') + '<span>' + esc(q.error) + '</span></div>' : '') +
+      '<div class="inst-qacts" style="margin-top:4px">' +
+      '<button type="button" class="btn-sm solid' + (singleAcc.quotaRefreshing ? ' spin' : '') + '" data-piu-act="sync_quota" data-piu-id="' + esc(singleAcc.id) + '"' + (singleAcc.authStatus === 'ready' ? '' : ' disabled') + '>' + svg('refresh-cw') + '<span>刷新额度</span></button>' +
+      '<button type="button" class="btn-sm" data-piu-probe="' + esc(singleAcc.id) + '">' + svg('radar') + '<span>探测 IP</span></button>' +
+      '<button type="button" class="btn-sm" data-piu-oauth="' + esc(singleAcc.id) + '">' + svg('external-link') + '<span>OAuth 登录</span></button>' +
+      '<button type="button" class="btn-sm" data-piu-edit="' + esc(singleAcc.id) + '">' + svg('sliders-horizontal') + '<span>编辑</span></button>' +
+      '<button type="button" class="btn-sm" data-open-piu-modal="1">' + svg('waypoints') + '<span>多账号</span></button>' +
+      '</div></div>';
+
+    const shares = Array.isArray(q.modelUsages) ? q.modelUsages : [];
+    const sharesHTML = shares.length
+      ? '<div class="piu-share-list">' + shares.map(sh => {
+          const pct = Math.max(0, Math.min(100, Number(sh.usedPercentage || 0)));
+          return '<div class="piu-share-bar-row"><span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + esc(sh.modelId) + '">' + esc(piuModelShortName(sh.modelId)) + '</span>' +
+            '<div class="inst-qbar"><i style="width:' + pct.toFixed(1) + '%;background:var(--accent)"></i></div>' +
+            '<span class="mono" style="text-align:right;font-weight:600">' + pct.toFixed(1) + '%</span></div>';
+        }).join('') + '</div>'
+      : '<div class="m-note" style="margin-top:8px">暂无消耗分布</div>';
+    const proxyLine = piuProxyDisplayText(singleAcc);
+    const probeHtml = formatPiUltraProbeLine(accState.piuProbeMap[singleAcc.id] || singleAcc.lastProbe || null);
+    const expSec = Number(singleAcc.expiresInSec || 0);
+    const rightHTML =
+      '<div class="pool-head">' +
+      '<div class="pool-name"><span class="swatch" style="background:var(--accent)"></span><span>已用占比与账号状态</span></div>' +
+      '<div class="pool-meta"><span class="pool-models"><code>' + esc(singleAcc.id) + '</code></span></div>' +
+      '</div>' +
+      sharesHTML +
+      '<div class="acc-kv" style="margin-top:12px">' +
+      '<div class="acc-kv-row"><b>出口代理</b><span class="piu-probe-line"><span>' + esc(proxyLine) + '</span>' + probeHtml + '</span></div>' +
+      '<div class="acc-kv-row"><b>授权余期</b><span>' + (expSec > 0 ? esc(fmtPiuRemain(expSec)) : (singleAcc.authStatus === 'ready' ? '已授权' : '未登录')) + '</span></div>' +
+      '<div class="acc-kv-row"><b>调度参数</b><span class="mono">' + esc((piuRoleOf(singleAcc) === 'standby' ? '备用' : '主力') + ' · P' + (singleAcc.priority || 100) + ' · W' + (singleAcc.weight || 1) + ' · 并发 ' + (singleAcc.inflight || 0) + '/' + (singleAcc.maxConcurrency > 0 ? singleAcc.maxConcurrency : '不限')) + '</span></div>' +
+      '</div>';
+
+    const gemEl = document.getElementById('pool-gem');
+    const tpEl = document.getElementById('pool-3p');
+    if (setHTML('pool-gem', leftHTML)) hydrateIcons(gemEl);
+    if (setHTML('pool-3p', rightHTML)) hydrateIcons(tpEl);
+    return;
+  }
+
+  single.hidden = true;
+  wrap.hidden = false;
+  if (ctrlBar) {
+    ctrlBar.hidden = false;
+    const openSel = fromPoll && uiSelMenuState && uiSelMenuState.select && ctrlBar.contains(uiSelMenuState.select);
+    const ae = document.activeElement;
+    const editing = fromPoll && ae && (ae.tagName === 'SELECT' || (ae.tagName === 'INPUT' && ae.type !== 'checkbox')) && ctrlBar.contains(ae);
+    if (!openSel && !editing) {
+      if (setHTML('pool-ctrl-bar', buildPiUltraPoolBarHTML(d, 'dash'))) {
+        hydrateIcons(ctrlBar);
+      }
+    }
+  }
+
+  if (!accounts.length) {
+    const emptyHtml = '<div class="empty" style="grid-column:1/-1">' + svg('sparkles') + '<span>暂无 Pi Ultra 账号</span><button type="button" class="btn-sm solid" data-open-piu-modal="1">' + svg('plus') + '<span>新增账号</span></button></div>';
+    if (setHTML('quota-multi', emptyHtml, fromPoll)) hydrateIcons(wrap);
+    return;
+  }
+
+  const readyCnt = accounts.filter(a => piuIsReadyAccount(a)).length;
+  const notReadyCnt = accounts.filter(a => piuIsNotReadyAccount(a)).length;
+  const issueCnt = accounts.filter(a => piuIsIssueAccount(a)).length;
+  const showMultiBar = accounts.length >= 5;
+  const curFlt = showMultiBar ? (state.piuAccFilter || 'all') : 'all';
+  let visAccs = accounts.filter(a => {
+    if (!a) return false;
+    if (curFlt === 'ready') return piuIsReadyAccount(a);
+    if (curFlt === 'not_ready') return piuIsNotReadyAccount(a);
+    if (curFlt === 'issue') return piuIsIssueAccount(a);
+    return true;
+  });
+
+  const remValOf = (a) => {
+    const q = a && a.lastQuota;
+    if (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale')) return Number(q.remainingPercentage);
+    return -1;
+  };
+  if (state.piuAccSort === 'rem_desc') {
+    visAccs = visAccs.slice().sort((a, b) => remValOf(b) - remValOf(a));
+  } else if (state.piuAccSort === 'rem_asc') {
+    visAccs = visAccs.slice().sort((a, b) => {
+      const va = remValOf(a), vb = remValOf(b);
+      if (va < 0 && vb < 0) return 0;
+      if (va < 0) return 1;
+      if (vb < 0) return -1;
+      return va - vb;
+    });
+  }
+
+  const effView = state.piuAccView === 'auto' ? (accounts.length >= 5 ? 'table' : 'cards') : state.piuAccView;
+  let toolbarHTML = '';
+  if (showMultiBar) {
+    const sortLbl = state.piuAccSort === 'rem_desc' ? '余量降序' : (state.piuAccSort === 'rem_asc' ? '余量升序' : '默认顺序');
+    toolbarHTML =
+      '<div class="piu-multi-bar">' +
+      '<div class="seg" role="tablist" aria-label="按账号状态筛选">' +
+      '<button type="button" data-piu-dash-flt="all" class="' + (curFlt === 'all' ? 'on' : '') + '">全部 (' + accounts.length + ')</button>' +
+      '<button type="button" data-piu-dash-flt="ready" class="' + (curFlt === 'ready' ? 'on' : '') + '">就绪 (' + readyCnt + ')</button>' +
+      (issueCnt > 0 ? '<button type="button" data-piu-dash-flt="issue" class="' + (curFlt === 'issue' ? 'on' : '') + '">异常/冷却 (' + issueCnt + ')</button>' : '') +
+      (notReadyCnt > 0 ? '<button type="button" data-piu-dash-flt="not_ready" class="' + (curFlt === 'not_ready' ? 'on' : '') + '">未登录 (' + notReadyCnt + ')</button>' : '') +
+      '</div>' +
+      '<div class="piu-multi-acts">' +
+      '<button type="button" class="btn-sm" data-piu-dash-sort="1" title="切换排序方式">' + svg('filter') + '<span>' + sortLbl + '</span></button>' +
+      '<div class="seg" role="tablist" aria-label="多账号视图密度">' +
+      '<button type="button" data-piu-dash-view="table" class="' + (effView === 'table' ? 'on' : '') + '">矩阵</button>' +
+      '<button type="button" data-piu-dash-view="cards" class="' + (effView === 'cards' ? 'on' : '') + '">卡片</button>' +
+      '</div></div></div>';
+  }
+
+  if (!visAccs.length) {
+    const emptyFlt = toolbarHTML + '<div class="empty" style="grid-column:1/-1">' + svg('filter') + '<span>当前筛选下无账号</span><button type="button" class="btn-sm" data-piu-dash-flt="all">查看全部</button></div>';
+    if (setHTML('quota-multi', emptyFlt, fromPoll)) hydrateIcons(wrap);
+    return;
+  }
+
+  if (effView === 'table') {
+    const rowsHTML = visAccs.map(a => {
+      const dotCls = piuAccountDotClass(a);
+      const sched = piuSchedStateOf(a);
+      const role = piuRoleOf(a);
+      const isReady = a.authStatus === 'ready';
+      const isCooling = Number(a.cooldownLeftSec || 0) > 0;
+      const q = a.lastQuota || {};
+      const hasPct = q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale');
+      const rem = hasPct ? Number(q.remainingPercentage) : null;
+      const barClr = rem != null ? piuQuotaColor(rem) : 'var(--line-2)';
+      const badges = [];
+      if (a.isActiveTarget) badges.push('<span class="pool-badge active">主力</span>');
+      if (role === 'standby') badges.push('<span class="pool-badge standby">备</span>');
+      if (sched === 'disabled') badges.push('<span class="pool-badge bad">禁用</span>');
+      else if (sched === 'draining') badges.push('<span class="pool-badge warn">排空</span>');
+      if (a.tripped) badges.push('<span class="pool-badge bad">熔断</span>');
+      else if (isCooling) badges.push('<span class="pool-badge warn">冷 ' + esc(fmtPiuRemain(a.cooldownLeftSec)) + '</span>');
+      else if (a.authStatus === 'invalid') badges.push('<span class="pool-badge bad">失效</span>');
+      else if (!isReady) badges.push('<span class="pool-badge warn">未登录</span>');
+
+      const pctText = !isReady ? '--' : (a.quotaRefreshing ? '同步中' : (rem != null ? (rem >= 99.95 ? '100%' : rem.toFixed(1) + '%') : (q.status === 'error' ? '异常' : '待查')));
+      const rstText = q.resetTime ? leftShort(q.resetTime) : '--';
+      const barWidth = rem != null ? Math.max(0, Math.min(100, rem)).toFixed(1) : '0';
+      const qCell = isReady
+        ? '<div class="piu-tbl-q" title="' + esc(q.error || (rem != null ? ('月度余 ' + rem.toFixed(1) + '%' + (q.resetTime ? (' · 重置 ' + left(q.resetTime)) : '')) : '待刷新')) + '">' +
+          '<div class="inst-qbar"><i style="width:' + barWidth + '%;background:' + barClr + '"></i></div>' +
+          '<b style="color:' + (rem != null ? barClr : 'var(--ink-3)') + '">' + esc(pctText) + '</b>' +
+          '<span>' + esc(rstText) + '</span></div>'
+        : '<span class="dim">待登录</span>';
+
+      const shares = Array.isArray(q.modelUsages) ? q.modelUsages : [];
+      const shareCell = shares.length
+        ? '<div class="piu-tbl-shares">' + shares.slice(0, 2).map(sh =>
+            '<span class="piu-share-chip">' + esc(piuModelShortName(sh.modelId).replace(/^Gemini\s+/, '')) + ' ' + Number(sh.usedPercentage || 0).toFixed(0) + '%</span>'
+          ).join('') + '</div>'
+        : '<span class="dim">--</span>';
+
+      const proxyTxt = piuPresetLabelOf(a.effectiveProxyPreset || a.proxyPreset || '');
+      const probeData = accState.piuProbeMap[a.id] || a.lastProbe || null;
+      const ipTag = (probeData && probeData.ok && probeData.country) ? (' · ' + probeData.country) : '';
+      const concTxt = (a.inflight || 0) + '/' + (a.maxConcurrency > 0 ? a.maxConcurrency : '∞');
+      const totTok = Number(a.inputTokens || 0) + Number(a.cacheReadTokens || 0) + Number(a.outputTokens || 0);
+      const expSec = Number(a.expiresInSec || 0);
+      const usageCell = fmt(a.requestCount || 0) + ' 次 · ' + unit(totTok) + (expSec > 0 ? (' · 余 ' + fmtPiuRemain(expSec)) : '');
+      const canSetActive = !a.isActiveTarget && sched !== 'disabled' && isReady && !a.tripped;
+
+      return '<tr>' +
+        '<td><div class="piu-tbl-name"><span class="inst-dot ' + dotCls + '"></span>' +
+        '<button type="button" class="inst-qname" data-piu-jump="' + esc(a.id) + '" title="查看 ' + esc(a.label || a.id) + ' 独立视图">' + esc(a.label || a.id) + '</button>' +
+        badges.join('') + '</div></td>' +
+        '<td>' + qCell + '</td>' +
+        '<td class="col-hide-sm">' + shareCell + '</td>' +
+        '<td class="col-hide-sm"><span class="piu-tbl-meta">' + esc(proxyTxt + ipTag + ' · ' + concTxt) + '</span></td>' +
+        '<td><span class="piu-tbl-meta">' + esc(usageCell) + '</span></td>' +
+        '<td style="text-align:right"><div class="piu-tbl-acts">' +
+        (isReady ? '<button type="button" class="icon-btn' + (a.quotaRefreshing ? ' spin' : '') + '" data-piu-act="sync_quota" data-piu-id="' + esc(a.id) + '" aria-label="刷新额度" title="刷新额度">' + svg('refresh-cw') + '</button>' : '') +
+        (canSetActive ? '<button type="button" class="icon-btn" data-piu-act="set_active" data-piu-id="' + esc(a.id) + '" aria-label="设为当前主力" title="设为当前主力">' + svg('circle-dot') + '</button>' : '') +
+        (!isReady ? '<button type="button" class="btn-sm solid" data-piu-oauth="' + esc(a.id) + '">登录</button>' : '') +
+        '<button type="button" class="icon-btn" data-piu-edit="' + esc(a.id) + '" aria-label="编辑" title="编辑">' + svg('sliders-horizontal') + '</button>' +
+        '</div></td></tr>';
+    }).join('');
+    const tableHTML = toolbarHTML +
+      '<div class="piu-acc-table-wrap"><table class="piu-acc-table"><thead><tr>' +
+      '<th>账号</th><th>月度余量</th><th class="col-hide-sm">已用占比</th><th class="col-hide-sm">出口 · 并发</th><th>累计用量 · 余期</th><th style="text-align:right">操作</th>' +
+      '</tr></thead><tbody>' + rowsHTML + '</tbody></table></div>';
+    if (setHTML('quota-multi', tableHTML, fromPoll)) hydrateIcons(wrap);
+    return;
+  }
+
+  const cardsHTML = visAccs.map(a => {
+    const dotCls = piuAccountDotClass(a);
+    const sched = piuSchedStateOf(a);
+    const role = piuRoleOf(a);
+    const isReady = a.authStatus === 'ready';
+    const isCooling = Number(a.cooldownLeftSec || 0) > 0;
+    const q = a.lastQuota || {};
+    const hasPct = q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale');
+    const rem = hasPct ? Number(q.remainingPercentage) : null;
+    const barClr = rem != null ? piuQuotaColor(rem) : 'var(--line-2)';
+
+    const badges = [];
+    if (a.isActiveTarget) badges.push('<span class="pool-badge active">当前主力</span>');
+    if (role === 'standby') badges.push('<span class="pool-badge standby">备用</span>');
+    if (sched === 'disabled') badges.push('<span class="pool-badge bad">禁用</span>');
+    else if (sched === 'draining') badges.push('<span class="pool-badge warn">排空</span>');
+    if (a.tripped) badges.push('<span class="pool-badge bad">熔断</span>');
+    else if (isCooling) badges.push('<span class="pool-badge warn">冷却 ' + esc(fmtPiuRemain(a.cooldownLeftSec)) + '</span>');
+    else if (a.authStatus === 'invalid') badges.push('<span class="pool-badge bad">失效</span>');
+    else if (!isReady) badges.push('<span class="pool-badge warn">未登录</span>');
+    if (q.status === 'stale') badges.push('<span class="pool-badge warn">缓存</span>');
+
+    let qRowHtml = '';
+    if (!isReady) {
+      qRowHtml = '<div class="inst-unauth" style="margin-top:6px"><div class="inst-unauth-meta"><b>代理</b><span>' + esc(piuProxyDisplayText(a)) + '</span><b>模型</b><span>' + summarizePiUltraModels(a.allowedModels) + '</span></div></div>';
+    } else {
+      const pctText = a.quotaRefreshing
+        ? '同步中'
+        : (rem != null ? (rem >= 99.95 ? '100%' : rem.toFixed(1) + '%') : (q.status === 'error' ? '异常' : '待同步'));
+      const rstText = q.resetTime ? leftShort(q.resetTime) : (q.fetchedAt ? hhmm(new Date(q.fetchedAt * 1000).toISOString()) : '--');
+      const barWidth = rem != null ? Math.max(0, Math.min(100, rem)).toFixed(1) : '0';
+      const tip = rem != null
+        ? ('月度剩余 ' + rem.toFixed(1) + '%' + (q.resetTime ? (' · 重置 ' + left(q.resetTime)) : '') + (q.error ? (' · ' + q.error) : ''))
+        : (q.error || '刷新月度额度');
+      qRowHtml =
+        '<div class="inst-qrow" style="margin-top:6px" title="' + esc(tip) + '">' +
+        '<span class="qk">月度余量</span>' +
+        '<div class="inst-qbar"><i style="width:' + barWidth + '%;background:' + barClr + '"></i></div>' +
+        '<span class="inst-qval"><b style="color:' + (rem != null ? barClr : 'var(--ink-3)') + '">' + esc(pctText) + '</b><span>' + esc(rstText) + '</span></span>' +
+        '</div>';
+      const shares = Array.isArray(q.modelUsages) ? q.modelUsages : [];
+      if (shares.length) {
+        qRowHtml += '<div class="piu-share-row"><span>已用占比</span>' +
+          shares.slice(0, 4).map(sh => '<span class="piu-share-chip">' + esc(piuModelShortName(sh.modelId).replace(/^Gemini\s+/, '')) + ' ' + Number(sh.usedPercentage || 0).toFixed(0) + '%</span>').join('') +
+          '</div>';
+      }
+      if (q.error) {
+        qRowHtml += '<div class="m-note" style="color:var(--warn);margin-top:4px">' + esc(q.error) + '</div>';
+      }
+    }
+
+    const probeLine = formatPiUltraProbeLine(accState.piuProbeMap[a.id] || a.lastProbe || null);
+    const expSec = Number(a.expiresInSec || 0);
+    const totTok = Number(a.inputTokens || 0) + Number(a.cacheReadTokens || 0) + Number(a.outputTokens || 0);
+    const footParts = [
+      fmt(a.requestCount || 0) + ' 次',
+      unit(totTok),
+      '并发 ' + fmt(a.inflight || 0) + '/' + (a.maxConcurrency > 0 ? fmt(a.maxConcurrency) : '不限'),
+    ];
+    if (expSec > 0) footParts.push('余 ' + fmtPiuRemain(expSec));
+
+    const canSetActive = !a.isActiveTarget && sched !== 'disabled' && isReady && !a.tripped;
+    return '<div class="inst-qcard">' +
+      '<div class="inst-qhead">' +
+      '<div class="inst-qtitle">' +
+      '<span class="inst-dot ' + dotCls + '"></span>' +
+      '<button type="button" class="inst-qname" data-piu-jump="' + esc(a.id) + '" title="查看该账号独立视图">' + esc(a.label || a.id) + '</button>' +
+      badges.join('') +
+      '</div>' +
+      '<div class="inst-qacts">' +
+      (isReady ? '<button type="button" class="icon-btn' + (a.quotaRefreshing ? ' spin' : '') + '" data-piu-act="sync_quota" data-piu-id="' + esc(a.id) + '" aria-label="刷新额度" title="刷新额度">' + svg('refresh-cw') + '</button>' : '') +
+      (canSetActive ? '<button type="button" class="icon-btn" data-piu-act="set_active" data-piu-id="' + esc(a.id) + '" aria-label="设为当前主力" title="设为当前主力">' + svg('circle-dot') + '</button>' : '') +
+      '<button type="button" class="icon-btn" data-piu-edit="' + esc(a.id) + '" aria-label="编辑" title="编辑">' + svg('sliders-horizontal') + '</button>' +
+      (!isReady ? '<button type="button" class="btn-sm solid" data-piu-oauth="' + esc(a.id) + '">登录</button>' : '') +
+      '</div></div>' +
+      qRowHtml +
+      '<div class="inst-qfoot" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;padding-top:6px;border-top:1px solid var(--line);font-size:11.5px;color:var(--ink-3)">' +
+      '<span class="piu-probe-line"><span>' + esc(piuPresetLabelOf(a.effectiveProxyPreset || a.proxyPreset || '')) + '</span>' + probeLine + '</span>' +
+      '<span class="mono">' + esc(footParts.join(' · ')) + '</span>' +
+      '</div></div>';
+  }).join('');
+
+  if (setHTML('quota-multi', toolbarHTML + cardsHTML, fromPoll)) {
+    hydrateIcons(wrap);
+  }
+}
+function renderPiUltraMainModels(d, selAcc) {
+  const wins = (selAcc && selAcc.windows) ? selAcc.windows : (d.windows || {});
+  const w = wins[state.win] || {};
+  const rows = Array.isArray(w.models) ? w.models.slice() : [];
+  const winTotalTok = Math.max(rows.reduce((s, r) => s + (r.rawIn || 0) + (r.rawCr || 0) + (r.outTok || 0), 0), 1);
+  const maxTok = Math.max(...rows.map(r => (r.rawIn || 0) + (r.rawCr || 0) + (r.outTok || 0)), 1);
+  const activeRows = rows.filter(r => r.steps > 0);
+  const zeroRows = rows.filter(r => !r.steps);
+
+  document.getElementById('mod-win-note').textContent = activeRows.length + ' / ' + rows.length + ' 活跃';
+
+  const renderRow = (r) => {
+    const mTok = (r.rawIn || 0) + (r.rawCr || 0) + (r.outTok || 0);
+    const sharePct = mTok > 0 ? (mTok / winTotalTok * 100) : 0;
+    const tiers = r.tiers ? Object.entries(r.tiers).sort((a, b) => b[1] - a[1]).map(([k]) => esc(Object.hasOwn(TIER, k) ? TIER[k] : k)).join('/') : '';
+    const hitPct = (r.rawIn + r.rawCr) > 0 ? Math.round((r.rawCr / (r.rawIn + r.rawCr)) * 1000) / 10 : 0;
+    const spd = r.avgDecodeTps || r.avgTps || 0;
+    const isFlt = state.piuModel === r.modelId;
+    return '<div class="lane piu-filterable ' + (r.steps ? '' : 'zero') + (isFlt ? ' is-filtered' : '') + '" data-fam="gemini" data-piu-model="' + esc(r.modelId || '') + '" title="点击按该模型筛选下方调用流水">' +
+      '<div class="m-col"><div class="mname"><span class="mdot" style="background:var(--gem)"></span><b title="' + esc(r.modelId) + '">' + esc(r.modelLabel || piuModelShortName(r.modelId)) + '</b>' + (tiers ? '<span class="tag">' + tiers + '</span>' : '') + (isFlt ? '<span class="tag def">筛选中</span>' : '') + '</div></div>' +
+      '<div class="tok-col"><div class="tok-top"><span class="big">' + (r.steps ? unit(mTok) : '--') + '</span><span class="pct">' + (r.steps ? (sharePct >= 0.1 ? sharePct.toFixed(1) + '%' : '<0.1%') : '') + '</span></div>' +
+      '<div class="share"><i style="width:' + (mTok / maxTok * 100).toFixed(2) + '%;background:var(--gem)"></i></div></div>' +
+      '<div class="r big">' + (r.steps ? fmt(r.steps) : '--') + '</div>' +
+      '<div class="l-stat">' + (r.steps ? '<div class="big" style="color:' + hitColor(hitPct) + '">' + hitPct.toFixed(1) + '%</div><div class="sm">' + (r.steadySteps ? ('稳态 ' + r.steadyHitRate + '%') : '首步调用') + '</div>' : '<span class="dim">--</span>') + '</div>' +
+      '<div class="l-stat">' + (r.steps ? '<div class="big">' + dur(r.avgTtftMs) + '</div><div class="sm">' + (spd ? (spd + ' tok/s') : '--') + '</div>' : '<span class="dim">--</span>') + '</div>' +
+      '</div>';
+  };
+
+  const head = '<div class="lane head"><span>Pi Ultra 模型</span><span>吞吐量 / 占比</span><span class="r">步数</span><span class="l-stat">缓存命中</span><span class="l-stat">首字 · 速率</span></div>';
+  let lanesHTML = '';
+  if (!activeRows.length && !state.showZeroModels) {
+    lanesHTML = '<div class="empty">' + svg('inbox') + '<span>' + esc(WIN_LABEL[state.win]) + '暂无 Pi Ultra 模型调用记录 · 共 4 款可用模型</span></div>';
+    if (zeroRows.length) {
+      lanesHTML += '<div class="lanes-toggle-wrap bare"><button type="button" class="lanes-toggle" data-toggle-zero-models="1" aria-expanded="false">' + svg('chevron-down') + '<span>展开全部 ' + zeroRows.length + ' 款可用模型</span></button></div>';
+    }
+  } else {
+    const visibleRows = state.showZeroModels ? activeRows.concat(zeroRows) : activeRows;
+    lanesHTML = head + visibleRows.map(renderRow).join('');
+    if (zeroRows.length) {
+      lanesHTML += '<div class="lanes-toggle-wrap"><button type="button" class="lanes-toggle" data-toggle-zero-models="1" aria-expanded="' + (state.showZeroModels ? 'true' : 'false') + '">' + svg('chevron-down') + '<span>' + (state.showZeroModels ? ('收起 ' + zeroRows.length + ' 个未调用模型') : ('展开其余 ' + zeroRows.length + ' 个未调用模型')) + '</span></button></div>';
+    }
+  }
+  setHTML('lanes', lanesHTML);
+
+  const visOutTok = Math.max(0, (w.outTok || 0) - (w.thTok || 0));
+  setHTML('usage',
+    '<div><div class="u-head"><span class="m-note">' + esc(WIN_LABEL[state.win]) + '等效 API 参考值</span><span class="m-note">' + fmt(w.stepsCount || 0) + ' 步</span></div>' +
+    '<div class="u-cost"><div class="v num"><small>$</small>' + Number(w.costUsd || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '</div></div></div>' +
+    '<div class="u-rows">' +
+    '<div class="u-row"><span style="color:var(--c-cache)">' + svg('database') + '</span><span class="lbl">命中缓存</span><span class="t">' + unit(w.alignedCr || 0) + '</span><span class="c">折扣计入</span></div>' +
+    '<div class="u-row"><span style="color:var(--gem)">' + svg('arrow-up-right') + '</span><span class="lbl">新增输入</span><span class="t">' + unit(w.alignedIn || 0) + '</span><span class="c">月度共享</span></div>' +
+    '<div class="u-row"><span style="color:var(--cla)">' + svg('sparkles') + '</span><span class="lbl">可见输出</span><span class="t">' + unit(visOutTok) + '</span><span class="c">月度共享</span></div>' +
+    '<div class="u-row"><span style="color:var(--c-think)">' + svg('brain') + '</span><span class="lbl">思考输出</span><span class="t">' + unit(w.thTok || 0) + '</span><span class="c">月度共享</span></div>' +
+    '</div>' +
+    '<div class="u-foot">' +
+    '<div class="kv-line"><span>异常/失败请求</span><b>' + fmt(w.errorCount || 0) + ' 次</b></div>' +
+    '<div class="kv-line"><span>隐式缓存节省参考</span><b class="ok">+' + usd(w.savedUsd || 0) + '</b></div>' +
+    '</div>'
+  );
+}
+function piuEffectiveSessId(r) {
+  return String((r && (r.sessionKey || r.sessionId || r.workerId)) || '').trim();
+}
+function piuEffectiveCacheMiss(r) {
+  if (!r || r.isError) return '';
+  if (r.cacheMiss) return r.cacheMiss;
+  const cr = Number(r.cacheReadTokens || 0);
+  const inp = Number(r.inputTokens || 0);
+  if (cr === 0 && inp >= 32000) return 'zero';
+  if (cr === 0 && inp > 0) return 'cold_start';
+  return '';
+}
+function isPiTurnIssue(r) {
+  if (!r) return false;
+  if (r.isError || Number(r.failoverCount || 0) > 0) return true;
+  return piuEffectiveCacheMiss(r) === 'zero';
+}
+function renderPiUltraMainSessions(d, selAcc) {
+  const all = Array.isArray(d.liveWorkersList) ? d.liveWorkersList : [];
+  const list = selAcc ? all.filter(s => s && s.accountId === selAcc.id) : all;
+  const cap = Number(d.maxLiveWorkers || 8);
+  document.getElementById('sess-note').textContent = list.length + ' / ' + cap + ' 驻留';
+  if (!list.length) {
+    setHTML('sessions', '<div class="empty">' + svg('moon') + '<span>暂无活跃会话</span></div>');
+    return;
+  }
+  const html = '<div class="sessions">' + list.map(s => {
+    const st = s.status === 'PARKED' ? ['parked', '等待工具'] : s.status === 'BUSY' ? ['busy', '推理中'] : ['idle', '空闲'];
+    const effSid = piuEffectiveSessId(s);
+    const shortId = shortSessTag(effSid, s.convKey);
+    const isSel = !!(state.piuSess && effSid && state.piuSess.toLowerCase() === effSid.toLowerCase());
+    const parkedTools = Array.isArray(s.parkedTools) && s.parkedTools.length ? s.parkedTools : [];
+    const accTag = state.piuInst === 'ALL'
+      ? '<span class="inst-tag" title="所属 Pi Ultra 账号: ' + esc(s.instanceLabel || s.accountId) + '">' + esc(s.instanceLabel || s.accountId) + '</span>'
+      : '';
+    const cliHtml = (s.clientId || s.clientLabel)
+      ? clientBadge(s.clientId, s.clientLabel, s.protocol)
+      : '<span class="cli-badge pi">' + svg('sparkles') + 'pi-rpc</span>';
+    const hitPct = parseFloat(s.lastHitRate);
+    const hasHit = !isNaN(hitPct) && s.lastHitRate !== 'N/A';
+    const ctxTok = Number(s.contextTokens || 0);
+    const ctxWin = Number(s.contextWindow || 1048576);
+    const ctxPct = Number(s.contextPct || (ctxTok > 0 ? (ctxTok / ctxWin * 100) : 0));
+    const turns = Number(s.turnsCount || 0);
+    const reuses = Number(s.sessionReuses || 0);
+    const statsLeft = turns > 0
+      ? ('#' + fmt(turns) + ' 轮 · 复用 ' + fmt(reuses))
+      : ('消息锚点 ' + fmt(s.messageCount || 0) + ' 条');
+    return '<div class="sess ' + (isSel ? 'active' : '') + '" tabindex="0" data-sid="' + esc(effSid) + '" title="' + esc((s.clientLabel || 'Pi Ultra') + (effSid ? (' · ' + effSid) : '') + ' (点击按此会话筛选调用流水)') + '">' +
+      '<div class="sess-top">' +
+      '<div class="sess-name">' + accTag + cliHtml + '</div>' +
+      '<div class="sess-badges">' + (isSel ? '<span class="state sel">筛选中</span>' : '') + '<span class="state ' + st[0] + '">' + st[1] + '</span></div>' +
+      '</div>' +
+      '<div class="sess-sub"><span class="sess-sid" title="' + esc(effSid || s.workerId || '') + '">' + esc(shortId !== '--' ? shortId : (s.workerId || '--')) + '</span></div>' +
+      '<div class="sess-model"><span class="mtag" data-fam="gemini"><span class="mdot" style="background:var(--gem)"></span><span>' + esc(s.modelLabel || piuModelShortName(s.model)) + '</span>' +
+      (s.thoughtLevel ? '<span class="tier">' + esc(Object.hasOwn(TIER, s.thoughtLevel) ? TIER[s.thoughtLevel] : s.thoughtLevel) + '</span>' : '') +
+      '</span></div>' +
+      '<div class="sess-stats"><span>' + svg('history') + statsLeft + '</span>' +
+      (hasHit ? '<span class="sess-hit" style="color:' + hitColor(hitPct) + '">' + svg('database') + hitPct.toFixed(1) + '%</span>' : '') +
+      '</div>' +
+      (s.status === 'PARKED' && parkedTools.length ? '<div class="sess-note tools">' + svg('terminal') + '<span>等待客户端工具: ' + esc(parkedTools.join(', ')) + '</span></div>' : '') +
+      '<div class="sess-foot">' +
+      '<div class="ctx"><i style="width:' + Math.min(100, ctxPct).toFixed(1) + '%;background:var(--gem)"></i></div>' +
+      '<div class="ctx-cap"><span>上下文 ' + unit(ctxTok) + ' / ' + unit(ctxWin) + ' (' + ctxPct.toFixed(1) + '%)</span><span>' + hhmm(s.lastUsedAt) + '</span></div>' +
+      '</div>' +
+      '</div>';
+  }).join('') + '</div>';
+  setHTML('sessions', html);
+}
+function renderPiUltraMainLogs(d, selAcc, fromPoll = false) {
+  const allRows = Array.isArray(d.recentTurns) ? d.recentTurns : [];
+  const scoped = selAcc ? allRows.filter(r => r && r.accountId === selAcc.id) : allRows;
+  const liveWorkers = Array.isArray(d.liveWorkersList) ? d.liveWorkersList : [];
+  const scopedWorkers = selAcc ? liveWorkers.filter(w => w && w.accountId === selAcc.id) : liveWorkers;
+
+  const counts = new Map();
+  const labels = new Map();
+  const sessCounts = new Map();
+  const sessLabels = new Map();
+  const modelCounts = new Map();
+  let issueCnt = 0;
+
+  for (const w of scopedWorkers) {
+    const sid = piuEffectiveSessId(w);
+    if (sid) {
+      if (!sessCounts.has(sid)) sessCounts.set(sid, 0);
+      if (w.clientLabel && !sessLabels.has(sid)) sessLabels.set(sid, w.clientLabel);
+    }
+  }
+  for (const r of scoped) {
+    const ck = rowClientKey(r);
+    counts.set(ck, (counts.get(ck) || 0) + 1);
+    if (!labels.has(ck)) {
+      labels.set(ck, Object.hasOwn(CLI_FILTER_LABEL, ck) ? CLI_FILTER_LABEL[ck] : rowClientLabel(r));
+    }
+    const sid = piuEffectiveSessId(r);
+    if (sid) {
+      sessCounts.set(sid, (sessCounts.get(sid) || 0) + 1);
+      if (!sessLabels.has(sid)) sessLabels.set(sid, rowClientLabel(r));
+    }
+    if (r.modelId) {
+      modelCounts.set(r.modelId, (modelCounts.get(r.modelId) || 0) + 1);
+    }
+    if (isPiTurnIssue(r)) issueCnt++;
+  }
+
+  const sessSel = document.getElementById('sess-sel');
+  if (sessSel) {
+    if (state.piuSess && !sessCounts.has(state.piuSess)) {
+      sessCounts.set(state.piuSess, 0);
+    }
+    const sSorted = [...sessCounts.entries()].sort((a, b) => b[1] - a[1]);
+    const sOptHTML = '<option value="">全部会话' + (sSorted.length ? ' (' + sSorted.length + ')' : '') + '</option>' + sSorted.map(([sid, n]) => {
+      const lbl = sessLabels.get(sid) ? (sessLabels.get(sid) + ' · ') : '';
+      const shortId = '#' + String(sid).slice(0, 10);
+      return '<option value="' + esc(sid) + '"' + (state.piuSess.toLowerCase() === sid.toLowerCase() ? ' selected' : '') + '>' + esc(lbl + shortId + (n > 0 ? ' (' + n + ')' : '')) + '</option>';
+    }).join('');
+    if (domCache.get('sess-sel') !== sOptHTML) {
+      if (!(fromPoll && (document.activeElement === sessSel || uiSelMenuState.select === sessSel))) {
+        domCache.set('sess-sel', sOptHTML);
+        sessSel.innerHTML = sOptHTML;
+      }
+    }
+    sessSel.value = state.piuSess || '';
+    sessSel.classList.toggle('active', !!state.piuSess);
+    syncAtelierSelect(sessSel);
+  }
+
+  const cliSel = document.getElementById('cli-sel');
+  if (cliSel) {
+    if (state.piuCli !== 'ALL' && !counts.has(state.piuCli)) {
+      counts.set(state.piuCli, 0);
+      labels.set(state.piuCli, Object.hasOwn(CLI_FILTER_LABEL, state.piuCli) ? CLI_FILTER_LABEL[state.piuCli] : state.piuCli);
+    }
+    const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const optHTML = '<option value="ALL">全部客户端</option>' + sorted.map(([k, n]) =>
+      '<option value="' + esc(k) + '"' + (state.piuCli === k ? ' selected' : '') + '>' + esc(labels.get(k) || k) + ' (' + n + ')</option>'
+    ).join('');
+    if (domCache.get('cli-sel') !== optHTML) {
+      if (!(fromPoll && (document.activeElement === cliSel || uiSelMenuState.select === cliSel))) {
+        domCache.set('cli-sel', optHTML);
+        cliSel.innerHTML = optHTML;
+      }
+    }
+    cliSel.value = state.piuCli;
+    cliSel.classList.toggle('active', state.piuCli !== 'ALL');
+    syncAtelierSelect(cliSel);
+  }
+
+  const issueBtn = document.getElementById('flt-issue-btn');
+  if (issueBtn) issueBtn.textContent = issueCnt > 0 ? ('异常 (' + issueCnt + ')') : '异常';
+  document.querySelectorAll('#flt-seg button').forEach(b => b.classList.toggle('on', b.dataset.k === state.piuFlt));
+
+  const piuModelLabels = {
+    'ALL': '全部模型',
+    'pi-ultra/gemini-4-neon': 'Neon',
+    'pi-ultra/gemini-4-carbon': 'Carbon',
+    'pi-ultra/gemini-4-hydrogen': 'Hydrogen',
+    'pi-ultra/gemini-3.5-flash-lite': 'Flash-Lite',
+  };
+  document.querySelectorAll('#piu-model-seg button').forEach(b => {
+    const pm = b.dataset.pm || 'ALL';
+    const baseLbl = piuModelLabels[pm] || pm;
+    const cnt = pm === 'ALL' ? scoped.length : (modelCounts.get(pm) || 0);
+    b.textContent = (pm !== 'ALL' && cnt > 0) ? (baseLbl + ' (' + cnt + ')') : baseLbl;
+    b.classList.toggle('on', state.piuModel === pm);
+  });
+
+  const chip = document.getElementById('sess-chip');
+  if (chip) {
+    if (state.piuSess) {
+      const prefix = sessLabels.get(state.piuSess) ? (sessLabels.get(state.piuSess) + ' · ') : '';
+      chip.hidden = false;
+      chip.innerHTML = svg('boxes') + '<span>' + esc(prefix + '#' + state.piuSess.slice(0, 10)) + '</span>' + svg('x');
+    } else {
+      chip.hidden = true;
+      chip.innerHTML = '';
+    }
+  }
+
+  const sessLow = (state.piuSess || '').toLowerCase();
+  const rows = scoped.filter(r => {
+    if (state.piuCli !== 'ALL' && rowClientKey(r) !== state.piuCli) return false;
+    if (state.piuModel !== 'ALL' && String(r.modelId || '') !== state.piuModel) return false;
+    if (state.piuFlt === 'issue' && !isPiTurnIssue(r)) return false;
+    if (sessLow) {
+      const sk = String(r.sessionKey || '').toLowerCase();
+      const wid = String(r.workerId || '').toLowerCase();
+      if (sk !== sessLow && wid !== sessLow) return false;
+    }
+    return true;
+  });
+
+  const headHTML = '<tr><th class="chev"></th><th>时间</th><th>客户端 · 会话</th><th>模型</th><th class="r">总上下文</th><th class="r">命中缓存</th><th class="r">新增输入</th><th>输出 · 思考</th><th>首字 · 速率</th><th>缓存命中</th><th class="r">参考值</th></tr>';
+  const slice = rows.slice(0, state.piuLimit);
+  let bodyHTML = '';
+  for (const r of slice) {
+    const key = 'piu:' + (r.id || r.tsMs);
+    const open = state.open.has(key);
+    const inp = Number(r.inputTokens || 0);
+    const cr = Number(r.cacheReadTokens || 0);
+    const outTok = Number(r.outputTokens || 0);
+    const thTok = Number(r.reasoningTokens || 0);
+    const totCtx = inp + cr;
+    const pct = totCtx > 0 ? Math.round((cr / totCtx) * 1000) / 10 : 0;
+    const effMiss = piuEffectiveCacheMiss(r);
+    const effSid = piuEffectiveSessId(r);
+    const showAccTag = state.piuInst === 'ALL' && Array.isArray(d.accounts) && d.accounts.length > 1;
+    const accTag = showAccTag
+      ? '<span class="inst-tag" style="max-width:74px;overflow:hidden;text-overflow:ellipsis" title="Pi Ultra 账号: ' + esc(r.accountLabel || r.accountId || '--') + '">' + esc(r.accountLabel || r.accountId || '--') + '</span>'
+      : '';
+    const shortSid = shortSessTag(effSid, '');
+    const foTag = Number(r.failoverCount || 0) > 0
+      ? '<span class="tag warn" title="遇 429 自动切号重试">切号 x' + fmt(r.failoverCount) + '</span>'
+      : '';
+    const tpsTxt = r.decodeTps > 0 ? (' · ' + Math.round(r.decodeTps) + ' t/s') : '';
+    const shortMod = (r.modelLabel || piuModelShortName(r.modelId)).replace(/^Gemini\s+4\s+/i, '').replace(/^3\.5\s+/i, '');
+    const hitHTML = r.isError
+      ? '<span class="pool-badge bad">HTTP ' + fmt(r.httpStatus || 500) + '</span>'
+      : hitCell(pct, effMiss);
+    bodyHTML += '<tr class="row ' + (open ? 'open' : '') + '" tabindex="0" data-k="' + esc(key) + '">' +
+      '<td class="chev">' + svg('chevron-right') + '</td>' +
+      '<td class="mono dim">' + fmtLogTime(r.ts) + '</td>' +
+      '<td><div class="cli-cell">' + accTag + clientBadge(r.clientId, r.clientLabel, r.protocol) +
+      (effSid ? '<button class="sid-link" data-filter-sid="' + esc(effSid) + '" title="点击仅看会话 ' + esc(effSid) + '">' + esc(shortSid) + '</button>' : '<span class="mono dim">--</span>') + '</div></td>' +
+      '<td title="' + esc(r.modelLabel || r.modelId || '') + '">' + mtag(shortMod, r.modelId, r.thinkingLevel, 'gemini') + foTag + '</td>' +
+      '<td class="r mono">' + (totCtx > 0 ? unit(totCtx) : '<span class="dim">--</span>') + '</td>' +
+      '<td class="r mono" style="color:var(--c-cache)">' + (totCtx > 0 ? unit(cr) : '<span class="dim">--</span>') + '</td>' +
+      '<td class="r mono">' + (totCtx > 0 ? unit(inp) : '<span class="dim">--</span>') + '</td>' +
+      '<td><div class="out-cell"><span class="out-num">' + (r.isError ? '--' : fmt(outTok)) + '</span>' + (!r.isError && thTok > 0 ? '<span class="think" title="含思考链 Token">' + svg('brain') + fmt(thTok) + '</span>' : '') + '</div></td>' +
+      '<td><div class="lat-cell"><span class="lat-main">' + dur(r.ttftMs) + '</span><span class="lat-sub">/ ' + dur(r.durationMs) + esc(tpsTxt) + '</span></div></td>' +
+      '<td>' + hitHTML + '</td>' +
+      '<td class="r mono"><b>' + (r.isError ? '<span class="dim">--</span>' : usd(r.estCostUsd || 0, 4)) + '</b></td>' +
+      '</tr>';
+    if (open) {
+      const stopTxt = r.isError
+        ? ('HTTP ' + fmt(r.httpStatus || 500) + ' 异常')
+        : (r.stopReason === 'toolUse' ? ('调用工具 (' + fmt(r.toolCallCount || 0) + ' 次)') : '完成');
+      bodyHTML += '<tr class="detail"><td colspan="11"><div class="det">' +
+        det('执行账号', esc((r.accountLabel || r.accountId || '--') + (r.accountId ? (' (' + r.accountId + ')') : ''))) +
+        det('协议 / 客户端', esc((r.protocol || '--') + ' · ' + (r.clientLabel || r.clientId || '--'))) +
+        det('会话 ID ' + sidActions(effSid), esc(effSid || '--'), r.turnIndex ? ('#' + r.turnIndex + ' 轮') : '', true) +
+        det('模型与档位', esc(r.modelLabel || piuModelShortName(r.modelId)) + (r.thinkingLevel ? (' · ' + esc(Object.hasOwn(TIER, r.thinkingLevel) ? TIER[r.thinkingLevel] : r.thinkingLevel) + '档') : '')) +
+        det('结果 / 429 切号', esc(stopTxt), Number(r.failoverCount || 0) > 0 ? ('自动切号 x' + fmt(r.failoverCount)) : '直达命中') +
+        det('缓存状态', effMiss ? esc(Object.hasOwn(MISS, effMiss) ? MISS[effMiss] : effMiss) : '稳态命中') +
+        det('总上下文 / 缓存 / 新增', fmt(totCtx) + ' / ' + fmt(cr) + ' / ' + fmt(inp)) +
+        det('输出 / 思考 Token', fmt(outTok) + ' / ' + fmt(thTok)) +
+        det('首字 / 总耗时 / 速率', dur(r.ttftMs) + ' / ' + dur(r.durationMs) + (r.decodeTps ? (' / ' + r.decodeTps + ' tok/s') : '')) +
+        det('参考 API 成本 / 省', usd(r.estCostUsd || 0, 4) + ' / +' + usd(r.estSavedUsd || 0, 4)) +
+        (r.errorSummary ? det('异常详情', esc(r.errorSummary)) : '') +
+        '</div></td></tr>';
+    }
+  }
+  if (!rows.length) {
+    const emptyMsg = state.piuFlt === 'issue'
+      ? '当前筛选条件下暂无异常或零缓存记录'
+      : '暂无匹配的 Pi Ultra 调用流水 (调整上方筛选条件或发送 pi-ultra/* 请求)';
+    bodyHTML = '<tr><td colspan="11"><div class="empty">' + svg('inbox') + '<span>' + esc(emptyMsg) + '</span></div></td></tr>';
+  }
+  setHTML('log-head', headHTML);
+  setHTML('log-body', bodyHTML, fromPoll);
+  const more = document.getElementById('more-btn');
+  if (more) more.style.display = rows.length > state.piuLimit ? '' : 'none';
+  const moreTxt = document.getElementById('more-txt');
+  if (moreTxt) moreTxt.textContent = '显示更多 (' + Math.min(rows.length, state.piuLimit) + ' / ' + rows.length + ')';
+}
+function renderPiUltraMainDashboard(d, fromPoll = false) {
+  if (!d || typeof d !== 'object') return;
+  applyPiUltraMainChrome();
+  updateChannelSwitcher(d);
+  const selAcc = resolveSelectedPiUltraAccount(d);
+  renderPiUltraMainTop(d, selAcc);
+  renderPiUltraMainBanners(d, selAcc);
+  renderPiUltraMainHero(d, selAcc);
+  renderPiUltraMainQuota(d, selAcc, fromPoll);
+  renderPiUltraMainModels(d, selAcc);
+  renderPiUltraMainSessions(d, selAcc);
+  renderPiUltraMainLogs(d, selAcc, fromPoll);
+  updateSyncBtnSpin(state.data);
+}
 function switchAccModalTab(tab) {
-  accState.tab = tab === 'groups' || tab === 'clientkeys' ? tab : 'accounts';
+  accState.tab = (tab === 'groups' || tab === 'clientkeys' || tab === 'piultra') ? tab : 'accounts';
   const isGrp = accState.tab === 'groups';
   const isCk = accState.tab === 'clientkeys';
+  const isPiu = accState.tab === 'piultra';
   const isAcc = accState.tab === 'accounts';
   document.getElementById('acc-tab-accounts-btn').classList.toggle('on', isAcc);
   document.getElementById('acc-tab-groups-btn').classList.toggle('on', isGrp);
   document.getElementById('acc-tab-ck-btn').classList.toggle('on', isCk);
+  const piuTabBtn = document.getElementById('acc-tab-piu-btn');
+  if (piuTabBtn) piuTabBtn.classList.toggle('on', isPiu);
   document.getElementById('acc-add-btn').hidden = !isAcc;
   document.getElementById('acc-add-grp-btn').hidden = !isGrp;
   document.getElementById('acc-add-ck-btn').hidden = !isCk;
+  const addPiuBtn = document.getElementById('acc-add-piu-btn');
+  if (addPiuBtn) addPiuBtn.hidden = !isPiu;
+  const advBtn = document.getElementById('acc-adv-routing-btn');
+  if (advBtn) advBtn.hidden = isPiu;
   document.getElementById('acc-list').hidden = !isAcc;
   document.getElementById('acc-groups-list').hidden = !isGrp;
   document.getElementById('acc-ck-list').hidden = !isCk;
+  const piuList = document.getElementById('acc-piu-list');
+  if (piuList) piuList.hidden = !isPiu;
   const poolBar = document.getElementById('acc-pool-bar');
   if (poolBar) poolBar.hidden = !isAcc;
+  const piuPoolBar = document.getElementById('acc-piu-pool-bar');
+  if (piuPoolBar) piuPoolBar.hidden = !isPiu;
+  const piuFltBar = document.getElementById('acc-piu-filter-bar');
+  if (piuFltBar && !isPiu) piuFltBar.hidden = true;
   closeModalPanels();
-  if (isCk) {
+  if (isPiu) {
+    domCache.delete('acc-piu-pool-bar');
+    domCache.delete('acc-piu-list');
+    renderPiUltraPoolBar(false);
+    renderPiUltraFilterBar();
+    renderPiUltraList(false);
+    if (!accState.piuLoaded) loadPiUltra();
+  } else if (isCk) {
     renderClientKeysList();
     if (!accState.ckLoaded) loadClientKeys();
   } else if (isGrp) {
@@ -6282,6 +8896,9 @@ async function runAccountAction(accountId, action, extra = {}) {
 async function openAccModal(focusAccId = '', mode = '') {
   document.getElementById('acc-backdrop').hidden = false;
   closeModalPanels();
+  if (mode === 'piultra') {
+    switchAccModalTab('piultra');
+  }
   await loadAccounts({ includeKeys: true });
   if (mode === 'groups') {
     switchAccModalTab('groups');
@@ -6289,6 +8906,11 @@ async function openAccModal(focusAccId = '', mode = '') {
   }
   if (mode === 'clientkeys') {
     switchAccModalTab('clientkeys');
+    return;
+  }
+  if (mode === 'piultra') {
+    switchAccModalTab('piultra');
+    if (focusAccId) openPiUltraOAuthBox(focusAccId);
     return;
   }
   switchAccModalTab('accounts');
@@ -7074,8 +9696,34 @@ async function updateGroupActiveQuick(gid, accountId) {
 document.getElementById('acc-add-btn').addEventListener('click', () => openAccountEditForm(null));
 document.getElementById('acc-add-grp-btn').addEventListener('click', () => openGroupEditForm(null));
 document.getElementById('acc-add-ck-btn').addEventListener('click', () => openClientKeyForm(null));
+const addPiuEl = document.getElementById('acc-add-piu-btn');
+if (addPiuEl) addPiuEl.addEventListener('click', () => openPiUltraEditForm(null));
 document.getElementById('acc-close-btn').addEventListener('click', () => closeAccModal());
+const piuSearchEl = document.getElementById('piu-search-input');
+if (piuSearchEl) {
+  piuSearchEl.addEventListener('input', () => {
+    accState.piuSearch = piuSearchEl.value || '';
+    const clearBtn = document.getElementById('piu-search-clear');
+    if (clearBtn) clearBtn.hidden = !accState.piuSearch;
+    renderPiUltraList(false);
+  });
+}
+const piuSearchClearEl = document.getElementById('piu-search-clear');
+if (piuSearchClearEl) {
+  piuSearchClearEl.addEventListener('click', () => {
+    accState.piuSearch = '';
+    if (piuSearchEl) { piuSearchEl.value = ''; piuSearchEl.focus(); }
+    piuSearchClearEl.hidden = true;
+    renderPiUltraList(false);
+  });
+}
 document.getElementById('acc-modal').addEventListener('change', (e) => {
+  const piuStratSel = e.target.closest('[data-piu-strat]');
+  if (piuStratSel) { piuStratSel.blur(); handlePiUltraStrategyChange(piuStratSel.value); return; }
+  const piuActSel = e.target.closest('[data-piu-active]');
+  if (piuActSel) { piuActSel.blur(); handlePiUltraActiveChange(piuActSel.value); return; }
+  const piuToggle = e.target.closest('[data-piu-toggle]');
+  if (piuToggle) { handlePiUltraToggle(piuToggle); return; }
   const advToggle = e.target.closest('[data-adv-routing-toggle]');
   if (advToggle) { handleAdvRoutingToggle(advToggle); return; }
   const advPresetSel = e.target.closest('[data-adv-monitor-preset]');
@@ -7243,7 +9891,71 @@ document.getElementById('acc-modal').addEventListener('click', (e) => {
   const pb = e.target.closest('[data-acc-probe]');
   if (pb) { probeAccountIp(pb.dataset.accProbe); return; }
   const db = e.target.closest('[data-acc-del]');
-  if (db) { deleteAccountById(db.dataset.accDel); }
+  if (db) { deleteAccountById(db.dataset.accDel); return; }
+  const piuFilterBtn = e.target.closest('[data-piu-filter]');
+  if (piuFilterBtn) {
+    accState.piuFilter = piuFilterBtn.dataset.piuFilter || 'all';
+    renderPiUltraFilterBar();
+    renderPiUltraList(false);
+    return;
+  }
+  const piuResetFlt = e.target.closest('[data-piu-reset-filter]');
+  if (piuResetFlt) {
+    accState.piuFilter = 'all';
+    accState.piuSearch = '';
+    if (piuSearchEl) piuSearchEl.value = '';
+    if (piuSearchClearEl) piuSearchClearEl.hidden = true;
+    renderPiUltraFilterBar();
+    renderPiUltraList(false);
+    return;
+  }
+  const piuPoolAct = e.target.closest('[data-piu-pool-act]');
+  if (piuPoolAct) {
+    piuPoolAct.blur();
+    runPiUltraAction('', piuPoolAct.dataset.piuPoolAct, {});
+    return;
+  }
+  const piuAct = e.target.closest('[data-piu-act]');
+  if (piuAct) {
+    const act = piuAct.dataset.piuAct;
+    const id = piuAct.dataset.piuId || '';
+    runPiUltraAction(id, act, act === 'set_active' ? { switchStrategy: true } : {});
+    return;
+  }
+  const piuProbe = e.target.closest('[data-piu-probe]');
+  if (piuProbe) { probePiUltraIp(piuProbe.dataset.piuProbe); return; }
+  const piuFormProbe = e.target.closest('[data-piu-form-probe]');
+  if (piuFormProbe) { probePiUltraFormProxy(); return; }
+  const piuModPreset = e.target.closest('[data-piu-model-preset]');
+  if (piuModPreset) {
+    const mode = piuModPreset.dataset.piuModelPreset;
+    document.querySelectorAll('#piu-model-grid input[type="checkbox"]').forEach(cb => {
+      cb.checked = mode === 'all';
+    });
+    return;
+  }
+  const piuAddNext = e.target.closest('[data-piu-add-next]');
+  if (piuAddNext) { openPiUltraEditForm(null); return; }
+  const savePiu = e.target.closest('[data-save-piu]');
+  if (savePiu) { savePiUltraForm(); return; }
+  const piuOauth = e.target.closest('[data-piu-oauth]');
+  if (piuOauth) { openPiUltraOAuthBox(piuOauth.dataset.piuOauth); return; }
+  const piuOaStart = e.target.closest('[data-piu-oa-start]');
+  if (piuOaStart) { startPiUltraOAuth(piuOaStart.dataset.piuOaStart); return; }
+  const piuOaSub = e.target.closest('[data-piu-oa-submit]');
+  if (piuOaSub) { submitPiUltraOAuth(piuOaSub.dataset.piuOaSubmit); return; }
+  const piuChk = e.target.closest('[data-piu-check]');
+  if (piuChk) { checkPiUltraAuth(piuChk.dataset.piuCheck); return; }
+  const piuClr = e.target.closest('[data-piu-clear]');
+  if (piuClr) { clearPiUltraCooldown(piuClr.dataset.piuClear); return; }
+  const piuEdit = e.target.closest('[data-piu-edit]');
+  if (piuEdit) {
+    const list = (accState.piUltra && Array.isArray(accState.piUltra.accounts)) ? accState.piUltra.accounts : [];
+    openPiUltraEditForm(list.find(x => x.id === piuEdit.dataset.piuEdit));
+    return;
+  }
+  const piuDel = e.target.closest('[data-piu-del]');
+  if (piuDel) { deletePiUltraAccount(piuDel.dataset.piuDel); }
 });
 document.getElementById('acc-backdrop').addEventListener('click', (e) => {
   if (e.target.id === 'acc-backdrop') closeAccModal();

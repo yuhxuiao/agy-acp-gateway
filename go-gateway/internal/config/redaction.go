@@ -22,6 +22,7 @@ var (
 	anyURLQueryValRE       = regexp.MustCompile(`([?&][^=&#\s"'\\<>]+)=[^&#\s"'\\<>]+`)
 	urlUserInfoLogRE       = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s"'\\<>@]+@`)
 	clientKeyLogRE         = regexp.MustCompile(`agy-(?:ck|child|probe)-[A-Za-z0-9_-]{8,}`)
+	googleOAuthTokenRE     = regexp.MustCompile(`ya29\.[A-Za-z0-9._~+/-]{10,}`)
 )
 
 func hasAuthSchemeHint(s string) bool {
@@ -41,6 +42,9 @@ func RedactSecretsInString(s string) string {
 	}
 	if strings.Contains(s, "agy-ck-") || strings.Contains(s, "agy-child-") || strings.Contains(s, "agy-probe-") {
 		s = clientKeyLogRE.ReplaceAllString(s, "agy-ck-[REDACTED]")
+	}
+	if strings.Contains(s, "ya29.") {
+		s = googleOAuthTokenRE.ReplaceAllString(s, "[REDACTED]")
 	}
 	if hasAuthSchemeHint(s) {
 		s = authSchemeLogRE.ReplaceAllString(s, `${1}[REDACTED]`)

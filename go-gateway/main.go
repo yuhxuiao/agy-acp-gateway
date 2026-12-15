@@ -53,6 +53,7 @@ func main() {
 		})
 	}
 	GlobalAccountManager.Init()
+	GlobalPiUltraManager.Init()
 	syncPrimaryPromptSemBeforeServe()
 	publishLoopbackProbeToken()
 	gw := NewGatewayServer()
@@ -159,6 +160,11 @@ func main() {
 	go func() {
 		defer stopWg.Done()
 		StopMediaRelayEngine()
+	}()
+	stopWg.Add(1)
+	go func() {
+		defer stopWg.Done()
+		GlobalPiUltraManager.Close()
 	}()
 	if isChildAccountWorker() {
 		stopWg.Add(1)

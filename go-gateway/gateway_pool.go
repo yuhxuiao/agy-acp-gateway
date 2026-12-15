@@ -5454,6 +5454,7 @@ func (gs *GatewayServer) GetStats() map[string]any {
 		"cacheBurnWarnings":         cacheBurnWarningsTotal.Load(),
 		"logFile":                   GatewayLogFile,
 		"tmpLogFile":                TmpLogFile,
+		"piUltra":                   GlobalPiUltraManager.StatusSnapshot(),
 		"projects":                  projects,
 	}
 	if len(cfgWarnings) > 0 {

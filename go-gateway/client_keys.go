@@ -727,6 +727,12 @@ func resolvePathOnlyClientKeyModel(r *http.Request) (canonicalModel string, inva
 		rest := strings.TrimPrefix(p, "/v1beta/models/")
 		if r.Method == http.MethodGet {
 			rest = strings.TrimSpace(strings.TrimPrefix(rest, "models/"))
+			if IsPiUltraModelName(rest) {
+				if piSel, okPi := ResolvePiUltraModel(rest); okPi {
+					return piSel.Spec.ID, false, true
+				}
+				return strings.ToLower(strings.TrimSpace(rest)), false, true
+			}
 			if rest != "" && !strings.ContainsAny(rest, ":/") {
 				if isImageGenCanonicalModel(rest) {
 					return imageGenServedModel, false, true
@@ -739,7 +745,18 @@ func resolvePathOnlyClientKeyModel(r *http.Request) (canonicalModel string, inva
 			colon := strings.LastIndexByte(rest, ':')
 			if colon > 0 {
 				rawModel := strings.TrimPrefix(strings.TrimSpace(rest[:colon]), "models/")
-				_ = strings.TrimSpace(rest[colon+1:])
+				action := strings.TrimSpace(rest[colon+1:])
+				if IsPiUltraModelName(rawModel) {
+					if piSel, okPi := ResolvePiUltraModel(rawModel); okPi {
+						return piSel.Spec.ID, false, true
+					}
+					return strings.ToLower(strings.TrimSpace(rawModel)), false, true
+				}
+				if action == "generateContent" || action == "streamGenerateContent" {
+					if piCanon, okPi := resolvePiUltraCanonicalModelForRequest(r, rawModel); okPi {
+						return piCanon, false, true
+					}
+				}
 				if rawModel == "" || strings.ContainsAny(rawModel, ":/") {
 					return "", true, true
 				}
@@ -821,6 +838,8 @@ func filterModelsByClientKey(r *http.Request, items []map[string]any, idField st
 		cid := ""
 		if isImageGenCanonicalModel(idStr) {
 			cid = imageGenServedModel
+		} else if piSel, okPi := ResolvePiUltraModel(idStr); okPi {
+			cid = piSel.Spec.ID
 		} else {
 			cid = ResolveRequestedModel(idStr, nil).Model.ID
 		}

@@ -4226,6 +4226,7 @@ func buildDisabledPrimaryDashboardSkeleton() map[string]any {
 		"liveSessions":       []map[string]any{},
 		"gatewayTurns":       []map[string]any{},
 		"recentDbSteps":      []map[string]any{},
+		"piUltra":            GlobalPiUltraManager.StatusSnapshot(),
 	}
 }
 
@@ -4489,5 +4490,6 @@ func BuildDashboardPayload(gw *GatewayServer, forceQuota bool) map[string]any {
 		"liveSessions":       liveSessions,
 		"gatewayTurns":       gatewayTurns,
 		"recentDbSteps":      recentDbSteps,
+		"piUltra":            GlobalPiUltraManager.StatusSnapshot(),
 	}
 }

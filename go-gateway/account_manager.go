@@ -345,6 +345,22 @@ func normalizeCanonicalModelList(in []string) []string {
 			}
 			continue
 		}
+		if strings.EqualFold(raw, "pi-ultra/*") {
+			for _, pm := range PiUltraModels {
+				if !seen[pm.ID] {
+					seen[pm.ID] = true
+					out = append(out, pm.ID)
+				}
+			}
+			continue
+		}
+		if piSel, okPi := ResolvePiUltraModel(raw); okPi {
+			if !seen[piSel.Spec.ID] {
+				seen[piSel.Spec.ID] = true
+				out = append(out, piSel.Spec.ID)
+			}
+			continue
+		}
 		if isRetiredCrossPoolOrTierAllowlistModel(raw) {
 			continue
 		}
@@ -5012,9 +5028,20 @@ func (am *AccountManager) ResolveTargetAccountEx(r *http.Request, canonicalModel
 				StatusCode: http.StatusForbidden,
 			}
 		}
+		denyMsg := fmt.Sprintf("Model %q is not bound to any enabled account; bind it in /acp/ dashboard first", canonicalModelID)
+		if GlobalPiUltraManager.Enabled() {
+			if okPiu, _ := callerCanAccessPiUltra(r); okPiu {
+				if piSel, okPi := ResolvePiUltraModel(PiUltraModelPrefix + canonicalModelID); okPi {
+					ck, hasCK := clientKeyForRequest(r)
+					if !hasCK || len(ck.AllowedModels) == 0 || ck.AllowsModel(piSel.Spec.ID) {
+						denyMsg = fmt.Sprintf("Model %q is not bound to any enabled AGY account; bind it in /acp/ dashboard first (or use %q / header X-Agy-Channel: pi-ultra for the Pi Ultra lane)", canonicalModelID, piSel.Spec.ID)
+					}
+				}
+			}
+		}
 		return RoutePickResult{
 			RouteMode: "pool-deny", ReleaseFlight: noop, CommitSticky: noop,
-			DenyErr:    fmt.Errorf("Model %q is not bound to any enabled account; bind it in /acp/ dashboard first", canonicalModelID),
+			DenyErr:    errors.New(denyMsg),
 			StatusCode: http.StatusForbidden,
 		}
 	}
@@ -6962,7 +6989,11 @@ func extractRequestRoutingHintsV2WithWriter(w http.ResponseWriter, r *http.Reque
 		if r.Method == http.MethodGet {
 			h.isNonUpstream = true
 			rest = strings.TrimSpace(strings.TrimPrefix(rest, "models/"))
-			if rest != "" && !strings.ContainsAny(rest, ":/") {
+			if IsPiUltraModelName(rest) {
+				if piSel, okPi := ResolvePiUltraModel(rest); okPi {
+					h.canonicalModel = piSel.Spec.ID
+				}
+			} else if rest != "" && !strings.ContainsAny(rest, ":/") {
 				if isImageGenCanonicalModel(rest) {
 					h.canonicalModel = imageGenServedModel
 					h.hasTools = false
@@ -6976,7 +7007,17 @@ func extractRequestRoutingHintsV2WithWriter(w http.ResponseWriter, r *http.Reque
 			if colon > 0 {
 				rawModel := strings.TrimPrefix(strings.TrimSpace(rest[:colon]), "models/")
 				action := strings.TrimSpace(rest[colon+1:])
-				if rawModel == "" || strings.ContainsAny(rawModel, ":/") {
+				if IsPiUltraModelName(rawModel) {
+					if piSel, okPi := ResolvePiUltraModel(rawModel); okPi {
+						h.canonicalModel = piSel.Spec.ID
+					} else {
+						h.canonicalModel = strings.ToLower(strings.TrimSpace(rawModel))
+					}
+				} else if (action == "generateContent" || action == "streamGenerateContent") && hasExplicitPiUltraChannelHeader(r) && rawModel != "" {
+					if piCanon, okPi := resolvePiUltraCanonicalModelForRequest(r, rawModel); okPi {
+						h.canonicalModel = piCanon
+					}
+				} else if rawModel == "" || strings.ContainsAny(rawModel, ":/") {
 					h.invalidPathModel = true
 				} else if isImageGenCanonicalModel(rawModel) {
 					h.canonicalModel = imageGenServedModel
@@ -7057,6 +7098,10 @@ func extractRequestRoutingHintsV2WithWriter(w http.ResponseWriter, r *http.Reque
 		return h
 	}
 	if mStr := rawJSONString(fields.model); h.canonicalModel == "" && mStr != "" {
+		if piCanon, okPi := resolvePiUltraCanonicalModelForRequest(r, mStr); okPi {
+			h.canonicalModel = piCanon
+			return h
+		}
 		if p == "/v1/chat/completions" && isImageGenCanonicalModel(mStr) {
 			h.canonicalModel = imageGenServedModel
 			h.hasTools = false

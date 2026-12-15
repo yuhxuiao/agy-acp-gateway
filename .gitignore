@@ -30,4 +30,5 @@ runtime/upgrade/
 # Local multi-account state (keys, tokens, per-account sandboxes)
 runtime/accounts.json
 runtime/accounts/
+runtime/pi-accounts/
 runtime/quota-home-*/

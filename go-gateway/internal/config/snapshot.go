@@ -165,6 +165,12 @@ type Snapshot struct {
 	ResinHost                       string
 	AccountPlanTierHint             string
 	AccountPlanTierOverride         string
+	PiUltraEnabled                  string
+	PiBin                           string
+	PiAccountsDir                   string
+	PiUseDefaultAgentDir            bool
+	PiMaxWorkers                    int
+	PiIdleTtlSec                    int
 }
 
 // DashboardPeerConfig describes a peer gateway instance aggregated into the primary dashboard.
@@ -632,6 +638,12 @@ func LoadFromEnv() *Snapshot {
 		ResinHost:                       EnvStr("AGY_RESIN_HOST", "resin:2260"),
 		AccountPlanTierHint:             strings.TrimSpace(os.Getenv("AGY_ACCOUNT_PLAN_TIER_HINT")),
 		AccountPlanTierOverride:         strings.TrimSpace(os.Getenv("AGY_ACCOUNT_PLAN_TIER_OVERRIDE")),
+		PiUltraEnabled:                  EnvStr("AGY_PI_ULTRA_ENABLED", "auto"),
+		PiBin:                           EnvStr("AGY_PI_BIN", "pi"),
+		PiAccountsDir:                   EnvStr("AGY_PI_ACCOUNTS_DIR", filepath.Join(home, "runtime", "pi-accounts")),
+		PiUseDefaultAgentDir:            EnvBool("AGY_PI_USE_DEFAULT_AGENT_DIR", true),
+		PiMaxWorkers:                    EnvInt("AGY_PI_MAX_WORKERS", 12),
+		PiIdleTtlSec:                    EnvInt("AGY_PI_IDLE_TTL_SEC", 600),
 	}
 }
 

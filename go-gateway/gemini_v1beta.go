@@ -269,6 +269,21 @@ func (gs *GatewayServer) handleGeminiV1Beta(w http.ResponseWriter, r *http.Reque
 		rest := strings.TrimPrefix(cleanPath, "/v1beta/models/")
 		rest = strings.TrimPrefix(rest, "models/")
 		rest = strings.TrimSpace(rest)
+		if IsPiUltraModelName(rest) {
+			if piSel, okPi := ResolvePiUltraModel(rest); okPi {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"name":                       "models/" + piSel.Spec.ID,
+					"displayName":                piSel.Spec.DisplayName,
+					"inputTokenLimit":            piSel.Spec.ContextWindow,
+					"outputTokenLimit":           piSel.Spec.MaxOutput,
+					"supportedGenerationMethods": []string{"generateContent", "streamGenerateContent"},
+				})
+				return
+			}
+			writeGeminiError(w, http.StatusNotFound, fmt.Sprintf("models/%s is not found for API version v1beta", rest))
+			return
+		}
 		if rest == "" || strings.ContainsAny(rest, ":/") {
 			writeGeminiError(w, http.StatusNotFound, "Model resource not found")
 			return
@@ -304,6 +319,16 @@ func (gs *GatewayServer) handleGeminiV1Beta(w http.ResponseWriter, r *http.Reque
 		}
 		rawModel := strings.TrimPrefix(strings.TrimSpace(rest[:colon]), "models/")
 		action := strings.TrimSpace(rest[colon+1:])
+		if IsPiUltraModelName(rawModel) || (hasExplicitPiUltraChannelHeader(r) && (action == "generateContent" || action == "streamGenerateContent")) {
+			if allowed, _ := callerCanAccessPiUltra(r); !allowed {
+				writeAccountRouteError(w, r.URL.Path, http.StatusForbidden, "permission_error", "pi_ultra_scope_denied",
+					"Account/group-scoped API keys or headers cannot access the isolated pi-ultra/* lane")
+				return
+			}
+			writePiUltraError(w, r.URL.Path, http.StatusServiceUnavailable, "service_unavailable",
+				"pi-ultra lane requires official pi CLI (@earendil-works/pi-coding-agent >= 1.9.0) installed in PATH", true)
+			return
+		}
 		if rawModel == "" || strings.ContainsAny(rawModel, ":/") {
 			writeGeminiError(w, http.StatusBadRequest, "Invalid model identifier in path")
 			return
@@ -326,6 +351,11 @@ func (gs *GatewayServer) handleGeminiV1Beta(w http.ResponseWriter, r *http.Reque
 
 func (gs *GatewayServer) handleGeminiListModels(w http.ResponseWriter, r *http.Request) {
 	models, boundAccID := GlobalAccountManager.FilterGeminiModelsForRequest(r, ListGeminiModelsForAPI())
+	if allowed, _ := callerCanAccessPiUltra(r); allowed {
+		if piModels := GlobalPiUltraManager.ListGeminiModelsForAPI(); len(piModels) > 0 {
+			models = append(models, filterModelsByClientKey(r, piModels, "name")...)
+		}
+	}
 	if boundAccID != "" {
 		w.Header().Set("X-Agy-Account", boundAccID)
 	}
