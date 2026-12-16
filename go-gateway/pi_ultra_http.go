@@ -319,6 +319,7 @@ func normalizePiUltraRequest(r *http.Request, path string, body map[string]any, 
 	if len(req.PiMessages) == 0 && len(req.TrailingToolResults) == 0 {
 		return nil, errors.New("request contains no messages")
 	}
+	ensurePiImageMessagesHaveText(req)
 
 	cid := DetectClientIdentity(r, body, req.SessionKey, req.SystemPrompt, req.SystemPrompt, body["tools"])
 	if cid.ID == "" {
@@ -354,6 +355,43 @@ func normalizePiUltraRequest(r *http.Request, path string, body map[string]any, 
 		req.HistoryPrefixHash = hashPiMessages(req.PiMessages[:len(req.PiMessages)-1])
 	}
 	return req, nil
+}
+
+// ensurePiImageMessagesHaveText prevents Google Interactions API 400
+// ("Missing text in content of type text", earendil-works/pi#12964) when a
+// user message contains only image blocks with no non-empty text part.
+func ensurePiImageMessagesHaveText(req *piNormalizedRequest) {
+	if req == nil {
+		return
+	}
+	for _, msg := range req.PiMessages {
+		role, _ := msg["role"].(string)
+		if role != "user" {
+			continue
+		}
+		parts, ok := msg["content"].([]map[string]any)
+		if !ok || len(parts) == 0 {
+			continue
+		}
+		hasImage := false
+		hasNonEmptyText := false
+		for _, part := range parts {
+			switch t, _ := part["type"].(string); t {
+			case "image":
+				hasImage = true
+			case "text":
+				if txt, _ := part["text"].(string); strings.TrimSpace(txt) != "" {
+					hasNonEmptyText = true
+				}
+			}
+		}
+		if hasImage && !hasNonEmptyText {
+			msg["content"] = append(parts, map[string]any{"type": "text", "text": "[image]"})
+		}
+	}
+	if len(req.LastUserImages) > 0 && strings.TrimSpace(req.LastUserText) == "" {
+		req.LastUserText = "[image]"
+	}
 }
 
 func extractPiMaxOutputTokens(body map[string]any) int64 {
@@ -1454,7 +1492,7 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 			if shouldPiPreStreamFailover(status, errType) {
 				return true
 			}
-			if errType == "overloaded_error" && overloadedFailovers == 0 && time.Since(req.StartedAt) < piOverloadedFastFailoverMaxElapsed {
+			if (errType == "overloaded_error" || errType == "transient_upstream_error") && overloadedFailovers == 0 && time.Since(req.StartedAt) < piOverloadedFastFailoverMaxElapsed {
 				overloadedFailovers++
 				return true
 			}

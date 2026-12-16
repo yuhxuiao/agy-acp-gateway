@@ -240,6 +240,16 @@ if "--mode" in args and "rpc" in args:
                 emit({"type": "agent_settled", "aborted": False})
                 continue
 
+            if agent_dir and os.path.exists(os.path.join(agent_dir, "fail_malformed")):
+                emit({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "error",
+                    "errorMessage": "Model generated a malformed response that could not be parsed. Please retry the request.",
+                    "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 0},
+                    "content": []
+                }})
+                emit({"type": "agent_settled", "aborted": False})
+                continue
+
             if agent_dir and os.path.exists(os.path.join(agent_dir, "crash_mid_turn")):
                 sys.exit(2)
 
@@ -3141,5 +3151,207 @@ func TestPiUltraV2810Overloaded503AndClientCancelHardening(t *testing.T) {
 	gs.ServeHTTP(rec4, req4)
 	if rec4.Code != http.StatusBadGateway {
 		t.Fatalf("expected HTTP 502 on abrupt pre-stream worker crash, got %d %s", rec4.Code, rec4.Body.String())
+	}
+}
+
+func TestPiUltraV2811QuotaBalancedMalformedRetryAndImageOnlyGuard(t *testing.T) {
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	dashHandler := gs.DashboardOnlyHandler()
+
+	for _, id := range []string{"acc-lo", "acc-mid", "acc-hi", "acc-unk"} {
+		rec := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts", map[string]any{"id": id, "label": id})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("create %s: %d %s", id, rec.Code, rec.Body.String())
+		}
+		markFakePiAccountReady(t, mgr, id)
+	}
+	f := false
+	if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "default", Enabled: &f}); err != nil {
+		t.Fatalf("disable default: %v", err)
+	}
+
+	// Set remaining quotas: acc-lo=30%, acc-mid=60%, acc-hi=85%, acc-unk=nil (gets avg=58.33%).
+	setRem := func(id string, rem float64) {
+		r := rem
+		u := 100.0 - rem
+		mgr.mu.Lock()
+		mgr.accounts[id].LastQuota = &PiUltraQuotaSnapshot{
+			Status:              PiQuotaStateKnown,
+			RemainingPercentage: &r,
+			UsedPercentage:      &u,
+			CheckedAt:           time.Now().Unix(),
+		}
+		mgr.mu.Unlock()
+	}
+	setRem("acc-lo", 30.0)
+	setRem("acc-mid", 60.0)
+	setRem("acc-hi", 85.0)
+
+	// 1. Update routing to quota-balanced via HTTP API and verify ordering + inflight spread.
+	recStrat := postDashJSON(t, dashHandler, "/api/pi-ultra/routing", map[string]any{
+		"strategy":      "quota-balanced",
+		"stickySession": false,
+		"failoverOn429": true,
+	})
+	if recStrat.Code != http.StatusOK || !strings.Contains(recStrat.Body.String(), `"strategy":"quota-balanced"`) {
+		t.Fatalf("set quota-balanced failed: %d %s", recStrat.Code, recStrat.Body.String())
+	}
+
+	a1, _, rel1, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a1.ID != "acc-hi" {
+		t.Fatalf("expected quota-balanced #1 to pick acc-hi (85%%), got acc=%+v err=%v", a1, err)
+	}
+	// Hold 5 inflight on acc-hi -> effective score 85 - 25 = 60, tie-broken / beaten when 6th inflight makes 55 < acc-mid(60).
+	held := []func(){rel1}
+	for i := 0; i < 5; i++ {
+		held = append(held, mgr.AcquireInflight("acc-hi"))
+	}
+	a2, _, rel2, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a2.ID != "acc-mid" {
+		t.Fatalf("expected quota-balanced burst spread to pick acc-mid (60%% vs acc-hi 55%%), got acc=%+v err=%v", a2, err)
+	}
+	rel2()
+	// Hold 1 inflight on acc-mid (score 55) -> acc-unk (avg known 58.33%) should beat both acc-mid (55) and acc-hi (55) and acc-lo (30)!
+	held = append(held, mgr.AcquireInflight("acc-mid"))
+	a3, _, rel3, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a3.ID != "acc-unk" {
+		t.Fatalf("expected quota-balanced unknown-quota fallback avg (58.3%%) to pick acc-unk, got acc=%+v err=%v", a3, err)
+	}
+	rel3()
+	for _, rel := range held {
+		rel()
+	}
+
+	// 2. RecordSuccess MUST clear expired CooldownReason while keeping active future cooldowns intact.
+	mgr.mu.Lock()
+	mgr.accounts["acc-hi"].CooldownUntil = time.Now().Unix() - 10
+	mgr.accounts["acc-hi"].CooldownReason = "upstream_overloaded_503"
+	mgr.accounts["acc-lo"].CooldownUntil = time.Now().Unix() + 120
+	mgr.accounts["acc-lo"].CooldownReason = "rate_limit_429"
+	mgr.mu.Unlock()
+
+	mgr.RecordSuccess("acc-hi", 10, 5, 0, 0)
+	mgr.RecordSuccess("acc-lo", 10, 5, 0, 0)
+
+	mgr.mu.RLock()
+	hiCD, hiReason := mgr.accounts["acc-hi"].CooldownUntil, mgr.accounts["acc-hi"].CooldownReason
+	loCD, loReason := mgr.accounts["acc-lo"].CooldownUntil, mgr.accounts["acc-lo"].CooldownReason
+	mgr.mu.RUnlock()
+	if hiCD != 0 || hiReason != "" {
+		t.Fatalf("expected expired cooldown cleared on RecordSuccess, got until=%d reason=%q", hiCD, hiReason)
+	}
+	if loCD <= time.Now().Unix() || loReason != "rate_limit_429" {
+		t.Fatalf("expected active future cooldown preserved on RecordSuccess, got until=%d reason=%q", loCD, loReason)
+	}
+	_ = mgr.ClearCooldown("acc-lo")
+
+	// 3. Malformed response (#12987): no account cooldown, fast pre-stream retry recovers 200 OK on healthy peer;
+	//    when all accounts fail malformed, returns HTTP 503 transient_upstream_error (retryable).
+	mgr.mu.RLock()
+	hiDir := mgr.accounts["acc-hi"].AgentDir
+	midDir := mgr.accounts["acc-mid"].AgentDir
+	mgr.mu.RUnlock()
+	if err := os.WriteFile(filepath.Join(hiDir, "fail_malformed"), []byte("1"), 0600); err != nil {
+		t.Fatalf("write fail_malformed: %v", err)
+	}
+	for _, id := range []string{"acc-lo", "acc-unk"} {
+		_, _ = mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: id, Enabled: &f})
+	}
+
+	recM1 := httptest.NewRecorder()
+	reqM1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages",
+		strings.NewReader(`{"model":"pi-ultra/gemini-4-neon","stream":false,"messages":[{"role":"user","content":"malformed-recover"}]}`))
+	reqM1.Header.Set("Content-Type", "application/json")
+	reqM1.Header.Set("X-Session-Id", "sess-malformed-1")
+	gs.ServeHTTP(recM1, reqM1)
+	if recM1.Code != http.StatusOK {
+		t.Fatalf("expected 200 after fast malformed-response retry, got %d %s", recM1.Code, recM1.Body.String())
+	}
+	if gotAcc := recM1.Header().Get("X-Agy-Pi-Account"); gotAcc != "acc-mid" {
+		t.Fatalf("expected malformed retry to land on acc-mid, got %q", gotAcc)
+	}
+	mgr.mu.RLock()
+	hiCDMal := mgr.accounts["acc-hi"].CooldownUntil
+	mgr.mu.RUnlock()
+	if hiCDMal > time.Now().Unix() {
+		t.Fatalf("malformed response should NOT put account into cooldown, got until=%d", hiCDMal)
+	}
+
+	// Both acc-hi and acc-mid fail malformed -> returns HTTP 503 transient_upstream_error (retryable).
+	if err := os.WriteFile(filepath.Join(midDir, "fail_malformed"), []byte("1"), 0600); err != nil {
+		t.Fatalf("write mid fail_malformed: %v", err)
+	}
+	recM2 := httptest.NewRecorder()
+	reqM2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages",
+		strings.NewReader(`{"model":"pi-ultra/gemini-4-neon","stream":false,"messages":[{"role":"user","content":"malformed-all"}]}`))
+	reqM2.Header.Set("Content-Type", "application/json")
+	reqM2.Header.Set("X-Session-Id", "sess-malformed-2")
+	gs.ServeHTTP(recM2, reqM2)
+	if recM2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected HTTP 503 on persistent malformed response, got %d %s", recM2.Code, recM2.Body.String())
+	}
+	if !strings.Contains(recM2.Body.String(), `"transient_upstream_error"`) {
+		t.Fatalf("expected transient_upstream_error, got %s", recM2.Body.String())
+	}
+	if recM2.Header().Get("x-should-retry") == "false" {
+		t.Fatalf("malformed response 503 must remain retryable")
+	}
+
+	// 4. Image-only user turn (#12964 guard): Anthropic + OpenAI Chat MUST inject non-empty placeholder text "[image]".
+	_ = os.Remove(filepath.Join(hiDir, "fail_malformed"))
+	tinyPNG := base64.StdEncoding.EncodeToString([]byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a})
+	recImg := httptest.NewRecorder()
+	imgPayload := fmt.Sprintf(`{"model":"pi-ultra/gemini-4-carbon","stream":false,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"%s"}}]}]}`, tinyPNG)
+	reqImg := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", strings.NewReader(imgPayload))
+	reqImg.Header.Set("Content-Type", "application/json")
+	reqImg.Header.Set("X-Agy-Pi-Account", "acc-hi")
+	gs.ServeHTTP(recImg, reqImg)
+	if recImg.Code != http.StatusOK {
+		t.Fatalf("image-only Anthropic request failed: %d %s", recImg.Code, recImg.Body.String())
+	}
+	if !strings.Contains(recImg.Body.String(), "msg=[image]|") || !strings.Contains(recImg.Body.String(), "|imgs=1|") {
+		t.Fatalf("expected image-only turn to receive msg=[image] and imgs=1, got %s", recImg.Body.String())
+	}
+
+	// Multi-turn history with an earlier image-only user turn MUST also carry non-empty text in PiMessages.
+	normReq, err := normalizePiUltraRequest(
+		httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", nil),
+		"/v1/chat/completions",
+		map[string]any{
+			"model": "pi-ultra/gemini-4-carbon",
+			"messages": []any{
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + tinyPNG}},
+					},
+				},
+				map[string]any{"role": "assistant", "content": "I see a PNG."},
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + tinyPNG}},
+					},
+				},
+			},
+		},
+		"",
+		false,
+	)
+	if err != nil {
+		t.Fatalf("normalizePiUltraRequest image-only history failed: %v", err)
+	}
+	if normReq.LastUserText != "[image]" {
+		t.Fatalf("expected LastUserText=[image], got %q", normReq.LastUserText)
+	}
+	firstParts, _ := normReq.PiMessages[0]["content"].([]map[string]any)
+	foundPlaceholder := false
+	for _, p := range firstParts {
+		if p["type"] == "text" && p["text"] == "[image]" {
+			foundPlaceholder = true
+		}
+	}
+	if !foundPlaceholder {
+		t.Fatalf("expected historical image-only user turn to contain [image] text part, got %+v", firstParts)
 	}
 }

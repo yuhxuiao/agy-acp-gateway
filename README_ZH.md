@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  将 Google Antigravity CLI (<code>agy</code>) 转为标准 Anthropic、OpenAI、Gemini API，自带多账号管理后台。
+  将官方 Google Antigravity CLI (<code>agy</code>) 与 <strong>Google AI Ultra 第三方官方 OAuth 通道</strong> (<code>pi-ultra/*</code>，基于官方 Pi CLI) 转为标准 Anthropic、OpenAI、Gemini API，自带多账号池与监控后台。
 </p>
 
 <p align="center">
@@ -15,6 +15,7 @@
   <a href="#quick-start"><strong>快速开始</strong></a> &nbsp;·&nbsp;
   <a href="#client-setup"><strong>客户端配置</strong></a> &nbsp;·&nbsp;
   <a href="#models"><strong>模型与附件</strong></a> &nbsp;·&nbsp;
+  <a href="#pi-ultra-oauth"><strong>第三方 OAuth 通道</strong></a> &nbsp;·&nbsp;
   <a href="#image-generation"><strong>生图与改图</strong></a> &nbsp;·&nbsp;
   <a href="#multi-account"><strong>多账号管理</strong></a> &nbsp;·&nbsp;
   <a href="#configuration-reference"><strong>接口与配置</strong></a> &nbsp;·&nbsp;
@@ -23,19 +24,21 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+" />
-  <img src="https://img.shields.io/badge/API-Anthropic_%7C_OpenAI_%7C_Gemini-0856F5?style=flat-square" alt="APIs" />
-  <img src="https://img.shields.io/badge/Models-8_Chat_%2B_Image-7C3AED?style=flat-square" alt="9 Models" />
+  <img src="https://img.shields.io/badge/API-Anthropic_%7C_OpenAI_%7C_Gemini-0856F5?style=flat-square&logoColor=white" alt="APIs" />
+  <img src="https://img.shields.io/badge/Lanes-agy_ACP_%2B_Pi_Ultra_OAuth-0F766E?style=flat-square" alt="双官方通道" />
+  <img src="https://img.shields.io/badge/Models-8_Chat_%2B_Image_%2B_4_Pi_Ultra-7C3AED?style=flat-square" alt="模型数量" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
 </p>
 
 ---
 
-网关在 `:18890` 提供 AI 接口，在 `:18891` 提供网页后台，底层直接调用官方 `agy` 客户端收发请求：
+网关在 `:18890` 提供 AI 接口，在 `:18891` 提供网页后台，原生支持**两条完全隔离的官方上游通道**：
 
 - **多协议接口 (`:18890`)**：兼容 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、OpenAI `/v1/images/*`、Google Gemini `/v1beta`。
-- **9 个活跃模型**：包含 8 个对话模型（Gemini 4 Carbon / Neon / Hydrogen、Claude Opus/Sonnet 5.5、`gemini-pro-orchestrator` 系列）与 `gemini-3.1-flash-image` 生图模型（已退役的 `gemini-3.8-flash`、`gemini-4-argon`、`gpt-oss-120b-medium` 已平滑别名兼容）。
-- **多账号池 (`:18891`)**：集中管理多个 Google 账号，可按账号单独设置 HTTP/SOCKS5 代理、可用模型、专属 Key 与备用号顶替。
-- **单文件低内存**：单个可执行文件已内置网页后台，无外部依赖；空闲进程自动休眠，6 GB 内存可同时跑约 20 个 `Claude Code` / `Codex` 会话。
+- **官方 `agy` ACP 通道**：支持 8 个对话模型（Gemini 4 Carbon / Neon / Hydrogen、Claude Opus/Sonnet 5.5、`gemini-pro-orchestrator` 系列）与 `gemini-3.1-flash-image` 生图模型（已退役的 `gemini-3.8-flash`、`gemini-4-argon`、`gpt-oss-120b-medium` 已平滑别名兼容）。
+- **第三方官方 OAuth 通道 (`pi-ultra/*`)**：基于官方 `@earendil-works/pi-coding-agent` 接入 Google AI Ultra 第三方代理月度额度（官方浏览器 OAuth 登录、免 API Key、零二进制补丁），完整保留 `Claude Code`、`Codex`、`Pi`、`OpenCode` 等客户端原生工具循环；内置独立多账号池、分号代理与出口地区探活、月度余量监控、**余量优先 (`quota-balanced`)** 调度与 `429`/`503`/地区异常自动恢复。
+- **多账号池 (`:18891`)**：在一个后台统一管理双通道下的多个 Google 账号，支持分账号 HTTP/SOCKS5 代理、模型白名单、客户端专属 Key 与备用号顶替。
+- **单文件低内存**：核心网关单个可执行文件内置网页后台，无外部依赖；空闲进程自动休眠，6 GB 内存可同时跑约 20 个 `Claude Code` / `Codex` 会话。
 
 <p align="center">
   <picture>
@@ -227,6 +230,44 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 
 ---
 
+<a id="pi-ultra-oauth"></a>
+
+## 第三方官方 OAuth 通道 (`pi-ultra/*` · Google AI Ultra)
+
+除官方 `agy` ACP 外，网关现已内置一条**完全隔离的第三方官方 OAuth 通道**，底层调用官方 `@earendil-works/pi-coding-agent`（`>= 1.9.0`，`pi --mode rpc`），直接复用个人 **Google AI Ultra** 订阅自带的第三方 Agent 月度额度，并向所有四协议客户端统一开放。
+
+### 核心特点
+
+- **官方浏览器 OAuth、零补丁免 Key**：在 `:18891` 网页后台直接触发 Google 官方桌面端 OAuth 授权（`google-ai-ultra`），无需手动配置 API Key，也无需修改任何上游二进制。
+- **完整保留第三方客户端原生工具循环**：通过内置 `pi_ultra_bridge.js` 工具挂起中继，`Claude Code`、`Codex`、`Pi`、`OpenCode` 继续运行各自完整的本地工具、系统提示词与多轮上下文。
+- **多账号池与余量优先调度**：在 `:18891` -> **Pi Ultra** 即可添加多个 Ultra 账号，分账号绑定独立代理并一键探测出口 IP 与 Google 地区可用性（自动拦截 `HK` 等受限出口），实时监控各号月度剩余比例，支持 `余量优先 (quota-balanced)`、`轮询`、`最少并发`、`优先级加权`、`手动指定` 五种策略。
+- **高可用与缓存保护**：同一多轮会话自动粘性复用热进程保留 KV 缓存；遇到 `429`、地区受限、代理错误、快速 `503` 高负载与上游偶发解析异常时自动流前恢复或换区重试。
+
+### 启用步骤与支持模型
+
+1. 宿主机安装官方 Pi CLI（`npm i -g @earendil-works/pi-coding-agent`），或在构建 Docker 镜像时传入 `--build-arg INSTALL_PI_CLI=1`。
+2. 打开 `:18891` -> **Pi Ultra**，添加账号槽位并选择非受限地区代理，点 **授权登录** 在浏览器完成 Google 登录，将跳转后的 `http://127.0.0.1:...` 完整回调链接粘贴提交。
+3. 客户端向 `:18890` 任意协议接口传 `pi-ultra/` 前缀模型即可调用：
+
+| 模型 ID | 上下文窗口 | 支持思考档位后缀 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **`pi-ultra/gemini-4-carbon`** | `1M` | `-low`, `-medium`, `-high` | 旗舰编码与长上下文首选，隐式缓存命中稳居 ~90% |
+| **`pi-ultra/gemini-4-neon`** | `1M` | `-low`, `-medium`, `-high`, `-xhigh` | 高速主力推理模型 |
+| **`pi-ultra/gemini-4-hydrogen`** | `1M` | `-low`, `-medium`, `-high`, `-xhigh` | 轻量高吞吐模型 |
+| **`pi-ultra/gemini-3.5-flash-lite`** | `1M` | `-minimal`, `-low`, `-medium`, `-high` | 极速辅助与分类模型 |
+
+```bash
+# 示例：在 Claude Code 中直接调用 Google AI Ultra 第三方官方 OAuth 额度
+export ANTHROPIC_BASE_URL="http://127.0.0.1:18890"
+export ANTHROPIC_API_KEY="sk-your-master-key"
+export ANTHROPIC_MODEL="pi-ultra/gemini-4-carbon-high"
+claude
+```
+
+> **通道隔离与条款说明**：仅显式传入 `pi-ultra/*` 模型名（或请求头 `X-Agy-Channel: pi-ultra`）的请求才会进入本通道，与 `agy` ACP 账号、凭据和进程池严格隔离。Google AI Ultra 第三方月度额度遵循 Google [Unpaid Services 条款](https://ai.google.dev/gemini-api/terms#unpaid-services)。
+
+---
+
 <a id="image-generation"></a>
 
 ## 生图与改图 (`gemini-3.1-flash-image`)
@@ -336,7 +377,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-3.1-flash-image:generateCo
 | `:18890` | `POST /v1/chat/completions`, `/v1/responses` | OpenAI 对话与 Responses 接口 |
 | `:18890` | `POST /v1/images/generations`, `/v1/images/edits` | OpenAI 文生图与参考图改图接口 |
 | `:18890` | `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` | Google Gemini 原生接口 |
-| `:18891` | `GET /`, `/api/dashboard`, `/api/accounts*`, `/api/client-keys*`, `/api/upgrade*` | Web 管理面板、账号与客户端 Key 接口（需 `AGY_DASHBOARD_PASSWORD`，未设置时回退用主 Key） |
+| `:18891` | `GET /`, `/api/dashboard`, `/api/accounts*`, `/api/pi-ultra*`, `/api/client-keys*`, `/api/upgrade*` | Web 管理面板、ACP 与 Pi Ultra 双通道账号及客户端 Key 接口（需 `AGY_DASHBOARD_PASSWORD`，未设置时回退用主 Key） |
 | `:18891` | `GET /metrics` | Prometheus 监控指标（需 `AGY_DASHBOARD_PASSWORD`，未设置时回退用主 Key） |
 
 ### 常用环境变量 (`.env`)
@@ -449,6 +490,7 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.8.1` (2026-12-16)**：Pi Ultra 多账号池新增**余量优先 (`quota-balanced`)** 调度策略（按月度剩余额度自动拉平各号消耗并结合在途并发分散突发流量，面板支持一键切换）；将上游偶发 `malformed response` 识别为可重试 `503 transient_upstream_error` 并支持快速流前自愈（不误冷却健康账号）；`RecordSuccess` 自动清理已过期的残留 `CooldownReason`；为纯图片无文本用户消息补齐 `[image]` 占位文本防范 Google Interactions `400 Missing text`；并在中英文 README 补齐第三方官方 OAuth 通道完整介绍。
 - **`v2.8.0` (2026-12-15)**：新增基于官方 `@earendil-works/pi-coding-agent`（`pi --mode rpc`）的隔离 **Pi Ultra (`pi-ultra/*`)** 多账号通道，补齐多号调度、KV 缓存连续性与异常自愈加固：
   - **四协议 `pi-ultra/*` 接口与热进程池**：在 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、Gemini `/v1beta` 统一接入 `pi-ultra/gemini-4-neon`、`pi-ultra/gemini-4-carbon`、`pi-ultra/gemini-4-hydrogen` 与 `pi-ultra/gemini-3.5-flash-lite`（支持思考档位后缀），通过 `pi_ultra_bridge.js` 挂起恢复完整保留第三方客户端原生工具循环（默认 `AGY_PI_MAX_WORKERS=12`、`AGY_PI_IDLE_TTL_SEC=600`）。
   - **多账号池、额度监控与 `:18891` 面板对齐**：支持独立多账号浏览器 OAuth 授权、分账号代理预设与出口 IP/地区可用性实时探测（自动拦截 `HK` 等受限出口地区）、月度额度拉取、粘性会话、轮询/最小负载/权重分层/手动主号策略，以及主视图按账号/客户端/模型/会话统一筛选。

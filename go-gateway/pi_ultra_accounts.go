@@ -29,6 +29,7 @@ const (
 	piUltraLoginTTL    = 7 * 24 * time.Hour
 
 	PiRouteStrategyRoundRobin       = "round-robin"
+	PiRouteStrategyQuotaBalanced    = "quota-balanced"
 	PiRouteStrategyLeastLoaded      = "least-loaded"
 	PiRouteStrategyPriorityWeighted = "priority-weighted"
 	PiRouteStrategyManualActive     = "manual-active"
@@ -222,6 +223,8 @@ func normalizePiRouteStrategy(raw string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "", PiRouteStrategyRoundRobin, "rr":
 		return PiRouteStrategyRoundRobin, true
+	case PiRouteStrategyQuotaBalanced, "quota_balanced", "quota-first", "quota", "balance-quota":
+		return PiRouteStrategyQuotaBalanced, true
 	case PiRouteStrategyLeastLoaded, "least-load", "least_loaded", "smart":
 		return PiRouteStrategyLeastLoaded, true
 	case PiRouteStrategyPriorityWeighted, "priority_weighted", "weighted", "weighted-rr", "wrr", "priority", "fill-first":
@@ -2601,6 +2604,47 @@ func (m *PiUltraManager) AcquireAccountForRequest(opts PiUltraAcquireOptions) (*
 					}
 					chosen = best
 
+				case PiRouteStrategyQuotaBalanced:
+					// Pick the account with the highest remaining monthly quota percentage,
+					// applying a 5% per-inflight spread penalty so concurrent bursts distribute
+					// across healthy high-quota accounts rather than piling onto a single slot.
+					var knownSum float64
+					knownCnt := 0
+					for _, c := range candidates {
+						if c.LastQuota != nil && c.LastQuota.RemainingPercentage != nil {
+							knownSum += *c.LastQuota.RemainingPercentage
+							knownCnt++
+						}
+					}
+					fallbackRem := 50.0
+					if knownCnt > 0 {
+						fallbackRem = knownSum / float64(knownCnt)
+					}
+					var best *PiUltraAccount
+					bestScore := -math.MaxFloat64
+					bestOrd := 0
+					for step := 0; step < n; step++ {
+						ordIdx := (m.rrCursor + step) % n
+						c := candSet[m.order[ordIdx]]
+						if c == nil {
+							continue
+						}
+						rem := fallbackRem
+						if c.LastQuota != nil && c.LastQuota.RemainingPercentage != nil {
+							rem = *c.LastQuota.RemainingPercentage
+						}
+						score := rem - float64(m.inflight[c.ID])*5.0
+						if best == nil || score > bestScore+1e-6 {
+							best = c
+							bestScore = score
+							bestOrd = ordIdx
+						}
+					}
+					chosen = best
+					if n > 0 {
+						m.rrCursor = (bestOrd + 1) % n
+					}
+
 				case PiRouteStrategyLeastLoaded:
 					// Pick lowest inflight, tie-breaking by RR cursor order so ties spread evenly.
 					var best *PiUltraAccount
@@ -2758,6 +2802,11 @@ func (m *PiUltraManager) RecordSuccess(accountID string, inputTok, outputTok, ca
 	}
 	acc.AuthStatus = "ready"
 	acc.LastError = ""
+	now := time.Now().Unix()
+	if acc.CooldownUntil <= now && (acc.CooldownUntil != 0 || acc.CooldownReason != "") {
+		acc.CooldownUntil = 0
+		acc.CooldownReason = ""
+	}
 	acc.RequestCount++
 	acc.InputTokens += inputTok
 	acc.OutputTokens += outputTok
@@ -2819,6 +2868,8 @@ func (m *PiUltraManager) RecordFailure(accountID, resolvedProxy, errMsg string) 
 		strings.Contains(lower, "http 503") ||
 		strings.Contains(lower, "status 503") ||
 		strings.HasPrefix(lower, "503")
+	isMalformedResp := strings.Contains(lower, "malformed response") ||
+		strings.Contains(lower, "could not be parsed")
 
 	safeMsg := redactAccountErrorString(errMsg, resolvedProxy)
 	m.mu.Lock()
@@ -2912,6 +2963,8 @@ func (m *PiUltraManager) RecordFailure(accountID, resolvedProxy, errMsg string) 
 		return 502, "proxy_error", safeMsg, false
 	case isUpstreamOverloaded:
 		return http.StatusServiceUnavailable, "overloaded_error", safeMsg, false
+	case isMalformedResp:
+		return http.StatusServiceUnavailable, "transient_upstream_error", safeMsg, false
 	default:
 		return 502, "api_error", safeMsg, false
 	}

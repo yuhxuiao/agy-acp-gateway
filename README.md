@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  Turn the Google Antigravity CLI (<code>agy</code>) into standard Anthropic, OpenAI, and Gemini APIs, with a web console for multi-account management.
+  Turn the official Google Antigravity CLI (<code>agy</code>) and <strong>Google AI Ultra third-party OAuth</strong> (<code>pi-ultra/*</code> via official Pi CLI) into standard Anthropic, OpenAI, and Gemini APIs, with a web console for multi-account management.
 </p>
 
 <p align="center">
@@ -15,6 +15,7 @@
   <a href="#quick-start"><strong>Quick Start</strong></a> &nbsp;·&nbsp;
   <a href="#client-setup"><strong>Client Setup</strong></a> &nbsp;·&nbsp;
   <a href="#models"><strong>Models &amp; Files</strong></a> &nbsp;·&nbsp;
+  <a href="#pi-ultra-oauth"><strong>Pi Ultra OAuth</strong></a> &nbsp;·&nbsp;
   <a href="#image-generation"><strong>Image Gen</strong></a> &nbsp;·&nbsp;
   <a href="#multi-account"><strong>Multi-Account</strong></a> &nbsp;·&nbsp;
   <a href="#configuration-reference"><strong>Config &amp; API</strong></a> &nbsp;·&nbsp;
@@ -23,19 +24,21 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+" />
-  <img src="https://img.shields.io/badge/API-Anthropic_%7C_OpenAI_%7C_Gemini-0856F5?style=flat-square" alt="APIs" />
-  <img src="https://img.shields.io/badge/Models-8_Chat_%2B_Image-7C3AED?style=flat-square" alt="9 Models" />
+  <img src="https://img.shields.io/badge/API-Anthropic_%7C_OpenAI_%7C_Gemini-0856F5?style=flat-square&logoColor=white" alt="APIs" />
+  <img src="https://img.shields.io/badge/Lanes-agy_ACP_%2B_Pi_Ultra_OAuth-0F766E?style=flat-square" alt="Dual Official Lanes" />
+  <img src="https://img.shields.io/badge/Models-8_Chat_%2B_Image_%2B_4_Pi_Ultra-7C3AED?style=flat-square" alt="Models" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
 </p>
 
 ---
 
-The gateway serves AI APIs on `:18890` and a web admin console on `:18891`. All upstream traffic goes directly through the official `agy` client:
+The gateway serves AI APIs on `:18890` and a web admin console on `:18891`, supporting **two isolated official upstream lanes** out of the box:
 
 - **Multi-Protocol APIs (`:18890`)**: Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` and `/v1/responses`, OpenAI `/v1/images/*`, and Google Gemini `/v1beta`.
-- **9 Active Models**: 8 chat models (Gemini 4 Carbon / Neon / Hydrogen, Claude Opus/Sonnet 5.5, `gemini-pro-orchestrator` series) plus `gemini-3.1-flash-image` for image generation and editing (retired `gemini-3.8-flash`, `gemini-4-argon`, and `gpt-oss-120b-medium` are aliased cleanly).
-- **Multi-Account Pool (`:18891`)**: Manage multiple Google accounts in one place, with per-account HTTP/SOCKS5 proxies, model allowlists, restricted API keys, and standby failover.
-- **Single Binary, Low RAM**: One static binary with the web UI built in and zero runtime dependencies. Idle workers hibernate automatically so a 6 GB server can run ~20 concurrent `Claude Code` or `Codex` sessions.
+- **Official `agy` ACP Lane**: 8 active chat models (Gemini 4 Carbon / Neon / Hydrogen, Claude Opus/Sonnet 5.5, `gemini-pro-orchestrator` series) plus `gemini-3.1-flash-image` for image generation and editing (retired `gemini-3.8-flash`, `gemini-4-argon`, and `gpt-oss-120b-medium` are aliased cleanly).
+- **Official Third-Party OAuth Lane (`pi-ultra/*`)**: Integrates Google's official third-party agent OAuth program via `@earendil-works/pi-coding-agent` (`google-ai-ultra` monthly allowance, zero API keys, zero binary patching). Preserves native tool-calling loops for `Claude Code`, `Codex`, `Pi`, and `OpenCode` with independent multi-account OAuth login, per-account proxy & exit-region verification, monthly quota monitoring, **Quota-Balanced** scheduling, and automatic failover.
+- **Multi-Account Pool (`:18891`)**: Manage multiple Google accounts across both lanes in one console, with per-account HTTP/SOCKS5 proxies, model allowlists, restricted API keys, and standby failover.
+- **Single Binary, Low RAM**: One static binary with the web UI built in and zero runtime dependencies for the core gateway. Idle workers hibernate automatically so a 6 GB server can run ~20 concurrent `Claude Code` or `Codex` sessions.
 
 <p align="center">
   <picture>
@@ -227,6 +230,44 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 
 ---
 
+<a id="pi-ultra-oauth"></a>
+
+## Third-Party Official OAuth Lane (`pi-ultra/*` via Google AI Ultra)
+
+Alongside `agy` ACP, the gateway supports an **isolated third-party OAuth lane** powered by the official `@earendil-works/pi-coding-agent` (`>= 1.9.0`, `pi --mode rpc`) to consume personal **Google AI Ultra** monthly allowances directly across all four API protocols.
+
+### Why Use the `pi-ultra/*` Lane
+
+- **Official Third-Party OAuth, Zero Binary Patching**: Authenticates with Google's approved desktop OAuth flow (`google-ai-ultra`) directly inside the `:18891` web console.
+- **Client-Native Tool Loops Preserved**: `Claude Code`, `Codex`, `Pi`, and `OpenCode` keep their own tools, system prompts, and agent loops via the embedded `pi_ultra_bridge.js` parked tool-call relay.
+- **Multi-Account Pool & Quota Balancing**: Add multiple Google AI Ultra accounts in `:18891` -> **Pi Ultra**, assign independent proxies with 1-click exit-IP & Google region verification (automatically flags restricted regions such as `HK`), track monthly remaining quota, and switch live between `quota-balanced` (auto-levels usage across accounts by remaining quota), `round-robin`, `least-loaded`, `priority-weighted`, and `manual-active`.
+- **Resilient Pre-Stream Recovery**: Sticky sessions keep prompt KV caches warm across multi-turn tool calls, while `429`, geo-block, proxy errors, fast `503` high-demand spikes, and transient malformed responses automatically recover or rotate sessions to healthy regions.
+
+### Setup & Supported `pi-ultra/*` Models
+
+1. Install official Pi CLI (`npm i -g @earendil-works/pi-coding-agent`) on host, or build Docker with `--build-arg INSTALL_PI_CLI=1`.
+2. Open `:18891` -> **Pi Ultra** tab -> add account slots, pick a non-restricted proxy, click **Authorize** to complete Google OAuth in your browser, and paste the `http://127.0.0.1:...` callback URL.
+3. Call any endpoint on `:18890` with the `pi-ultra/` model prefix:
+
+| Model ID | Context Window | Thinking Suffixes | Notes |
+| :--- | :--- | :--- | :--- |
+| **`pi-ultra/gemini-4-carbon`** | `1M` | `-low`, `-medium`, `-high` | Strongest coding quality & ~90% implicit cache stability |
+| **`pi-ultra/gemini-4-neon`** | `1M` | `-low`, `-medium`, `-high`, `-xhigh` | Fast reasoning workhorse |
+| **`pi-ultra/gemini-4-hydrogen`** | `1M` | `-low`, `-medium`, `-high`, `-xhigh` | High-throughput lightweight tier |
+| **`pi-ultra/gemini-3.5-flash-lite`** | `1M` | `-minimal`, `-low`, `-medium`, `-high` | Lowest-latency utility model |
+
+```bash
+# Example: use Google AI Ultra monthly allowance in Claude Code
+export ANTHROPIC_BASE_URL="http://127.0.0.1:18890"
+export ANTHROPIC_API_KEY="sk-your-master-key"
+export ANTHROPIC_MODEL="pi-ultra/gemini-4-carbon-high"
+claude
+```
+
+> **Isolation & Terms**: Only requests explicitly targeting `pi-ultra/*` (or header `X-Agy-Channel: pi-ultra`) enter this lane; regular `agy` ACP accounts, credentials, and workers stay strictly separated. Usage under the Google AI Ultra third-party allowance follows Google's [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services).
+
+---
+
 <a id="image-generation"></a>
 
 ## Image Generation & Editing (`gemini-3.1-flash-image`)
@@ -336,7 +377,7 @@ Switch routing modes from the top bar: `round-robin` (default), `fill-first`, `w
 | `:18890` | `POST /v1/chat/completions`, `/v1/responses` | OpenAI Chat & Responses APIs |
 | `:18890` | `POST /v1/images/generations`, `/v1/images/edits` | OpenAI Image Generation & Edit APIs |
 | `:18890` | `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` | Google Gemini REST API |
-| `:18891` | `GET /`, `/api/dashboard`, `/api/accounts*`, `/api/client-keys*`, `/api/upgrade*` | Web console, account & client-key APIs (`AGY_DASHBOARD_PASSWORD`, or master key when unset) |
+| `:18891` | `GET /`, `/api/dashboard`, `/api/accounts*`, `/api/pi-ultra*`, `/api/client-keys*`, `/api/upgrade*` | Web console, ACP & Pi Ultra account pools, and client-key APIs (`AGY_DASHBOARD_PASSWORD`, or master key when unset) |
 | `:18891` | `GET /metrics` | Prometheus metrics (`AGY_DASHBOARD_PASSWORD`, or master key when unset) |
 
 ### Common `.env` Settings
@@ -449,6 +490,7 @@ Text PDFs work out of the box on all models. Scanned PDFs, audio, and video requ
 
 ## Recent Releases
 
+- **`v2.8.1` (2026-12-16)**: Added **Quota-Balanced (`quota-balanced`)** remaining-allowance scheduling for the Pi Ultra multi-account pool (`go-gateway/pi_ultra_accounts.go` + `:18891` selector, preferring highest remaining quota with inflight burst spread), classified Google's transient `malformed response` errors as retryable `503 transient_upstream_error` with bounded fast pre-stream recovery (without cooling healthy accounts), cleared expired `CooldownReason` fields on `RecordSuccess`, added an image-only user message placeholder guard (`[image]`) to prevent Google Interactions `400 Missing text` rejections, and documented the third-party official OAuth lane prominently in both READMEs.
 - **`v2.8.0` (2026-12-15)**: Added the isolated **Pi Ultra (`pi-ultra/*`)** multi-account lane backed by the official `@earendil-works/pi-coding-agent` (`pi --mode rpc`) alongside full multi-account pooling, KV-cache preservation, and error-recovery hardening:
   - **Multi-Protocol `pi-ultra/*` API & Isolated Worker Pool**: Exposed `pi-ultra/gemini-4-neon`, `pi-ultra/gemini-4-carbon`, `pi-ultra/gemini-4-hydrogen`, and `pi-ultra/gemini-3.5-flash-lite` (with thinking-tier suffixes) across Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` & `/v1/responses`, and Gemini `/v1beta`, keeping client tool loops intact via `pi_ultra_bridge.js` parked tool-call relay (`AGY_PI_MAX_WORKERS=12`, `AGY_PI_IDLE_TTL_SEC=600`).
   - **Multi-Account Pool, Quota & `:18891` Dashboard Parity**: Added isolated per-account OAuth sign-in, proxy presets with live exit-IP & Google-region probing (flagging blocked regions such as `HK`), quota tracking, sticky sessions, Round-Robin / Least-Loaded / Priority-Weighted / Manual-Active scheduling, and unified main-view telemetry filters (account / client / model / session).
