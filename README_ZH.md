@@ -35,7 +35,7 @@
 网关在 `:18890` 提供 AI 接口，在 `:18891` 提供网页后台，原生支持**两条完全隔离的官方上游通道**：
 
 - **多协议接口 (`:18890`)**：兼容 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、OpenAI `/v1/images/*`、Google Gemini `/v1beta`。
-- **官方 `agy` ACP 通道**：支持 8 个对话模型（Gemini 4 Carbon / Neon / Hydrogen、Claude Opus/Sonnet 5.5、`gemini-pro-orchestrator` 系列）与 `gemini-3.1-flash-image` 生图模型（已退役的 `gemini-3.8-flash`、`gemini-4-argon`、`gpt-oss-120b-medium` 已平滑别名兼容）。
+- **官方 `agy` ACP 通道**：支持 9 个对话模型（Gemini 4 Carbon / Neon / Hydrogen、Gemini Helium、Claude Opus/Sonnet 5.5、`gemini-pro-orchestrator` 系列）与 `gemini-3.1-flash-image` 生图模型（已退役的 `gemini-3.8-flash`、`gemini-4-argon`、`gpt-oss-120b-medium` 已平滑别名兼容）。
 - **第三方官方 OAuth 通道 (`pi-ultra/*`)**：基于官方 `@earendil-works/pi-coding-agent` 接入 Google AI Ultra 第三方代理月度额度（官方浏览器 OAuth 登录、免 API Key、零二进制补丁），完整保留 `Claude Code`、`Codex`、`Pi`、`OpenCode` 等客户端原生工具循环；内置独立多账号池、分号代理与出口地区探活、月度余量监控、**余量优先 (`quota-balanced`)** 调度与 `429`/`503`/地区异常自动恢复。
 - **多账号池 (`:18891`)**：在一个后台统一管理双通道下的多个 Google 账号，支持分账号 HTTP/SOCKS5 代理、模型白名单、客户端专属 Key 与备用号顶替。
 - **单文件低内存**：核心网关单个可执行文件内置网页后台，无外部依赖；空闲进程自动休眠，6 GB 内存可同时跑约 20 个 `Claude Code` / `Codex` 会话。
@@ -210,6 +210,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 | **`gemini-4-carbon`** *(默认)* | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `carbon` |
 | **`gemini-4-neon`** | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high`, `xhigh` | `neon` |
 | **`gemini-4-hydrogen`** | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high`, `xhigh` | `hydrogen`, `gemini-flash`, `gemini-2.5-flash*` |
+| **`gemini-helium`** | Gemini 池 | [512K](https://antigravity.google/docs/models/) | `low`, `medium`, `high`, `xhigh` | `helium` |
 | **`claude-opus-5-5`** | Claude / GPT 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `agy-opus` |
 | **`claude-sonnet-5-5`** | Claude / GPT 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `agy-sonnet` |
 | **`gemini-pro-orchestrator`** | Gemini 池 | `1M`（建议 `<=900K`） | 固定 `high` | `gemini-pro-orchestrator*` |

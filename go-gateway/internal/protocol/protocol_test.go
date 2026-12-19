@@ -112,3 +112,16 @@ func TestV245_RetiredModelResolutionAndHistoricalLookup(t *testing.T) {
 		t.Fatalf("ModelOrRetiredOrDefault(unknown) = %+v, want default %q", fallback, ModelOrDefault("").ID)
 	}
 }
+
+func TestHeliumDefaultAndServedModel(t *testing.T) {
+	prev := RuntimeSettings{RouteClaudeNames: routeClaudeNames, ExposeTierModels: exposeTierModels, DefaultModelID: DefaultModelID}
+	t.Cleanup(func() { Configure(prev) })
+	Configure(RuntimeSettings{DefaultModelID: "gemini-helium"})
+	sel := ResolveRequestedModel("", nil)
+	if sel.Explicit || sel.Model.ID != "gemini-helium" || sel.Model.QuotaGroup != "gemini" {
+		t.Fatalf("unexpected default selection: %+v", sel)
+	}
+	if m, tier := ModelFromEnumOrServed(-1, "models/gemini-helium-xhigh"); m != sel.Model || tier != "xhigh" {
+		t.Fatalf("unexpected served model: %+v tier=%q", m, tier)
+	}
+}

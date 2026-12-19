@@ -60,6 +60,7 @@ func TestGeminiModelsListGetAndPagination(t *testing.T) {
 	// Single model lookup (exact, models/ prefix, tier suffix, and 404 unknown)
 	for _, p := range []string{
 		"/v1beta/models/gemini-4-carbon",
+		"/v1beta/models/gemini-helium-xhigh",
 		"/v1beta/models/models/gemini-4-hydrogen-xhigh",
 	} {
 		gr, errG := http.Get(srv.URL + p)

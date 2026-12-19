@@ -291,3 +291,26 @@ func TestNeonXHighAndProtocolsLiveFakeACP(t *testing.T) {
 		t.Fatalf("/v1beta/models missing models/gemini-4-neon: %s", string(vRaw))
 	}
 }
+
+func TestHeliumXHighLiveFakeACP(t *testing.T) {
+	setupM2IsolatedEnv(t)
+	t.Setenv("FAKE_ACP_WRITE_DB", "1")
+	baseURL, gs := startCarbonTestGateway(t)
+	status, body, raw := m2PostMessages(t, baseURL, "helium-e2e", "helium-xhigh", nil, []map[string]any{
+		{"role": "user", "content": "hello helium"},
+	})
+	if status != 200 || body["model"] != "gemini-helium" || !strings.Contains(string(raw), "FAKE_OK model=gemini-helium tier=xhigh") {
+		t.Fatalf("Helium request failed: status=%d body=%s", status, raw)
+	}
+	sess := m2FindSession(gs, "helium-e2e")
+	if sess == nil {
+		t.Fatal("expected Helium session")
+	}
+	sess.mu.Lock()
+	sid := sess.SessionID
+	sess.mu.Unlock()
+	steps, _, ok := ReadSessionStepsAfter(sid, -1)
+	if !ok || len(steps) == 0 || steps[0].ModelID != "gemini-helium" {
+		t.Fatalf("unexpected Helium usage steps: %+v", steps)
+	}
+}
