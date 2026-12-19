@@ -67,6 +67,12 @@ var fakeModelRegistry = map[string]fakeModelMeta{
 		contextMax: defaultContextMax,
 		tiers:      map[string]int{"high": 1525, "medium": 1526, "low": 1527, "xhigh": 1528},
 	},
+	"gemini-helium": {
+		label:      "Gemini Helium",
+		contextMax: defaultContextMax,
+		// Synthetic unknown enum exercises the served-model fallback.
+		tiers: map[string]int{"medium": 1993},
+	},
 	"gemini-3.8-flash": {
 		label:      "Gemini 3.8 Flash",
 		contextMax: defaultContextMax,

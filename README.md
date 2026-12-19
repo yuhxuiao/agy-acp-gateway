@@ -35,7 +35,7 @@
 The gateway serves AI APIs on `:18890` and a web admin console on `:18891`, supporting **two isolated official upstream lanes** out of the box:
 
 - **Multi-Protocol APIs (`:18890`)**: Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` and `/v1/responses`, OpenAI `/v1/images/*`, and Google Gemini `/v1beta`.
-- **Official `agy` ACP Lane**: 8 active chat models (Gemini 4 Carbon / Neon / Hydrogen, Claude Opus/Sonnet 5.5, `gemini-pro-orchestrator` series) plus `gemini-3.1-flash-image` for image generation and editing (retired `gemini-3.8-flash`, `gemini-4-argon`, and `gpt-oss-120b-medium` are aliased cleanly).
+- **Official `agy` ACP Lane**: 9 active chat models (Gemini 4 Carbon / Neon / Hydrogen, Gemini Helium, Claude Opus/Sonnet 5.5, `gemini-pro-orchestrator` series) plus `gemini-3.1-flash-image` for image generation and editing (retired `gemini-3.8-flash`, `gemini-4-argon`, and `gpt-oss-120b-medium` are aliased cleanly).
 - **Official Third-Party OAuth Lane (`pi-ultra/*`)**: Integrates Google's official third-party agent OAuth program via `@earendil-works/pi-coding-agent` (`google-ai-ultra` monthly allowance, zero API keys, zero binary patching). Preserves native tool-calling loops for `Claude Code`, `Codex`, `Pi`, and `OpenCode` with independent multi-account OAuth login, per-account proxy & exit-region verification, monthly quota monitoring, **Quota-Balanced** scheduling, and automatic failover.
 - **Multi-Account Pool (`:18891`)**: Manage multiple Google accounts across both lanes in one console, with per-account HTTP/SOCKS5 proxies, model allowlists, restricted API keys, and standby failover.
 - **Single Binary, Low RAM**: One static binary with the web UI built in and zero runtime dependencies for the core gateway. Idle workers hibernate automatically so a 6 GB server can run ~20 concurrent `Claude Code` or `Codex` sessions.
@@ -210,6 +210,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 | **`gemini-4-carbon`** *(default)* | Gemini | `1M` (`<=900K` recommended) | `low`, `medium`, `high` | `carbon` |
 | **`gemini-4-neon`** | Gemini | `1M` (`<=900K` recommended) | `low`, `medium`, `high`, `xhigh` | `neon` |
 | **`gemini-4-hydrogen`** | Gemini | `1M` (`<=900K` recommended) | `low`, `medium`, `high`, `xhigh` | `hydrogen`, `gemini-flash`, `gemini-2.5-flash*` |
+| **`gemini-helium`** | Gemini | [512K](https://antigravity.google/docs/models/) | `low`, `medium`, `high`, `xhigh` | `helium` |
 | **`claude-opus-5-5`** | Claude / GPT | `1M` (`<=900K` recommended) | `low`, `medium`, `high` | `agy-opus` |
 | **`claude-sonnet-5-5`** | Claude / GPT | `1M` (`<=900K` recommended) | `low`, `medium`, `high` | `agy-sonnet` |
 | **`gemini-pro-orchestrator`** | Gemini | `1M` (`<=900K` recommended) | Fixed `high` | `gemini-pro-orchestrator*` |

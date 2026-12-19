@@ -2016,6 +2016,7 @@ const MODEL_CATALOG = [
   { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-4-neon', label: 'Gemini 4 Neon', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', family: 'gemini', quotaGroup: 'gemini' },
+  { id: 'gemini-helium', label: 'Gemini Helium', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-pro-orchestrator', label: 'Gemini Pro Orchestrator', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Pro Orchestrator Neon', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Pro Orchestrator Argon', family: 'gemini', quotaGroup: 'gemini' },
@@ -2151,7 +2152,7 @@ function buildPools() {
       <div class="pool-foot" id="f-${key}"></div>
       <div id="a-${key}"></div>
     </div>`;
-  document.getElementById('pool-gem').innerHTML = tpl('gem', 'Gemini 额度池', 'Carbon · Neon · Hydrogen · Orchestrator · Flash Image', 'var(--gem)');
+  document.getElementById('pool-gem').innerHTML = tpl('gem', 'Gemini 额度池', 'Carbon · Neon · Hydrogen · Helium · Orchestrator · Flash Image', 'var(--gem)');
   document.getElementById('pool-3p').innerHTML = tpl('tp', 'Claude / 3P 额度池', 'Opus 5.5 · Sonnet 5.5', 'var(--cla)');
 }
 
