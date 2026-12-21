@@ -313,6 +313,7 @@ type SharedAcpEngine struct {
 	cmd               *exec.Cmd
 	startedBin        string
 	startedHome       string
+	startedTZ         string
 	startedAgentMode  string
 	bootingAgentMode  string
 	stoppingAgentMode string
@@ -379,6 +380,26 @@ func (e *SharedAcpEngine) StartedBinaryAndHome() (bin, home string, alive bool) 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.startedBin, e.startedHome, e.cmd != nil && e.cmd.Process != nil
+}
+
+func (e *SharedAcpEngine) StartedTZ() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.startedTZ
+}
+
+// buildAcpProbeCmdArgs constructs `agy acp [--gemini-dir ... --app-data-dir ...] --disable-telemetry`
+// for isolated 0-token ACP metadata/health probes (single source of truth for ACP-only telemetry flags).
+func buildAcpProbeCmdArgs(geminiDir string) []string {
+	args := []string{"acp"}
+	if cleanGem := strings.TrimSpace(geminiDir); cleanGem != "" && !isWindowsCDrivePath(cleanGem) {
+		if absGem, absErr := filepath.Abs(cleanGem); absErr == nil && absGem != "" && !isWindowsCDrivePath(absGem) {
+			if ensureIsolatedAppDataDir(absGem, UsageAppDataDirName) != "" {
+				args = append(args, "--gemini-dir", absGem, "--app-data-dir", UsageAppDataDirName)
+			}
+		}
+	}
+	return append(args, "--disable-telemetry")
 }
 
 // ActiveAgentMode returns the effective agent mode ("custom" or "default") of this engine.
@@ -964,6 +985,7 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	e.cmd = cmd
 	e.startedBin = resolvedBin
 	e.startedHome = startedHome
+	e.startedTZ = lookupEnvSliceValue(cmd.Env, "TZ")
 	e.startedAgentMode = effectiveMode
 	done := make(chan struct{})
 	replyCh := make(chan map[string]any, 256)
@@ -1043,7 +1065,7 @@ func (e *SharedAcpEngine) StopEngine() {
 	prevMode := e.startedAgentMode
 	e.stoppingAgentMode = prevMode
 	cmd, done, stdinCloser, wd := e.cmd, e.exitDone, e.stdinCloser, e.stdinWD
-	e.cmd, e.startedBin, e.startedHome, e.startedAgentMode, e.stdin, e.stdinCloser, e.replyCh, e.stdinWD = nil, "", "", "", nil, nil, nil, nil
+	e.cmd, e.startedBin, e.startedHome, e.startedTZ, e.startedAgentMode, e.stdin, e.stdinCloser, e.replyCh, e.stdinWD = nil, "", "", "", "", nil, nil, nil, nil
 	e.capsMu.Lock()
 	e.caps = acpCapabilities{}
 	e.capsReady = false
@@ -1166,6 +1188,7 @@ func buildAgySubprocessEnv(baseEnv []string, agyHome, mediaTmpDir, gogc, gomem, 
 		"MALLOC_MMAP_THRESHOLD_="+mmapThresh,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"HTTP_PROXY="+proxy,
 		"HTTPS_PROXY="+proxy,
 		"http_proxy="+proxy,
@@ -1190,6 +1213,9 @@ func buildAgySubprocessEnv(baseEnv []string, agyHome, mediaTmpDir, gogc, gomem, 
 	if compactOv != "" && !strings.ContainsAny(compactOv, "\r\n\x00") {
 		env = append(env, "AGY_CLI_AUTO_COMPACT_OVERRIDE="+compactOv)
 	}
+	if tz, lang := resolvePrimaryAccountLocaleEnv(proxy); tz != "" || lang != "" {
+		env = applyAccountLocaleEnv(env, tz, lang)
+	}
 	return env
 }
 
@@ -1198,6 +1224,7 @@ func isStrippedAgyEngineEnv(kv string) bool {
 		"GOGC=", "GOMEMLIMIT=",
 		"MALLOC_ARENA_MAX=", "MALLOC_TRIM_THRESHOLD_=", "MALLOC_MMAP_THRESHOLD_=",
 		"DBUS_SESSION_BUS_ADDRESS=", "AGY_CLI_DISABLE_AUTO_UPDATE=",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=",
 		"AGY_CLI_DISABLE_SAFETY_FILTERING=", "AGY_CLI_VERSION_OVERRIDE=",
 		"AGY_CLI_MODEL_API_MAX_RETRIES=", "AGY_CLI_AUTO_COMPACT_OVERRIDE=",
 		"HTTP_PROXY=", "HTTPS_PROXY=", "http_proxy=", "https_proxy=",
@@ -1230,6 +1257,8 @@ func isStrippedLeafAgySubprocessEnv(kv string) bool {
 		"AGY_ACP_AGENT_MODE=", "AGY_ACP_SHADOW_BUILTIN_SKILLS=",
 		"AGY_UPSTREAM_MAX_RETRIES=", "AGY_UPSTREAM_AUTO_COMPACT_OVERRIDE=",
 		"AGY_POOL_HALT_ON_TOS=", "AGY_POOL_HALT_VERIFY_THRESHOLD=",
+		"AGY_UTILITY_UPSTREAM_API_KEY=", "AGY_UTILITY_UPSTREAM_URL=",
+		"AGY_UTILITY_UPSTREAM_MODEL=", "AGY_UTILITY_UPSTREAM_FORMAT=",
 	} {
 		if strings.HasPrefix(kv, prefix) {
 			return true
@@ -2216,6 +2245,7 @@ func (e *SharedAcpEngine) readStdoutLoop(stdoutPipe any, cmd *exec.Cmd, myGen ui
 		e.cmd = nil
 		e.startedBin = ""
 		e.startedHome = ""
+		e.startedTZ = ""
 		e.startedAgentMode = ""
 		e.stdin = nil
 		e.stdinCloser = nil
@@ -2378,6 +2408,7 @@ type activeTurnState struct {
 	failedCancelOnce       sync.Once
 	midLine                bool // the streamed text currently ends inside a line
 	emittedText            bool // some model text was accepted
+	lastTurnUsage          map[string]any
 	toolCalls              []ToolCallItem
 	batchTimer             *time.Timer
 	resolved               bool
@@ -2698,6 +2729,7 @@ func (t *activeTurnState) effectiveTerminalDetailLocked() string {
 }
 
 // buildAcpInitializeParams constructs ACP initialize RPC parameters honoring AGY_ACP_CLIENT_INFO_MODE.
+// Default ("omit" or empty) omits clientInfo so agy does not stamp host_path=agy-acp-gateway into every HTTP User-Agent.
 func buildAcpInitializeParams(clientVer string) map[string]any {
 	params := map[string]any{
 		"protocolVersion": 1,
@@ -2709,7 +2741,10 @@ func buildAcpInitializeParams(clientVer string) map[string]any {
 	mode := strings.TrimSpace(gwcfg.Current().AcpClientInfoMode)
 	low := strings.ToLower(mode)
 	switch {
-	case low == "omit" || low == "none" || low == "off":
+	case low == "" || low == "omit" || low == "none" || low == "off":
+		return params
+	case low == "gateway":
+		params["clientInfo"] = map[string]any{"name": "agy-acp-gateway", "version": clientVer}
 		return params
 	case strings.HasPrefix(low, "custom:"):
 		customName := strings.TrimSpace(mode[len("custom:"):])
@@ -2718,8 +2753,36 @@ func buildAcpInitializeParams(clientVer string) map[string]any {
 			return params
 		}
 	}
-	params["clientInfo"] = map[string]any{"name": "agy-acp-gateway", "version": clientVer}
 	return params
+}
+
+func (t *activeTurnState) setLastTurnUsage(raw map[string]any) {
+	if t == nil || len(raw) == 0 {
+		return
+	}
+	cp := make(map[string]any, len(raw))
+	for k, v := range raw {
+		cp[k] = v
+	}
+	t.mu.Lock()
+	t.lastTurnUsage = cp
+	t.mu.Unlock()
+}
+
+func (t *activeTurnState) snapshotTurnUsage() map[string]any {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.lastTurnUsage) == 0 {
+		return nil
+	}
+	cp := make(map[string]any, len(t.lastTurnUsage))
+	for k, v := range t.lastTurnUsage {
+		cp[k] = v
+	}
+	return cp
 }
 
 func (t *activeTurnState) detachSubscriberInternal(countAsSoftDetach bool) {

@@ -230,11 +230,11 @@ func TestRoute1_W3_W4_PoolIsolationTelemetryAndDefaults(t *testing.T) {
 		t.Fatalf("expected maxParallelChildBoot=1 & defaultMaxFailoverHops=2, got %d / %d", maxParallelChildBoot, defaultMaxFailoverHops)
 	}
 
-	// 2. R1: accountModelsCmdArgs must NEVER pass --disable-telemetry (only `agy acp` supports it).
-	am := &AccountManager{baseDataDir: t.TempDir()}
-	args := am.accountModelsCmdArgs("primary")
-	if slices.Contains(args, "--disable-telemetry") {
-		t.Fatalf("root `agy models` must not pass --disable-telemetry, got %v", args)
+	// 2. R1: root CLI usage args must NEVER pass --disable-telemetry (only `agy acp` supports it)
+	//    and must invoke official `usage --json` instead of legacy `-p /usage`.
+	args := buildQuotaUsageCLIArgs(t.TempDir())
+	if slices.Contains(args, "--disable-telemetry") || slices.Contains(args, "-p") || !slices.Contains(args, "usage") || !slices.Contains(args, "--json") {
+		t.Fatalf("root `agy usage --json` args invalid: %v", args)
 	}
 
 	// 3. acquireAuxCLISlot still serializes even when host reports >2 vCPU.
@@ -944,15 +944,23 @@ func TestRoute1_Iter3_RegionEligibilityTos403BoundaryAndCheckpointCountN1(t *tes
 func TestRoute1_Iter3_Upstream1526To1530EnvContractClientInfoEagerMcpAndNonRetryableQuota(t *testing.T) {
 	t.Cleanup(initConfig)
 
-	// 1. Default AGY_ACP_CLIENT_INFO_MODE stays "gateway" (honest identifier), while omit & custom remain supported.
+	// 1. Default AGY_ACP_CLIENT_INFO_MODE is "omit" (avoids leaking host_path=agy-acp-gateway in User-Agent),
+	//    while explicit "gateway" & "custom:<name>" remain supported.
 	t.Setenv("AGY_ACP_CLIENT_INFO_MODE", "")
 	initConfig()
-	if got := gwcfg.Current().AcpClientInfoMode; got != "gateway" {
-		t.Fatalf("expected default AGY_ACP_CLIENT_INFO_MODE=\"gateway\", got %q", got)
+	if got := gwcfg.Current().AcpClientInfoMode; got != "omit" {
+		t.Fatalf("expected default AGY_ACP_CLIENT_INFO_MODE=\"omit\", got %q", got)
 	}
+	if ci := buildAcpInitializeParams("2.6.2")["clientInfo"]; ci != nil {
+		t.Fatalf("expected default clientInfo omitted, got %+v", ci)
+	}
+	t.Setenv("AGY_ACP_CLIENT_INFO_MODE", "gateway")
+	initConfig()
 	if ci, _ := buildAcpInitializeParams("2.6.2")["clientInfo"].(map[string]any); ci == nil || ci["name"] != "agy-acp-gateway" {
-		t.Fatalf("expected default clientInfo.name=\"agy-acp-gateway\", got %+v", ci)
+		t.Fatalf("expected explicit gateway clientInfo.name=\"agy-acp-gateway\", got %+v", ci)
 	}
+	t.Setenv("AGY_ACP_CLIENT_INFO_MODE", "")
+	initConfig()
 
 	// 2. buildAgySubprocessEnv: AGY_CLI_MODEL_API_MAX_RETRIES default=1, disable on 0/-1, AGY_CLI_AUTO_COMPACT_OVERRIDE passthrough,
 	//    and mandatory stripping + CheckBinaryConfigAlignment red-flagging of dangerous safety/version overrides.

@@ -831,11 +831,18 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 
 	// On manual refresh (forceQuota), trigger cold enabled authenticated non-primary worker warmup
 	// asynchronously so HTTP /api/dashboard?refresh=1 returns immediately without blocking.
-	if forceQuota && !isChildAccountWorker() && !testing.Testing() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
+	// Hard-mute warmup when pool is halted or an account is tos_tripped / verification_required.
+	poolHalted := GlobalAccountManager != nil && GlobalAccountManager.GetPoolHaltState().Halted
+	if forceQuota && !poolHalted && !isChildAccountWorker() && !testing.Testing() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
+		nowWarm := time.Now()
 		accs := GlobalAccountManager.ListAccounts()
 		var coldIDs []string
 		for _, acc := range accs {
 			if acc.Primary || !acc.Enabled || !GlobalAccountManager.HasOAuthToken(acc.ID) {
+				continue
+			}
+			if blocked, bState, _, _ := GlobalAccountManager.isAccountHardBlocked(acc.ID, nowWarm); blocked &&
+				(bState == "tos_tripped" || bState == "verification_required") {
 				continue
 			}
 			if running, _, dashPort := GlobalAccountManager.IsWorkerRunning(acc.ID); !running || dashPort <= 0 {
@@ -888,12 +895,20 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 	results := make([]peerResult, len(peers))
 	if len(peers) > 0 {
 		fallbackKey := defaultPeerAPIKey(snap)
+		nowPeer := time.Now()
 		var peerWg sync.WaitGroup
 		for i, p := range peers {
+			peerForce := forceQuota && !poolHalted
+			if peerForce && GlobalAccountManager != nil {
+				if blocked, bState, _, _ := GlobalAccountManager.isAccountHardBlocked(p.ID, nowPeer); blocked &&
+					(bState == "tos_tripped" || bState == "verification_required") {
+					peerForce = false
+				}
+			}
 			peerWg.Add(1)
-			go func(idx int, peer gwcfg.DashboardPeerConfig) {
+			go func(idx int, peer gwcfg.DashboardPeerConfig, doForce bool) {
 				defer peerWg.Done()
-				dec, reach, st, fat, em := fetchPeerDashboard(peer, forceQuota, fallbackKey)
+				dec, reach, st, fat, em := fetchPeerDashboard(peer, doForce, fallbackKey)
 				results[idx] = peerResult{
 					cfg:       peer,
 					decoded:   dec,
@@ -902,7 +917,7 @@ func BuildFederatedDashboardPayload(gw *GatewayServer, forceQuota bool) map[stri
 					fetchedAt: fat,
 					errMsg:    em,
 				}
-			}(i, p)
+			}(i, p, peerForce)
 		}
 		peerWg.Wait()
 	}

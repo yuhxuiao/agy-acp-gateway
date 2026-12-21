@@ -765,7 +765,8 @@ func TestV2321A4IsolatedAppDataDirAndCLIFlags(t *testing.T) {
 		t.Fatalf("expected materialized regular antigravity-oauth-token to be atomically re-linked, got fi=%v err=%v", fi, lerr)
 	}
 
-	// Verify /usage and /credits CLI invocation passes underscored --gemini_dir & --app_data_dir AFTER -p /usage / /credits.
+	// Verify official `usage --json` CLI invocation passes underscored --gemini_dir & --app_data_dir
+	// BEFORE `usage --json` (never legacy `-p /usage`) and gates legacy `/credits` behind opt-in.
 	argsFile := filepath.Join(t.TempDir(), "captured-args.txt")
 	mockBin := filepath.Join(t.TempDir(), "mock-agy-usage.sh")
 	script := fmt.Sprintf(`#!/bin/sh
@@ -780,9 +781,10 @@ echo '{"command":{"data":{"description":"ok","groups":[{"name":"Gemini Models","
 		t.Fatal(err)
 	}
 	waitQuotaRefreshIdle(t)
+	t.Setenv("AGY_ALLOW_LEGACY_CREDITS_PROBE", "1")
 	snap := fetchOfficialQuotaDoWith(mockBin, os.Environ())
 	if snap.Status != "ok" {
-		t.Fatalf("mock /usage failed: %+v", snap)
+		t.Fatalf("mock usage --json failed: %+v", snap)
 	}
 	capturedBytes, err := os.ReadFile(argsFile)
 	if err != nil {
@@ -790,26 +792,22 @@ echo '{"command":{"data":{"description":"ok","groups":[{"name":"Gemini Models","
 	}
 	captured := string(capturedBytes)
 	wantSuffix := fmt.Sprintf("--gemini_dir %s --app_data_dir %s", tmpGem, UsageAppDataDirName)
-	if !strings.Contains(captured, "-p /usage --output-format json "+wantSuffix) {
-		t.Fatalf("/usage did not pass isolated app_data_dir flags: %q", captured)
+	if !strings.Contains(captured, wantSuffix+" usage --json") {
+		t.Fatalf("usage --json did not pass isolated app_data_dir flags: %q", captured)
 	}
 	if !strings.Contains(captured, "-p /credits --output-format json "+wantSuffix) {
 		t.Fatalf("/credits did not pass isolated app_data_dir flags: %q", captured)
 	}
 
-	// Verify /usage, /credits, and models NEVER pass --disable-telemetry (only `agy acp` supports it).
+	// Verify usage and legacy /credits NEVER pass --disable-telemetry (only `agy acp` supports it).
 	if strings.Contains(captured, "--disable-telemetry") {
-		t.Fatalf("/usage or /credits must not pass --disable-telemetry to root agy CLI: %q", captured)
+		t.Fatalf("usage or /credits must not pass --disable-telemetry to root agy CLI: %q", captured)
 	}
-	// Verify accountModelsCmdArgs puts --gemini_dir & --app_data_dir BEFORE `models` without --disable-telemetry.
-	am := NewAccountManager()
-	am.mu.Lock()
-	am.accounts = []AccountProfile{{ID: "primary", Primary: true, Enabled: true}}
-	am.mu.Unlock()
-	modelArgs := am.accountModelsCmdArgs("primary")
-	wantModelArgs := []string{"--gemini_dir", tmpGem, "--app_data_dir", UsageAppDataDirName, "models"}
-	if strings.Join(modelArgs, "|") != strings.Join(wantModelArgs, "|") {
-		t.Fatalf("accountModelsCmdArgs = %v, want %v", modelArgs, wantModelArgs)
+	// Verify buildQuotaUsageCLIArgs puts --gemini_dir & --app_data_dir BEFORE `usage --json`.
+	usageArgs := buildQuotaUsageCLIArgs(tmpGem)
+	wantUsageArgs := []string{"--gemini_dir", tmpGem, "--app_data_dir", UsageAppDataDirName, "usage", "--json"}
+	if strings.Join(usageArgs, "|") != strings.Join(wantUsageArgs, "|") {
+		t.Fatalf("buildQuotaUsageCLIArgs = %v, want %v", usageArgs, wantUsageArgs)
 	}
 
 	// Verify ws-imagegen uses dedicated ImageGenAppDataDirName on its auxiliary SharedAcpEngine.

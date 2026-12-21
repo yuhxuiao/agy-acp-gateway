@@ -64,6 +64,14 @@ type Snapshot struct {
 	CheckpointLosslessRollover      bool
 	CcPromptTooLong400              bool
 	AcpClientInfoMode               string
+	AllowLegacyCreditsProbe         bool
+	EgressIPDedupGuard              bool
+	UtilityLocalFastpath            bool
+	UtilityReuseSession             bool
+	UtilityUpstreamURL              string
+	UtilityUpstreamAPIKey           string
+	UtilityUpstreamModel            string
+	UtilityUpstreamFormat           string
 	PoolHaltOnTos                   bool
 	PoolHaltVerifyThreshold         int
 	UpstreamMaxRetries              string
@@ -538,12 +546,20 @@ func LoadFromEnv() *Snapshot {
 		CalibrateClientUsage:            EnvBool("AGY_CALIBRATE_CLIENT_USAGE", true),
 		CheckpointLosslessRollover:      EnvBool("AGY_CHECKPOINT_LOSSLESS_ROLLOVER", false),
 		CcPromptTooLong400:              EnvBool("AGY_CC_PROMPT_TOO_LONG_400", false),
-		AcpClientInfoMode:               EnvStr("AGY_ACP_CLIENT_INFO_MODE", "gateway"),
+		AcpClientInfoMode:               EnvStr("AGY_ACP_CLIENT_INFO_MODE", "omit"),
+		AllowLegacyCreditsProbe:         EnvBool("AGY_ALLOW_LEGACY_CREDITS_PROBE", false),
+		EgressIPDedupGuard:              EnvBool("AGY_EGRESS_IP_DEDUP_GUARD", true),
+		UtilityLocalFastpath:            EnvBool("AGY_UTILITY_LOCAL_FASTPATH", true),
+		UtilityReuseSession:             EnvBool("AGY_UTILITY_REUSE_SESSION", true),
+		UtilityUpstreamURL:              strings.TrimSpace(os.Getenv("AGY_UTILITY_UPSTREAM_URL")),
+		UtilityUpstreamAPIKey:           strings.TrimSpace(os.Getenv("AGY_UTILITY_UPSTREAM_API_KEY")),
+		UtilityUpstreamModel:            strings.TrimSpace(os.Getenv("AGY_UTILITY_UPSTREAM_MODEL")),
+		UtilityUpstreamFormat:           EnvStr("AGY_UTILITY_UPSTREAM_FORMAT", "auto"),
 		PoolHaltOnTos:                   EnvBool("AGY_POOL_HALT_ON_TOS", true),
 		PoolHaltVerifyThreshold:         EnvIntAllowSigned("AGY_POOL_HALT_VERIFY_THRESHOLD", 2),
 		UpstreamMaxRetries:              EnvStr("AGY_UPSTREAM_MAX_RETRIES", "1"),
 		UpstreamAutoCompactOverride:     strings.TrimSpace(os.Getenv("AGY_UPSTREAM_AUTO_COMPACT_OVERRIDE")),
-		PerAccountMaxInflight:           EnvIntAllowSigned("AGY_PER_ACCOUNT_MAX_INFLIGHT", 0),
+		PerAccountMaxInflight:           EnvIntAllowSigned("AGY_PER_ACCOUNT_MAX_INFLIGHT", 1),
 		AlertWebhookURL:                 strings.TrimSpace(os.Getenv("AGY_ALERT_WEBHOOK_URL")),
 		ForbiddenDisableSafetyFilterSet: strings.TrimSpace(os.Getenv("AGY_CLI_DISABLE_SAFETY_FILTERING")) != "",
 		ForbiddenVersionOverrideSet:     strings.TrimSpace(os.Getenv("AGY_CLI_VERSION_OVERRIDE")) != "",

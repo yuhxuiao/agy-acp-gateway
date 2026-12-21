@@ -472,6 +472,7 @@ func TestDshSessionTitleIsolationAndLowTierCap(t *testing.T) {
 	t.Run("e2e /v1/chat/completions role=developer and role=system isolate to util and cap tier to low", func(t *testing.T) {
 		for _, sysRole := range []string{"developer", "system"} {
 			t.Run("role="+sysRole, func(t *testing.T) {
+				t.Setenv("AGY_UTILITY_LOCAL_FASTPATH", "false")
 				setupM2IsolatedEnv(t)
 				baseURL, gs := startCarbonTestGateway(t)
 
@@ -511,6 +512,7 @@ func TestDshSessionTitleIsolationAndLowTierCap(t *testing.T) {
 	})
 
 	t.Run("e2e /v1/messages isolates dsh title to util and caps body-inherited high tier to low", func(t *testing.T) {
+		t.Setenv("AGY_UTILITY_LOCAL_FASTPATH", "false")
 		setupM2IsolatedEnv(t)
 		baseURL, gs := startCarbonTestGateway(t)
 
@@ -535,6 +537,7 @@ func TestDshSessionTitleIsolationAndLowTierCap(t *testing.T) {
 	})
 
 	t.Run("e2e /v1/responses instructions+developer isolates to util and caps reasoning effort high to low", func(t *testing.T) {
+		t.Setenv("AGY_UTILITY_LOCAL_FASTPATH", "false")
 		setupM2IsolatedEnv(t)
 		baseURL, gs := startCarbonTestGateway(t)
 
@@ -561,6 +564,7 @@ func TestDshSessionTitleIsolationAndLowTierCap(t *testing.T) {
 	})
 
 	t.Run("e2e explicit model suffix -high is honored on dsh title", func(t *testing.T) {
+		t.Setenv("AGY_UTILITY_LOCAL_FASTPATH", "false")
 		setupM2IsolatedEnv(t)
 		baseURL, gs := startCarbonTestGateway(t)
 

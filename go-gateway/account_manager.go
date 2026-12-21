@@ -244,6 +244,12 @@ type AccountProfile struct {
 	PlanTierHint      string   `json:"planTierHint,omitempty"`
 	PlanTierOverride  string   `json:"planTierOverride,omitempty"`
 	IgnoreBurnAnomaly bool     `json:"ignoreBurnAnomaly,omitempty"`
+	Timezone          string   `json:"timezone,omitempty"`
+	Locale            string   `json:"locale,omitempty"`
+	EgressIPHash      string   `json:"egressIpHash,omitempty"`
+	EgressMaskedIP    string   `json:"egressMaskedIp,omitempty"`
+	EgressCountry     string   `json:"egressCountry,omitempty"`
+	EgressCity        string   `json:"egressCity,omitempty"`
 }
 
 // EffectivePlanTier returns the operator-configured PlanTierOverride if present,
@@ -540,6 +546,8 @@ type AccountManager struct {
 	accountSems            map[string]*accountInflightQueue
 	tokCacheMu             sync.RWMutex
 	tokCache               map[string]tokenCacheEntry
+	egressMu               sync.RWMutex
+	egressObs              map[string]AccountEgressObservation
 	warmupMu               sync.Mutex
 	warmupAttempt          map[string]time.Time
 	primaryMaxLiveWorkers  atomic.Int64
@@ -3668,7 +3676,11 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 			strings.HasPrefix(kv, "AGY_ACP_AGENT_MODE="),
 			strings.HasPrefix(kv, "AGY_CLI_DISABLE_SAFETY_FILTERING="),
 			strings.HasPrefix(kv, "AGY_CLI_VERSION_OVERRIDE="),
-			strings.HasPrefix(kv, "AGY_AUX_CLI_LOCK_FILE="):
+			strings.HasPrefix(kv, "AGY_AUX_CLI_LOCK_FILE="),
+			strings.HasPrefix(kv, "AGY_UTILITY_UPSTREAM_API_KEY="),
+			strings.HasPrefix(kv, "AGY_UTILITY_UPSTREAM_URL="),
+			strings.HasPrefix(kv, "AGY_UTILITY_UPSTREAM_MODEL="),
+			strings.HasPrefix(kv, "AGY_UTILITY_UPSTREAM_FORMAT="):
 			continue
 		}
 		env = append(env, kv)
@@ -3684,6 +3696,7 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 		"GOMEMLIMIT="+childMemLimit,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"HOME="+homeDir,
 		"AGY_PURE_API_HOME="+filepath.Join(homeDir, ".gemini"),
 		"AGY_DEFAULT_CWD="+filepath.Join(homeDir, "workspace"),
@@ -3718,6 +3731,8 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 	if !hasLeafGoMemEnv {
 		env = append(env, "AGY_CHILD_GOMEMLIMIT="+defLeafMem)
 	}
+	accTZ, accLang := ResolveAccountLocaleEnv(acc, resolvedProxy, "", "")
+	env = applyAccountLocaleEnv(env, accTZ, accLang)
 	if !hasLeafGoGCEnv {
 		env = append(env, "AGY_CHILD_GOGC="+defLeafGoGC)
 	}
@@ -5154,11 +5169,16 @@ func (am *AccountManager) ResolveTargetAccountEx(r *http.Request, canonicalModel
 	monitorSoftRed := make(map[string]MonitorBudgetSnapshot, len(authed))
 	minTripRetrySec := 0
 
+	egressBlocked := am.ComputeVerifiedEgressBlockedMap(am.ListAccounts())
 	for ord, a := range authed {
 		if len(opts.ExcludeIDs) > 0 && opts.ExcludeIDs[a.ID] {
 			continue
 		}
 		if a.EffectiveSchedState() != SchedStateActive {
+			continue
+		}
+		if ownerID, isDupIP := egressBlocked[a.ID]; isDupIP {
+			lastHardBlockReason = fmt.Sprintf("Account %q shares verified egress IP with %q (blocked by AGY_EGRESS_IP_DEDUP_GUARD)", a.ID, ownerID)
 			continue
 		}
 		if hb := hardMap[a.ID]; hb.blocked {
@@ -7616,7 +7636,12 @@ func (am *AccountManager) TryRouteAPIRequestWithFinish(w http.ResponseWriter, r 
 	}()
 
 	rCfg := am.GetRoutingConfig()
-	canPreStreamFailover := !isContinuation && !isNonUpstream && rCfg.PreStreamFailoverEnabled()
+	isUtilReq := strings.HasPrefix(sessionKey, "util:") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("x-claude-code-request-class")), "utility") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("x-claude-code-request-class")), "background") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("x-claude-code-request-class")), "title") ||
+		strings.EqualFold(strings.TrimSpace(r.Header.Get("x-claude-code-request-class")), "suggestion")
+	canPreStreamFailover := !isContinuation && !isNonUpstream && !isUtilReq && rCfg.PreStreamFailoverEnabled()
 	maxAttempts := 1
 	if canPreStreamFailover {
 		maxAttempts = 1 + rCfg.EffectiveMaxFailoverHops()

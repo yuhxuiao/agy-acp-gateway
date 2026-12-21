@@ -488,9 +488,55 @@ func disabledPrimaryQuotaSnapshot() QuotaSnapshot {
 	}
 }
 
+func primaryQuotaProbeMuted() (bool, string) {
+	if primaryAccountDisabled() {
+		return true, "账号已停用"
+	}
+	if tripped, reason := IsTosTripped(); tripped {
+		msg := "网关已触发 ToS 熔断，已静默暂停额度探测"
+		if strings.TrimSpace(reason) != "" {
+			msg += ": " + gwcfg.RedactSecretsInString(truncateRunes(reason, 200))
+		}
+		return true, msg
+	}
+	if GlobalAccountManager != nil {
+		if halt := GlobalAccountManager.GetPoolHaltState(); halt.Halted {
+			return true, "账号池安全熔断中，已静默暂停额度探测: " + gwcfg.RedactSecretsInString(truncateRunes(halt.Reason, 200))
+		}
+		if !isChildAccountWorker() && GlobalAccountManager.HasConfiguredAccounts() {
+			if prim, ok := GlobalAccountManager.GetPrimaryAccount(); ok {
+				if blocked, bState, bReason, _ := GlobalAccountManager.isAccountHardBlocked(prim.ID, time.Now()); blocked &&
+					(bState == "tos_tripped" || bState == "verification_required") {
+					return true, fmt.Sprintf("账号处于 %s 状态，已静默暂停额度探测: %s", bState, gwcfg.RedactSecretsInString(truncateRunes(bReason, 200)))
+				}
+			}
+		}
+	}
+	return false, ""
+}
+
 func FetchOfficialQuota(force bool) QuotaSnapshot {
 	if primaryAccountDisabled() {
 		return disabledPrimaryQuotaSnapshot()
+	}
+	if muted, muteReason := primaryQuotaProbeMuted(); muted {
+		quotaMu.Lock()
+		defer quotaMu.Unlock()
+		if cachedQuota != nil {
+			cp := cloneQuotaSnapshot(*cachedQuota)
+			cp.Refreshing = false
+			if cp.Error == "" {
+				cp.Error = muteReason
+			}
+			return cp
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		return QuotaSnapshot{
+			Status:    "error",
+			UpdatedAt: nowStr,
+			Error:     muteReason,
+			Groups:    []QuotaGroup{},
+		}
 	}
 	quotaMu.Lock()
 	hasCache := cachedQuota != nil
@@ -678,6 +724,7 @@ func quotaCmdEnvWithProxy(baseEnv []string, proxy string) []string {
 		"GOMEMLIMIT=192MiB",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"HTTP_PROXY="+proxy,
 		"HTTPS_PROXY="+proxy,
 		"http_proxy="+proxy,
@@ -687,6 +734,9 @@ func quotaCmdEnvWithProxy(baseEnv []string, proxy string) []string {
 		"NO_PROXY=127.0.0.1,localhost,::1",
 		"no_proxy=127.0.0.1,localhost,::1",
 	)
+	if tz, lang := resolvePrimaryAccountLocaleEnv(proxy); tz != "" || lang != "" {
+		env = applyAccountLocaleEnv(env, tz, lang)
+	}
 	return env
 }
 
@@ -853,7 +903,7 @@ func recordQuotaProxyError(proxyErr error) QuotaSnapshot {
 }
 
 func startBackgroundQuotaRefresh() {
-	if primaryAccountDisabled() {
+	if muted, _ := primaryQuotaProbeMuted(); muted {
 		return
 	}
 	if !quotaRefreshing.CompareAndSwap(false, true) {
@@ -1265,6 +1315,118 @@ func fetchOfficialQuotaDoWith(binPath string, cmdEnv []string) QuotaSnapshot {
 }
 
 func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome string) QuotaSnapshot {
+	if muted, muteReason := primaryQuotaProbeMuted(); muted {
+		quotaMu.Lock()
+		defer quotaMu.Unlock()
+		if cachedQuota != nil {
+			cp := cloneQuotaSnapshot(*cachedQuota)
+			cp.Refreshing = false
+			if cp.Error == "" {
+				cp.Error = muteReason
+			}
+			return cp
+		}
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		return QuotaSnapshot{
+			Status:    "error",
+			UpdatedAt: nowStr,
+			Error:     muteReason,
+			Groups:    []QuotaGroup{},
+		}
+	}
+
+	// Zero-leak fastpath: when the shared ACP engine is already running for this profile and no
+	// custom AGY_QUOTA_BIN override is configured, query `/usage` directly inside ACP (0 new
+	// connections, 0 play.googleapis.com, 0 github.com, 0 tokens).
+	if strings.TrimSpace(gwcfg.Current().QuotaBin) == "" && GlobalEngine != nil && GlobalEngine.IsAlive() {
+		engBin, engHome, alive := GlobalEngine.StartedBinaryAndHome()
+		sameHome := strings.TrimSpace(engHome) == "" || strings.TrimSpace(pureHome) == "" ||
+			filepath.Clean(engHome) == filepath.Clean(pureHome)
+		sameBin := true
+		if strings.TrimSpace(engBin) != "" && strings.TrimSpace(binPath) != "" {
+			resolvedReqBin := binPath
+			if rBin, rErr := filepath.EvalSymlinks(binPath); rErr == nil && rBin != "" {
+				resolvedReqBin = rBin
+			}
+			sameBin = filepath.Clean(engBin) == filepath.Clean(resolvedReqBin)
+		}
+		if alive && sameHome && sameBin {
+			acpTZ := GlobalEngine.StartedTZ()
+			if acpTZ == "" {
+				acpTZ = lookupEnvSliceValue(cmdEnv, "TZ")
+			}
+			acpCtx, acpCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			acpSnap, acpModels, acpOK, acpErr := fetchOfficialQuotaViaActiveACP(acpCtx, GlobalEngine, acpTZ)
+			acpCancel()
+			if acpOK && acpErr == nil && len(acpSnap.Groups) > 0 {
+				if ov := authoritativeAccountPlanTierOverride(); ov != "" {
+					acpSnap.PlanTier = ov
+					acpSnap.PlanLabel = planLabelForTier(ov)
+				} else if hint := authoritativeAccountPlanTierHintFor(pureHome, binPath); hint != "" {
+					acpSnap.PlanTier = hint
+					acpSnap.PlanLabel = planLabelForTier(hint)
+				} else if inferred := inferPlanTierFromAdvertisedModels(acpModels); inferred != "" {
+					acpSnap.PlanTier = inferred
+					acpSnap.PlanLabel = planLabelForTier(inferred)
+					if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
+						if prim, ok := GlobalAccountManager.GetPrimaryAccount(); ok {
+							GlobalAccountManager.SetAccountPlanTierHint(prim.ID, inferred)
+						}
+					}
+				}
+				now := time.Now()
+				stillExpired := quotaHasExpiredReset(acpSnap, now)
+				if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
+					if prim, ok := GlobalAccountManager.GetPrimaryAccount(); ok && prim.Enabled {
+						GlobalAccountManager.ClearQuotaSyncAuthError(prim.ID)
+					}
+				}
+				quotaMu.Lock()
+				snapCopy := cloneQuotaSnapshot(acpSnap)
+				cachedQuota = &snapCopy
+				cachedQuotaAt = now
+				lastQuotaErr = nil
+				lastQuotaAttemptAt = now
+				if stillExpired {
+					quotaBackoffSteps++
+				} else {
+					quotaBackoffSteps = 0
+				}
+				quotaMu.Unlock()
+				return acpSnap
+			}
+			if acpErr != nil && (IsTosViolationError(acpErr.Error()) || isVerificationRequiredMessage(acpErr.Error())) {
+				errMsg := gwcfg.RedactSecretsInString(truncateRunes(acpErr.Error(), 700))
+				if IsTosViolationError(errMsg) {
+					TripTosCircuitBreaker(errMsg)
+				}
+				if !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {
+					if prim, ok := GlobalAccountManager.GetPrimaryAccount(); ok && prim.Enabled {
+						GlobalAccountManager.RecordQuotaSyncOutcome(prim.ID, errMsg)
+					}
+				}
+				quotaMu.Lock()
+				defer quotaMu.Unlock()
+				nowErr := time.Now()
+				lastQuotaAttemptAt = nowErr
+				quotaBackoffSteps++
+				if cachedQuota != nil {
+					return markQuotaStaleLocked(errMsg)
+				}
+				nowErrISO := nowErr.UTC().Format(time.RFC3339)
+				errSnap := QuotaSnapshot{
+					Status:      "error",
+					UpdatedAt:   nowErrISO,
+					LastErrorAt: nowErrISO,
+					Error:       errMsg,
+					Groups:      []QuotaGroup{},
+				}
+				lastQuotaErr = &errSnap
+				return errSnap
+			}
+		}
+	}
+
 	queueTimeout := auxCLIQueueTimeoutBackground
 	if queueTimeout <= 0 {
 		queueTimeout = 60 * time.Second
@@ -1315,7 +1477,7 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 	defer cancel()
 	stdoutW := &authPromptAbortWriter{cancel: cancel}
 	stderrW := &authPromptAbortWriter{cancel: cancel}
-	args := append([]string{"-p", "/usage", "--output-format", "json"}, quotaAppDataArgs(pureHome)...)
+	args := buildQuotaUsageCLIArgs(pureHome)
 	cmd := exec.CommandContext(ctx, binPath, args...)
 	cmd.Env = cmdEnv
 	configureQuotaSubprocess(cmd)
@@ -1496,12 +1658,16 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 				if hint := authoritativeAccountPlanTierHintFor(pureHome, binPath); hint != "" {
 					snap.PlanTier = hint
 					snap.PlanLabel = planLabelForTier(hint)
-					if _, fresh := cachedCreditsPlanTier(pureHome, binPath); !fresh {
-						needBgCredits = true
+					if gwcfg.Current().AllowLegacyCreditsProbe {
+						if _, fresh := cachedCreditsPlanTier(pureHome, binPath); !fresh {
+							needBgCredits = true
+						}
 					}
-				} else if hint := resolveAuthoritativePlanTierFromCredits(binPath, cmdEnv, pureHome); hint != "" {
-					snap.PlanTier = hint
-					snap.PlanLabel = planLabelForTier(hint)
+				} else if gwcfg.Current().AllowLegacyCreditsProbe {
+					if hint := resolveAuthoritativePlanTierFromCredits(binPath, cmdEnv, pureHome); hint != "" {
+						snap.PlanTier = hint
+						snap.PlanLabel = planLabelForTier(hint)
+					}
 				}
 			}
 			if snap.PlanTier != "" && !isChildAccountWorker() && GlobalAccountManager != nil && GlobalAccountManager.HasConfiguredAccounts() {

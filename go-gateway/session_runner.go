@@ -220,7 +220,7 @@ func (s *AcpProjectSession) normalizeTurnUsageWithPrefetch(rawUsage map[string]a
 		estOut = 32
 	}
 
-	if isToolUseStep || rawUsage == nil {
+	if len(rawUsage) == 0 {
 		return &TurnUsage{
 			InputTokens:      estIn,
 			CachedReadTokens: lastCached,
@@ -233,7 +233,30 @@ func (s *AcpProjectSession) normalizeTurnUsageWithPrefetch(rawUsage map[string]a
 	cumCr, _ := toInt(rawUsage["cachedReadTokens"])
 	outTok, _ := toInt(rawUsage["outputTokens"])
 	thTok, _ := toInt(rawUsage["thoughtTokens"])
-	u := s.alignTpuTailUsage(cumIn/steps, cumCr/steps, outTok, steps, "acp")
+	if isToolUseStep && cumIn == 0 && cumCr == 0 && outTok == 0 {
+		return &TurnUsage{
+			InputTokens:      estIn,
+			CachedReadTokens: lastCached,
+			OutputTokens:     estOut,
+			StepsInPrompt:    1,
+			UsageSource:      "estimate",
+		}
+	}
+	stepDiv := steps
+	if isToolUseStep || stepDiv < 1 {
+		stepDiv = 1
+	}
+	if singleTurn, okS := rawUsage["_singleTurn"].(bool); okS && singleTurn {
+		stepDiv = 1
+	}
+	u := s.alignTpuTailUsage(cumIn/stepDiv, cumCr/stepDiv, outTok, stepDiv, "acp")
+	u.ContextInputTokens = cumIn / stepDiv
+	u.ContextCachedTokens = cumCr / stepDiv
+	if ctxTotal := u.ContextInputTokens + u.ContextCachedTokens; ctxTotal > 0 {
+		s.mu.Lock()
+		s.LastCachedReadTokens = ctxTotal
+		s.mu.Unlock()
+	}
 	if thTok > 0 {
 		u.ThinkingTokens = thTok
 	}
@@ -3461,7 +3484,14 @@ func (s *AcpProjectSession) executePromptOrPark(ctx context.Context, promptBlock
 		turn.CancelContext()
 		turn.closeDelta()
 		emitted := int(turn.emittedDeltas.Load())
-		usage := s.normalizeTurnUsageAsync(parsed.Usage, false, promptChars, len(txt)+len(thk))
+		rawTurnUsage := parsed.Usage
+		if len(rawTurnUsage) == 0 {
+			if tu := turn.snapshotTurnUsage(); len(tu) > 0 {
+				tu["_singleTurn"] = true
+				rawTurnUsage = tu
+			}
+		}
+		usage := s.normalizeTurnUsageAsync(rawTurnUsage, false, promptChars, len(txt)+len(thk))
 		s.closeReadOnlyDB()
 		if turn.releaseSem != nil {
 			turn.releaseOnce.Do(turn.releaseSem)
@@ -5195,7 +5225,25 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 		}
 	}
 	strippedHibernatedAsst := false
-	if effCheckMsgCnt > 0 {
+	isReusableUtil := isReusableUtilityConvKey(s.ConvKey)
+	if isReusableUtil && hasExistingSession {
+		curSidTurns := 0
+		if s.SessionID != "" {
+			for i := len(s.TurnHistory) - 1; i >= 0; i-- {
+				if s.TurnHistory[i].SessionID == s.SessionID {
+					curSidTurns++
+				} else if curSidTurns > 0 {
+					break
+				}
+			}
+		}
+		if curSidTurns >= maxReusableUtilTurns {
+			isRollover = true
+			if rolloverReason == "" {
+				rolloverReason = "rollover_util_pool_cap"
+			}
+		}
+	} else if effCheckMsgCnt > 0 {
 		if len(messages) < effCheckMsgCnt {
 			isRollover = true
 			if rolloverReason == "" {
@@ -5590,7 +5638,10 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	}
 	isMidColdStart := msgCnt == 0 && len(messages) > 2
 	var unseen []map[string]any
-	if msgCnt < len(messages) {
+	isWarmUtilReuse := isReusableUtil && msgCnt > 0 && !isRollover
+	if isWarmUtilReuse {
+		unseen = messages
+	} else if msgCnt < len(messages) {
 		unseen = messages[msgCnt:]
 	}
 	s.mu.Lock()
@@ -5600,10 +5651,13 @@ func (s *AcpProjectSession) RunTurn(ctx context.Context, messages []map[string]a
 	s.mu.Unlock()
 	curModelInfo := ModelOrDefault(curModel)
 	postUseRollover := isRollover || rolledOverFromParked || hibFallbackRollover || isMidColdStart
-	if msgCnt != prePlan.msgCnt || postUseRollover != prePlan.useRollover || curModelInfo.ID != prePlan.curModel {
-		rawPromptBlocks, mmErr = buildBlocks(promptBuildCtx, unseen, postUseRollover, curModelInfo.TranscriptChars, curModelInfo)
+	if isWarmUtilReuse || msgCnt != prePlan.msgCnt || postUseRollover != prePlan.useRollover || curModelInfo.ID != prePlan.curModel {
+		rawPromptBlocks, mmErr = buildBlocks(promptBuildCtx, unseen, postUseRollover || isWarmUtilReuse, curModelInfo.TranscriptChars, curModelInfo)
 		if mmErr != nil {
 			return TurnResult{}, mmErr
+		}
+		if isWarmUtilReuse {
+			rawPromptBlocks = append([]map[string]any{{"type": "text", "text": utilityIndependentIntro}}, rawPromptBlocks...)
 		}
 	}
 	if msgCnt > 0 && !isRollover && !rolledOverFromParked {

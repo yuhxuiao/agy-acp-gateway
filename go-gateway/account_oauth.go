@@ -358,6 +358,35 @@ func (am *AccountManager) upsertAccountWithMask(in AccountProfile, hasPlanTierOv
 		if !hasIgnoreBurnAnomaly {
 			in.IgnoreBurnAnomaly = prevAcc.IgnoreBurnAnomaly
 		}
+		proxyUnchanged := prevAcc.ProxyPreset == in.ProxyPreset && prevAcc.CustomProxy == in.CustomProxy
+		if proxyUnchanged {
+			if in.EgressIPHash == "" {
+				in.EgressIPHash = prevAcc.EgressIPHash
+			}
+			if in.EgressMaskedIP == "" {
+				in.EgressMaskedIP = prevAcc.EgressMaskedIP
+			}
+			if in.EgressCountry == "" {
+				in.EgressCountry = prevAcc.EgressCountry
+			}
+			if in.EgressCity == "" {
+				in.EgressCity = prevAcc.EgressCity
+			}
+		} else {
+			in.EgressIPHash = ""
+			in.EgressMaskedIP = ""
+			in.EgressCountry = ""
+			in.EgressCity = ""
+			am.egressMu.Lock()
+			delete(am.egressObs, in.ID)
+			am.egressMu.Unlock()
+		}
+		if in.Timezone == "" {
+			in.Timezone = prevAcc.Timezone
+		}
+		if in.Locale == "" {
+			in.Locale = prevAcc.Locale
+		}
 		in.SchedState, in.Enabled = normalizeSchedState(in.SchedState, in.Enabled)
 		am.accounts[foundIdx] = in
 	} else {
@@ -515,6 +544,10 @@ func (am *AccountManager) DeleteAccount(accountID string) error {
 	am.warmupMu.Lock()
 	delete(am.warmupAttempt, accountID)
 	am.warmupMu.Unlock()
+
+	am.egressMu.Lock()
+	delete(am.egressObs, accountID)
+	am.egressMu.Unlock()
 
 	am.admitStateMu.Lock()
 	delete(am.childSlotSnaps, accountID)
@@ -1090,6 +1123,7 @@ func buildAccountSubprocessEnvForGOOS(baseEnv []string, goos, homeDir, proxy str
 		"GOMEMLIMIT=192MiB",
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
 		"AGY_CLI_DISABLE_AUTO_UPDATE=true",
+		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"HTTP_PROXY="+proxy,
 		"HTTPS_PROXY="+proxy,
 		"http_proxy="+proxy,
@@ -1103,26 +1137,19 @@ func buildAccountSubprocessEnvForGOOS(baseEnv []string, goos, homeDir, proxy str
 	return env
 }
 
+func (am *AccountManager) buildAccountSubprocessEnvForAccount(acc AccountProfile, homeDir, proxy string) []string {
+	env := buildAccountSubprocessEnvForGOOS(os.Environ(), runtime.GOOS, homeDir, proxy)
+	obs := am.GetAccountEgressObservation(acc.ID)
+	tz, lang := ResolveAccountLocaleEnv(acc, proxy, obs.Country, obs.City)
+	return applyAccountLocaleEnv(env, tz, lang)
+}
+
 func (am *AccountManager) buildAccountSubprocessEnv(homeDir, proxy string) []string {
 	return buildAccountSubprocessEnvForGOOS(os.Environ(), runtime.GOOS, homeDir, proxy)
 }
 
 func (am *AccountManager) buildOAuthSubprocessEnv(homeDir, proxy string) []string {
 	return buildAccountSubprocessEnvForGOOS(os.Environ(), runtime.GOOS, homeDir, proxy, "BROWSER=/bin/false")
-}
-
-// accountModelsCmdArgs builds `<agy> [--gemini_dir <dir> --app_data_dir antigravity-cli-usage] models`
-// so auxiliary `models` probes never scan the main ws-bridge conversations directory (#1825).
-func (am *AccountManager) accountModelsCmdArgs(accountID string) []string {
-	gemDir := strings.TrimSpace(am.AccountGeminiDir(accountID))
-	if gemDir != "" && !isWindowsCDrivePath(gemDir) {
-		if absGem, err := filepath.Abs(gemDir); err == nil && absGem != "" && !isWindowsCDrivePath(absGem) {
-			if ensureIsolatedAppDataDir(absGem, UsageAppDataDirName) != "" {
-				return []string{"--gemini_dir", absGem, "--app_data_dir", UsageAppDataDirName, "models"}
-			}
-		}
-	}
-	return []string{"models"}
 }
 
 func (am *AccountManager) probeAccountModelsTier(acc AccountProfile) (tierLabel string, modelsCount int, rawOut string, cmdEnv []string, err error) {
@@ -1135,7 +1162,7 @@ func (am *AccountManager) probeAccountModelsTier(acc AccountProfile) (tierLabel 
 	if pErr != nil {
 		return "代理未就绪", 0, "", nil, pErr
 	}
-	cmdEnv = am.buildAccountSubprocessEnv(homeDir, proxy)
+	cmdEnv = am.buildAccountSubprocessEnvForAccount(acc, homeDir, proxy)
 	queueTimeout := auxCLIQueueTimeoutInteractive
 	if queueTimeout <= 0 {
 		queueTimeout = 35 * time.Second
@@ -1148,31 +1175,21 @@ func (am *AccountManager) probeAccountModelsTier(acc AccountProfile) (tierLabel 
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, PatchedAgyBin, am.accountModelsCmdArgs(acc.ID)...)
-	cmd.Dir = homeDir
-	cmd.Env = cmdEnv
-	configureQuotaSubprocess(cmd)
-	out, cmdErr := cmd.CombinedOutput()
+	models, _, rawOut, cmdErr := probeAccountModelsViaACP(ctx, PatchedAgyBin, am.AccountGeminiDir(acc.ID), homeDir, cmdEnv)
 	release()
-	rawOut = string(out)
 	if cmdErr != nil {
 		return "已写入凭据", 0, rawOut, cmdEnv, cmdErr
 	}
-	s := rawOut
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "gemini-") || strings.HasPrefix(line, "claude-") || strings.HasPrefix(line, "gpt-") {
-			modelsCount++
-		}
-	}
+	modelsCount = len(models)
 	if ov := normalizePlanTierHint(acc.PlanTierOverride); ov != "" {
 		return fmt.Sprintf("%s (%d 款模型)", planLabelForTier(ov), modelsCount), modelsCount, rawOut, cmdEnv, nil
 	}
-	if strings.Contains(s, "gemini-pro-orchestrator-g1-pro") {
+	inferred := inferPlanTierFromAdvertisedModels(models)
+	if inferred == "pro" {
 		am.SetAccountPlanTierHint(acc.ID, "pro")
 		return fmt.Sprintf("Google One AI Pro (%d 款模型)", modelsCount), modelsCount, rawOut, cmdEnv, nil
 	}
-	if strings.Contains(s, "gemini-4-carbon") {
+	if inferred == "ultra" {
 		if normalizePlanTierHint(acc.PlanTierHint) == "ultra_5x" {
 			return fmt.Sprintf("Ultra 5x (%d 款模型)", modelsCount), modelsCount, rawOut, cmdEnv, nil
 		}
@@ -1216,6 +1233,7 @@ func (am *AccountManager) ProbeAccountEgressContext(parentCtx context.Context, a
 	}
 	cli := &http.Client{Transport: tr, Timeout: 12 * time.Second}
 
+	rawIP := ""
 	maskedIP := "直连/未知"
 	country := ""
 	city := ""
@@ -1226,7 +1244,7 @@ func (am *AccountManager) ProbeAccountEgressContext(parentCtx context.Context, a
 		_ = resp.Body.Close()
 		var d map[string]any
 		if json.Unmarshal(body, &d) == nil {
-			rawIP, _ := d["ip"].(string)
+			rawIP, _ = d["ip"].(string)
 			parts := strings.Split(rawIP, ".")
 			if len(parts) == 4 {
 				maskedIP = parts[0] + "." + parts[1] + ".x.x"
@@ -1237,6 +1255,9 @@ func (am *AccountManager) ProbeAccountEgressContext(parentCtx context.Context, a
 			city, _ = d["city"].(string)
 			org, _ = d["org"].(string)
 		}
+	}
+	if rawIP != "" || country != "" {
+		am.RecordAccountEgressObservation(acc.ID, rawIP, maskedIP, country, city)
 	}
 
 	var t0 time.Time
@@ -1254,20 +1275,16 @@ func (am *AccountManager) ProbeAccountEgressContext(parentCtx context.Context, a
 		}
 		defer release()
 		t0 = time.Now()
-		ctx, cancel := context.WithTimeout(parentCtx, 12*time.Second)
-		cmd := exec.CommandContext(ctx, PatchedAgyBin, am.accountModelsCmdArgs(acc.ID)...)
-		cmd.Dir = homeDir
-		cmd.Env = am.buildAccountSubprocessEnv(homeDir, proxyStr)
-		configureQuotaSubprocess(cmd)
-		out, cmdErr := cmd.CombinedOutput()
+		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+		_, _, rawOut, cmdErr := probeAccountModelsViaACP(ctx, PatchedAgyBin, am.AccountGeminiDir(acc.ID), homeDir, am.buildAccountSubprocessEnvForAccount(acc, homeDir, proxyStr))
 		release()
 		cancel()
 		if cmdErr != nil {
-			detail := strings.TrimSpace(string(out))
+			detail := strings.TrimSpace(rawOut)
 			if detail == "" {
 				detail = cmdErr.Error()
 			}
-			return nil, fmt.Errorf("通过官方 agy 校验 Google 连通失败: %s", truncateRunes(redactAccountErrorString(detail, proxyStr), 200))
+			return nil, fmt.Errorf("通过官方 agy ACP 校验 Google 连通失败: %s", truncateRunes(redactAccountErrorString(detail, proxyStr), 200))
 		}
 		ccStatus = http.StatusOK
 	} else {
@@ -1282,17 +1299,25 @@ func (am *AccountManager) ProbeAccountEgressContext(parentCtx context.Context, a
 		}
 	}
 	ccMs := int(time.Since(t0).Milliseconds())
+	conflictPeers := am.ComputeEgressConflictPeers(am.ListAccounts())[acc.ID]
+	if conflictPeers == nil {
+		conflictPeers = []string{}
+	}
+	effTZ, effLang := ResolveAccountLocaleEnv(acc, proxyStr, country, city)
 
 	return map[string]any{
-		"ok":              ccStatus > 0,
-		"accountId":       acc.ID,
-		"proxyPreset":     acc.ProxyPreset,
-		"maskedIp":        maskedIP,
-		"country":         country,
-		"city":            city,
-		"org":             org,
-		"cloudcodeStatus": ccStatus,
-		"cloudcodeMs":     ccMs,
+		"ok":                 ccStatus > 0,
+		"accountId":          acc.ID,
+		"proxyPreset":        acc.ProxyPreset,
+		"maskedIp":           maskedIP,
+		"country":            country,
+		"city":               city,
+		"org":                org,
+		"cloudcodeStatus":    ccStatus,
+		"cloudcodeMs":        ccMs,
+		"egressConflictWith": conflictPeers,
+		"effectiveTimezone":  effTZ,
+		"effectiveLocale":    effLang,
 	}, nil
 }
 
@@ -1350,6 +1375,8 @@ func HandleAccountsAPI(w http.ResponseWriter, r *http.Request) {
 		var totalInFlight int64
 		healthyCount := 0
 		enabledCount := 0
+		conflictMap := GlobalAccountManager.ComputeEgressConflictPeers(accs)
+		dedupBlockedMap := GlobalAccountManager.ComputeVerifiedEgressBlockedMap(accs)
 		views := make([]map[string]any, 0, len(accs))
 		for _, a := range accs {
 			hasTok := GlobalAccountManager.HasOAuthToken(a.ID)
@@ -1366,6 +1393,12 @@ func HandleAccountsAPI(w http.ResponseWriter, r *http.Request) {
 				if hView.State == "healthy" {
 					healthyCount++
 				}
+			}
+			obs := GlobalAccountManager.GetAccountEgressObservation(a.ID)
+			effTZ, effLang := ResolveAccountLocaleEnv(a, GlobalAccountManager.ResolveAccountProxy(a), obs.Country, obs.City)
+			confPeers := conflictMap[a.ID]
+			if confPeers == nil {
+				confPeers = []string{}
 			}
 			views = append(views, map[string]any{
 				"id":                      a.ID,
@@ -1391,6 +1424,13 @@ func HandleAccountsAPI(w http.ResponseWriter, r *http.Request) {
 				"dashPort":                dashPort,
 				"proxyPreset":             a.ProxyPreset,
 				"customProxy":             maskProxyURL(a.CustomProxy),
+				"egressMaskedIp":          obs.MaskedIP,
+				"egressCountry":           obs.Country,
+				"egressCity":              obs.City,
+				"egressConflictWith":      confPeers,
+				"egressDedupBlockedBy":    dedupBlockedMap[a.ID],
+				"effectiveTimezone":       effTZ,
+				"effectiveLocale":         effLang,
 				"maxLiveWorkers":          a.MaxLiveWorkers,
 				"boundKeys":               a.BoundKeys,
 				"allowedModels":           a.AllowedModels,

@@ -1051,8 +1051,59 @@ def _direct_callees_in_map(data, text_va, text_off, arch, caller_entryoff, calle
     return sorted(hits)
 
 
+def _func_addr_referenced_in_caller(data, text_va, text_off, arch, caller_entryoff, caller_size, target_va):
+    """Return True if `caller` materializes `target_va` (e.g. a Go closure passed to a helper)."""
+    caller_off = text_off + caller_entryoff
+    caller_va = text_va + caller_entryoff
+    if caller_off < 0 or caller_size <= 0 or caller_off + caller_size > len(data):
+        return False
+    body = data[caller_off:caller_off + caller_size]
+    if arch == "x86-64":
+        limit = len(body) - 7
+        i = 0
+        while i <= limit:
+            b0 = body[i]
+            if (b0 == 0x48 or b0 == 0x4C) and body[i + 1] == 0x8D and (body[i + 2] & 0xC7) == 0x05:
+                disp32 = struct.unpack_from("<i", body, i + 3)[0]
+                if caller_va + i + 7 + disp32 == target_va:
+                    return True
+            i += 1
+        return False
+    if arch == "arm64":
+        adrp_pages = {}
+        for i in range(0, len(body) - 3, 4):
+            w = struct.unpack_from("<I", body, i)[0]
+            pc = caller_va + i
+            if (w & 0x9F000000) == 0x90000000:
+                rd = w & 0x1F
+                immlo = (w >> 29) & 0x3
+                immhi = (w >> 5) & 0x7FFFF
+                imm21 = (immhi << 2) | immlo
+                if imm21 & (1 << 20):
+                    imm21 -= 1 << 21
+                page = (pc & ~0xFFF) + (imm21 << 12)
+                adrp_pages[rd] = (i, page)
+                if page == target_va:
+                    return True
+                continue
+            if (w & 0xFFC00000) == 0x91000000:
+                rd = w & 0x1F
+                rn = (w >> 5) & 0x1F
+                imm12 = (w >> 10) & 0xFFF
+                base = adrp_pages.get(rn)
+                if base is not None and (i - base[0]) <= 32 and base[1] + imm12 == target_va:
+                    return True
+                if rd != rn:
+                    adrp_pages.pop(rd, None)
+                continue
+            if (w & 0xFC000000) == 0x94000000:
+                adrp_pages.clear()
+        return False
+    return False
+
+
 def _find_native_session_id_bridge_path(data, funcs, text_va, text_off, arch, up=None):
-    """Find a direct call path from GenerateStream to ccpa.HashSessionID within bounded depth."""
+    """Find a direct call/closure path from GenerateStream to ccpa.HashSessionID within bounded depth."""
     start = NATIVE_SESSION_ID_BRIDGE_START
     target = NATIVE_SESSION_ID_BRIDGE_TARGET
     start_eo, start_sz = funcs[start]
@@ -1076,11 +1127,15 @@ def _find_native_session_id_bridge_path(data, funcs, text_va, text_off, arch, up
             return [start, mid, target]
 
     # General fail-closed bounded BFS restricted to CCPA/CodeAssist packages.
+    # Also traverses compiler-generated direct closures (`<cur>.funcN`) ONLY when `<cur>`
+    # explicitly materializes the closure's code address (e.g. agy 1.6.1+ GenerateStream ->
+    # GenerateStream.func1 -> ccpa.buildRequest -> ccpa.HashSessionID).
     va_to_name = {
         text_va + eo: name
         for name, (eo, _) in funcs.items()
         if name == target or any(name.startswith(pref) for pref in NATIVE_SESSION_ID_BRIDGE_PREFIXES)
     }
+    scoped_names = sorted(va_to_name.values())
     queue = deque([(start, [start])])
     visited = {start}
     while queue:
@@ -1088,7 +1143,14 @@ def _find_native_session_id_bridge_path(data, funcs, text_va, text_off, arch, up
         if len(path) - 1 >= NATIVE_SESSION_ID_BRIDGE_MAX_DEPTH:
             continue
         cur_eo, cur_sz = funcs[cur]
-        for nxt in _direct_callees_in_map(data, text_va, text_off, arch, cur_eo, cur_sz, va_to_name):
+        neighbors = list(_direct_callees_in_map(data, text_va, text_off, arch, cur_eo, cur_sz, va_to_name))
+        closure_prefix = cur + ".func"
+        for cand in scoped_names:
+            if cand.startswith(closure_prefix) and "." not in cand[len(closure_prefix):]:
+                cand_eo, _ = funcs[cand]
+                if _func_addr_referenced_in_caller(data, text_va, text_off, arch, cur_eo, cur_sz, text_va + cand_eo):
+                    neighbors.append(cand)
+        for nxt in sorted(set(neighbors)):
             if nxt == target:
                 return path + [target]
             if nxt not in visited:

@@ -76,6 +76,7 @@ func TestPureApiHomeSeedingAndClientIdentity(t *testing.T) {
 		}
 	}
 
+	t.Setenv("AGY_ACP_CLIENT_INFO_MODE", "gateway")
 	baseURL, cleanup := startTestGateway(t)
 	defer cleanup()
 

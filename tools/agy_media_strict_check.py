@@ -88,12 +88,18 @@ PM_SINGLE_TARGET_PREFERRED_CALLERS = (
 PM_ENSURE_REACH_MAX_DEPTH = 8
 SYM_LOOKUP_EFFECTIVE_GRANT = "permissions.(*permissionManager).lookupEffectiveGrant"
 SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES = "permissions.(*permissionManager).lookupEffectiveGrantForAliases"
+SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES_CACHED = "permissions.(*permissionManager).lookupEffectiveGrantForAliasesWithCache"
+SYM_LOOKUP_DEFAULT_GRANT_FOR_ALIASES_CACHED = "permissions.(*permissionManager).lookupDefaultGrantForAliasesWithCache"
+SYM_COMBINE_ALIAS_GRANT_LOOKUP = "permissions.combineAliasGrantLookup"
 SYM_GET_HARDCODED_GRANTS = "permissions.getHardcodedGrants"
 SYM_NEW_PM_WITH_CONV_GRANTS = "permissions.NewPermissionManagerWithConversationGrants"
 SYM_NEW_GRANT_STORE = "permissions.NewPermissionGrantStore"
+SYM_NEW_GRANT_STORE_UNEXPORTED = "permissions.newPermissionGrantStore"
 SYM_STORE_LOOKUP_EFFECTIVE = "permissions.(*PermissionGrantStore).LookupEffective"
+SYM_STORE_LOOKUP_EFFECTIVE_CACHED = "permissions.(*PermissionGrantStore).lookupEffectiveWithCache"
 SYM_STORE_LOOKUP_DEFAULT = "permissions.(*PermissionGrantStore).LookupDefault"
 SYM_STORE_LOOKUP_DEFAULT_FM = "permissions.(*PermissionGrantStore).LookupDefault-fm"
+SYM_STORE_LOOKUP_DEFAULT_CACHED = "permissions.(*PermissionGrantStore).lookupDefaultWithCache"
 SYM_IS_FILE_PATH_ALLOWED = "permissions.(*permissionManager).isFilePathAllowed"
 SYM_READ_FILE_REQUIRED_PERMS = "tools.(*ReadFileTool).RequiredPermissions"
 SYM_FILE_REQUIRED_PERMS = "tools.fileRequiredPermissions"
@@ -666,10 +672,45 @@ def inspect_binary_data(data, up=None):
     elif SYM_CHECK_SINGLE_TARGET_ONCE_IMPL in funcs:
         check_sym = SYM_CHECK_SINGLE_TARGET_ONCE_IMPL
 
-    missing_order_syms = [
-        s for s in (SYM_LOOKUP_EFFECTIVE_GRANT, SYM_GET_HARDCODED_GRANTS)
-        if s not in funcs
-    ]
+    def wrapper_reaches_store_lookup(wrapper_sym, primary_store_sym, cached_store_sym):
+        """Fail-closed proof that `wrapper_sym` delegates to `PermissionGrantStore` effective/default lookup."""
+        if wrapper_sym not in funcs:
+            return False
+        if calls(wrapper_sym, primary_store_sym):
+            return True
+        # Cached-helper variant (agy >= 1.6.1): verify `primary_store_sym` itself delegates to `cached_store_sym`.
+        cached_valid = (
+            primary_store_sym in funcs
+            and cached_store_sym in funcs
+            and bool(calls(primary_store_sym, cached_store_sym))
+        )
+        if cached_valid and calls(wrapper_sym, cached_store_sym):
+            return True
+        if not calls(wrapper_sym, SYM_COMBINE_ALIAS_GRANT_LOOKUP):
+            return False
+        w_eo, w_sz = funcs[wrapper_sym]
+        # Direct method-value ref (`-fm`) or compiler-generated closure (`wrapper_sym.funcN`) materialized in wrapper.
+        closure_prefix = wrapper_sym + ".func"
+        for cand in sorted(funcs):
+            if not (cand.startswith(closure_prefix) and "." not in cand[len(closure_prefix):]):
+                continue
+            c_eo, _ = funcs[cand]
+            if not find_func_addr_ref_offsets(raw, text_va, text_off, arch, w_eo, w_sz, text_va + c_eo):
+                continue
+            if calls(cand, primary_store_sym) or (cached_valid and calls(cand, cached_store_sym)):
+                return True
+        return False
+
+    has_effective_lookup_sym = (
+        SYM_LOOKUP_EFFECTIVE_GRANT in funcs
+        or SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES_CACHED in funcs
+        or any(s.startswith(PM_METHOD_PREFIX + "lookupEffective") for s in funcs)
+    )
+    missing_order_syms = []
+    if not has_effective_lookup_sym:
+        missing_order_syms.append(SYM_LOOKUP_EFFECTIVE_GRANT)
+    if SYM_GET_HARDCODED_GRANTS not in funcs:
+        missing_order_syms.append(SYM_GET_HARDCODED_GRANTS)
     if check_sym is None:
         missing_order_syms.insert(0, f"{SYM_CHECK_SINGLE_TARGET_ONCE} (or {SYM_CHECK_SINGLE_TARGET_ONCE_IMPL})")
 
@@ -707,25 +748,42 @@ def inspect_binary_data(data, up=None):
         chk_eo, chk_sz = funcs[check_sym]
         chk_va = text_va + chk_eo
         eff_sym = SYM_LOOKUP_EFFECTIVE_GRANT
+        eff_via_legacy = False
         eff_offs = calls(check_sym, SYM_LOOKUP_EFFECTIVE_GRANT)
-        if not eff_offs:
+        if eff_offs:
+            eff_via_legacy = True
+        else:
             # agy >= 1.5.29: checkSingleTargetOnceImpl calls an alias wrapper
-            # (e.g. lookupEffectiveGrantForAliases) that directly calls lookupEffectiveGrant.
+            # (e.g. lookupEffectiveGrantForAliases -> lookupEffectiveGrant, or agy >= 1.6.1
+            # lookupEffectiveGrantForAliasesWithCache -> combineAliasGrantLookup + .func1 -> lookupEffectiveWithCache).
             eff_candidates = []
-            if SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES in funcs:
-                eff_candidates.append(SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES)
+            for pref_eff in (SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES, SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES_CACHED):
+                if pref_eff in funcs:
+                    eff_candidates.append(pref_eff)
             eff_candidates.extend(
                 sorted(
                     s for s in funcs
                     if s.startswith(PM_METHOD_PREFIX + "lookupEffective")
-                    and s not in (SYM_LOOKUP_EFFECTIVE_GRANT, SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES)
+                    and s not in (
+                        SYM_LOOKUP_EFFECTIVE_GRANT,
+                        SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES,
+                        SYM_LOOKUP_EFFECTIVE_GRANT_FOR_ALIASES_CACHED,
+                    )
                 )
             )
             for cand_eff in eff_candidates:
                 cand_offs = calls(check_sym, cand_eff)
-                if cand_offs and calls(cand_eff, SYM_LOOKUP_EFFECTIVE_GRANT):
+                if not cand_offs:
+                    continue
+                if SYM_LOOKUP_EFFECTIVE_GRANT in funcs and calls(cand_eff, SYM_LOOKUP_EFFECTIVE_GRANT):
                     eff_sym = cand_eff
                     eff_offs = cand_offs
+                    eff_via_legacy = True
+                    break
+                if wrapper_reaches_store_lookup(cand_eff, SYM_STORE_LOOKUP_EFFECTIVE, SYM_STORE_LOOKUP_EFFECTIVE_CACHED):
+                    eff_sym = cand_eff
+                    eff_offs = cand_offs
+                    eff_via_legacy = False
                     break
 
         hc_offs = calls(check_sym, SYM_GET_HARDCODED_GRANTS)
@@ -738,6 +796,24 @@ def inspect_binary_data(data, up=None):
             if fm_refs:
                 def_sym = SYM_STORE_LOOKUP_DEFAULT_FM
                 def_offs = fm_refs
+        if not def_offs:
+            # agy >= 1.6.1: lookupDefaultGrantForAliasesWithCache -> combineAliasGrantLookup + .func1 -> lookupDefaultWithCache.
+            def_candidates = []
+            if SYM_LOOKUP_DEFAULT_GRANT_FOR_ALIASES_CACHED in funcs:
+                def_candidates.append(SYM_LOOKUP_DEFAULT_GRANT_FOR_ALIASES_CACHED)
+            def_candidates.extend(
+                sorted(
+                    s for s in funcs
+                    if s.startswith(PM_METHOD_PREFIX + "lookupDefault")
+                    and s != SYM_LOOKUP_DEFAULT_GRANT_FOR_ALIASES_CACHED
+                )
+            )
+            for cand_def in def_candidates:
+                cand_offs = calls(check_sym, cand_def)
+                if cand_offs and wrapper_reaches_store_lookup(cand_def, SYM_STORE_LOOKUP_DEFAULT, SYM_STORE_LOOKUP_DEFAULT_CACHED):
+                    def_sym = cand_def
+                    def_offs = cand_offs
+                    break
         fpa_offs = calls(check_sym, SYM_IS_FILE_PATH_ALLOWED)
 
         if check_sym == SYM_CHECK_SINGLE_TARGET_ONCE_IMPL and not check_caller_offs:
@@ -808,20 +884,29 @@ def inspect_binary_data(data, up=None):
                 )
         elif def_offs:
             # Architecture B (agy >= 1.5.18): getHardcodedGrants loaded into PermissionGrantStore defaults;
-            # single-target checker calls lookupEffectiveGrant (-> LookupEffective) BEFORE LookupDefault.
-            store_eff_calls = calls(SYM_LOOKUP_EFFECTIVE_GRANT, SYM_STORE_LOOKUP_EFFECTIVE)
+            # single-target checker calls effective lookup (-> LookupEffective / lookupEffectiveWithCache)
+            # strictly BEFORE default lookup (-> LookupDefault / lookupDefaultWithCache).
+            store_eff_ok = (
+                bool(calls(SYM_LOOKUP_EFFECTIVE_GRANT, SYM_STORE_LOOKUP_EFFECTIVE))
+                if eff_via_legacy
+                else wrapper_reaches_store_lookup(eff_sym, SYM_STORE_LOOKUP_EFFECTIVE, SYM_STORE_LOOKUP_EFFECTIVE_CACHED)
+            )
             init_hc_calls = calls(SYM_NEW_PM_WITH_CONV_GRANTS, SYM_GET_HARDCODED_GRANTS)
+            init_store_sym = SYM_NEW_GRANT_STORE
             init_store_calls = calls(SYM_NEW_PM_WITH_CONV_GRANTS, SYM_NEW_GRANT_STORE)
-            if not store_eff_calls:
+            if not init_store_calls and SYM_NEW_GRANT_STORE_UNEXPORTED in funcs:
+                init_store_sym = SYM_NEW_GRANT_STORE_UNEXPORTED
+                init_store_calls = calls(SYM_NEW_PM_WITH_CONV_GRANTS, SYM_NEW_GRANT_STORE_UNEXPORTED)
+            if not store_eff_ok:
                 fail(
                     "check_single_target_order",
-                    f"{SYM_LOOKUP_EFFECTIVE_GRANT} does not call {SYM_STORE_LOOKUP_EFFECTIVE}",
+                    f"{eff_sym} does not call {SYM_STORE_LOOKUP_EFFECTIVE}",
                     {"mode": "grant_store_defaults", "check_symbol": check_sym},
                 )
             elif not init_hc_calls or not init_store_calls or max(init_hc_calls) >= min(init_store_calls):
                 fail(
                     "check_single_target_order",
-                    f"{SYM_NEW_PM_WITH_CONV_GRANTS} does not pass {SYM_GET_HARDCODED_GRANTS} into {SYM_NEW_GRANT_STORE}",
+                    f"{SYM_NEW_PM_WITH_CONV_GRANTS} does not pass {SYM_GET_HARDCODED_GRANTS} into {init_store_sym}",
                     {"mode": "grant_store_defaults", "check_symbol": check_sym},
                 )
             elif max(eff_offs) >= min(def_offs):

@@ -348,6 +348,13 @@ func TestRound3_PreStreamFirstTurnFailoverAndStrictU8ContinuationPinning(t *test
 			t.Fatalf("upsert %s: %v", id, err)
 		}
 	}
+	failoverOn := true
+	if _, err := am.UpdateRoutingConfig(AccountPoolConfig{
+		Strategy:          RouteStrategyFillFirst,
+		PreStreamFailover: &failoverOn,
+	}); err != nil {
+		t.Fatalf("enable preStreamFailover: %v", err)
+	}
 	if _, err := am.UpsertGroup(AccountGroup{
 		ID:       "ha-grp",
 		Label:    "HA Failover Pool",

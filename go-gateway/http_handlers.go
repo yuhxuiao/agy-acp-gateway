@@ -1148,6 +1148,11 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		if piHandled {
 			return
 		}
+		var utilHandled bool
+		r, utilHandled = gs.tryPreRouteUtilityGovernance(w, r, reqID)
+		if utilHandled {
+			return
+		}
 		var handled bool
 		var finishRoute func()
 		r, w, finishRoute, handled = GlobalAccountManager.TryRouteAPIRequestWithFinish(w, r)
@@ -2248,54 +2253,30 @@ func (gs *GatewayServer) serveHTTP(w http.ResponseWriter, r *http.Request, gatew
 		}
 		LogEvent("HTTP_REQ", fmt.Sprintf("REQ #%d %s %s", reqID, r.Method, path), reqLogMeta)
 
-		// Local fast replies exist only for Claude Code's own background probes, which only use
-		// the Anthropic endpoint; OpenAI-protocol requests always reach the model.
-		isSuggestion, isSpinner := false, false
-		isQuotaProbe := false
-		if path == "/v1/messages" {
-			isSuggestion, isSpinner = detectClientUtilityProbe(messages)
-			isQuotaProbe = maxTok == 1 && isClaudeCodeClient(r, body)
+		// Tier 1 (local deterministic fastpath) & Tier 2 (optional pluggable external utility bypass)
+		// across /v1/messages, /v1/chat/completions, and /v1/responses when reached directly (e.g. single-primary or unit tests).
+		utilSys := rawSystemText(body["system"])
+		var utilTools []ToolDef
+		if toolsLen > 0 {
+			utilTools = make([]ToolDef, toolsLen)
 		}
-		if isQuotaProbe || isSuggestion || isSpinner {
+		if kind, fastReply, matched := evaluateLocalUtilityFastpath(r, path, body, utilSys, utilTools, messages, maxTok); matched {
 			markRoutedSkipHealth(r)
-			fastReply := "OK"
-			if isSuggestion {
-				fastReply = ""
-			} else if isSpinner {
-				fastReply = "Analyzing project files and changes"
-			}
-			LogEvent("HTTP_FASTPATH", fmt.Sprintf("REQ #%d Fast-responding to utility probe", reqID), nil)
-			if isStream {
-				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-cache, no-transform")
-				flusher, _ := w.(http.Flusher)
-				sendSseEvent(w, flusher, "message_start", map[string]any{
-					"type": "message_start",
-					"message": map[string]any{
-						"id": msgID, "type": "message", "role": "assistant", "model": displayModel,
-						"content": []any{}, "stop_reason": nil, "stop_sequence": nil,
-						"usage": map[string]any{"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1},
-					},
-				})
-				sendSseEvent(w, flusher, "content_block_start", map[string]any{"type": "content_block_start", "index": 0, "content_block": map[string]any{"type": "text", "text": ""}})
-				sendSseEvent(w, flusher, "content_block_delta", map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": "text_delta", "text": fastReply}})
-				sendSseEvent(w, flusher, "content_block_stop", map[string]any{"type": "content_block_stop", "index": 0})
-				sendSseEvent(w, flusher, "message_delta", map[string]any{
-					"type":  "message_delta",
-					"delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil},
-					"usage": map[string]any{"output_tokens": 1},
-				})
-				sendSseEvent(w, flusher, "message_stop", map[string]any{"type": "message_stop"})
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"id": msgID, "type": "message", "role": "assistant", "model": displayModel,
-				"content":     []map[string]any{{"type": "text", "text": fastReply}},
-				"stop_reason": "end_turn", "stop_sequence": nil,
-				"usage": map[string]any{"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 1},
-			})
+			LogEvent("HTTP_FASTPATH", fmt.Sprintf("REQ #%d Fast-responding to utility probe (%s)", reqID, kind), nil)
+			writeSyntheticUtilityResponse(w, path, isStream, msgID, displayModel, body, fastReply, utilityTierLocal)
 			return
+		}
+		if !isChildAccountWorker() && !utilityBypassAlreadyAttempted(r) && utilityExternalBypassConfigured() && isExternalUtilityBypassCandidate(r, body, utilSys, utilTools, messages) {
+			if bypassReply, bErr := callUtilityExternalUpstream(gs, r, reqID, r.Context(), utilSys, messages, maxTok); bErr == nil {
+				markRoutedSkipHealth(r)
+				LogEvent("UTILITY_EXTERNAL_BYPASS", fmt.Sprintf("REQ #%d Served utility call via Tier-2 external upstream", reqID), nil)
+				writeSyntheticUtilityResponse(w, path, isStream, msgID, displayModel, body, bypassReply, utilityTierExternal)
+				return
+			} else {
+				LogEvent("UTILITY_BYPASS_FALLBACK", fmt.Sprintf("REQ #%d Tier-2 external utility upstream failed; falling back to Tier-3 ACP", reqID), map[string]any{
+					"error": gwcfg.RedactSecretsInString(bErr.Error()),
+				})
+			}
 		}
 
 		// 1. Streaming Anthropic /v1/messages

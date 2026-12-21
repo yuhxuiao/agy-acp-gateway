@@ -308,7 +308,7 @@ func TestTrack2B_W102_DisabledPrimaryShortCircuitAndTenMinInterval(t *testing.T)
 	callLog := filepath.Join(tmp, "should-not-run.txt")
 	mockBin := filepath.Join(tmp, "agy-mock")
 	r5 := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
-	script := "#!/bin/sh\nif [ \"$2\" = \"/usage\" ]; then echo hit >> '" + callLog + "'; fi\necho '{\"command\":{\"data\":{\"description\":\"Google AI Ultra\",\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"5h\",\"remaining_fraction\":0.8,\"reset_time\":\"" + r5 + "\"}]}]}}}'\n"
+	script := "#!/bin/sh\ncase \" $* \" in *\" usage --json \"*) echo hit >> '" + callLog + "' ;; esac\necho '{\"command\":{\"data\":{\"description\":\"Google AI Ultra\",\"groups\":[{\"name\":\"Gemini Models\",\"buckets\":[{\"window\":\"5h\",\"remaining_fraction\":0.8,\"reset_time\":\"" + r5 + "\"}]}]}}}'\n"
 	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

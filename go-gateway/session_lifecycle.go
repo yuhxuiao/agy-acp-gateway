@@ -3006,15 +3006,26 @@ func (s *AcpProjectSession) handleSessionUpdate(u map[string]any) {
 				size, okS = toInt(subU["size"])
 			}
 		}
-		if (okU && used >= 0) || (okS && size > 0) {
-			s.mu.Lock()
-			if okU && used >= 0 {
-				s.LastReportedContextUsed = used
+		var turnUsage map[string]any
+		if meta, okM := u["_meta"].(map[string]any); okM {
+			if agyMeta, okA := meta["antigravity"].(map[string]any); okA {
+				if tu, okT := agyMeta["turnUsage"].(map[string]any); okT && len(tu) > 0 {
+					turnUsage = tu
+				}
 			}
-			if okS && size > 0 {
-				s.LastReportedContextSize = size
-			}
-			s.mu.Unlock()
+		}
+		var turn *activeTurnState
+		s.mu.Lock()
+		if okU && used >= 0 {
+			s.LastReportedContextUsed = used
+		}
+		if okS && size > 0 {
+			s.LastReportedContextSize = size
+		}
+		turn = s.activeTurn
+		s.mu.Unlock()
+		if turn != nil && len(turnUsage) > 0 {
+			turn.setLastTurnUsage(turnUsage)
 		}
 		return
 	}

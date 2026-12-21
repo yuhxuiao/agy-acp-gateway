@@ -956,6 +956,7 @@ func TestBuildQuotaViewColdLoadingSuppressesUltra20xAndProDetection(t *testing.T
 		t.Fatal(err)
 	}
 	t.Setenv("AGY_QUOTA_BIN", mockBin)
+	t.Setenv("AGY_ALLOW_LEGACY_CREDITS_PROBE", "1")
 
 	snap1 := fetchOfficialQuotaDo()
 	qCred, _ := buildQuotaView(snap1, nil, now)
@@ -1057,6 +1058,7 @@ func TestFetchOfficialQuotaCreditsUpgradeURIProEvenWithCarbonInDescription(t *te
 		t.Fatal(err)
 	}
 	t.Setenv("AGY_QUOTA_BIN", proBin)
+	t.Setenv("AGY_ALLOW_LEGACY_CREDITS_PROBE", "1")
 	t.Setenv("AGY_ACCOUNT_PLAN_TIER_HINT", "ultra")
 	_ = fetchOfficialQuotaDo()
 	waitQuotaRefreshIdle(t)

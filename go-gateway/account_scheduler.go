@@ -102,8 +102,8 @@ func (c AccountPoolConfig) Normalized() AccountPoolConfig {
 		out.ManualAutoFailover = &t
 	}
 	if out.PreStreamFailover == nil {
-		t := true
-		out.PreStreamFailover = &t
+		f := false
+		out.PreStreamFailover = &f
 	}
 	if out.MaxFailoverHops <= 0 {
 		out.MaxFailoverHops = defaultMaxFailoverHops
@@ -219,7 +219,7 @@ func (c AccountPoolConfig) ManualAutoFailoverEnabled() bool {
 
 func (c AccountPoolConfig) PreStreamFailoverEnabled() bool {
 	if c.PreStreamFailover == nil {
-		return true
+		return false
 	}
 	return *c.PreStreamFailover
 }
@@ -324,7 +324,9 @@ func sanitizeGroupsForDashboard(groups []AccountGroup) []AccountGroup {
 
 func normalizeRouteStrategy(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case RouteStrategyFillFirst, "priority":
+	case RouteStrategyRoundRobin, "rr":
+		return RouteStrategyRoundRobin
+	case RouteStrategyFillFirst, "", "priority":
 		return RouteStrategyFillFirst
 	case RouteStrategyWeightedRR, "weighted", "wrr":
 		return RouteStrategyWeightedRR
@@ -332,10 +334,8 @@ func normalizeRouteStrategy(s string) string {
 		return RouteStrategyLeastLoad
 	case RouteStrategyManualActive, "manual", "active":
 		return RouteStrategyManualActive
-	case RouteStrategyRoundRobin, "", "rr":
-		return RouteStrategyRoundRobin
 	default:
-		return RouteStrategyRoundRobin
+		return RouteStrategyFillFirst
 	}
 }
 

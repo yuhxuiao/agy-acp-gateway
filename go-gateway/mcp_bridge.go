@@ -1744,8 +1744,9 @@ func (s *AcpProjectSession) flushToolBatch(turn *activeTurnState) {
 	turn.closeDelta()
 	emitted := int(turn.emittedDeltas.Load())
 	// Bound flushToolBatch usage probe to <=15ms so tool_use delivery is never stalled 255ms;
-	// SyncUsageSteps reconciles any delayed SQLite generation rows asynchronously.
-	usage := s.normalizeTurnUsageFast(nil, true, 0, outChars)
+	// fall back to native ACP usage_update._meta.antigravity.turnUsage before coarse estimation,
+	// and SyncUsageSteps reconciles any delayed SQLite generation rows asynchronously.
+	usage := s.normalizeTurnUsageFast(turn.snapshotTurnUsage(), true, 0, outChars)
 	select {
 	case turn.resolveChan <- TurnResult{
 		StopReason:    "tool_use",

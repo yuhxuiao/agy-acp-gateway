@@ -3803,6 +3803,19 @@ func (gs *GatewayServer) getOrCreateSessionWithMessages(baseKey, cwd, sysText st
 		}
 	}
 
+	// Tier-3 reusable utility pool sessions (util:pool:*) intentionally serialize concurrent bursts
+	// onto a single warm session via acquireTurnQueue instead of cloning #2..#8 cold workers.
+	if isReusableUtilityConvKey(baseKey) {
+		if existing, ok := gs.sessions[baseKey]; ok && existing != nil {
+			return markSessionClaimedIfRequested(existing, claim)
+		}
+		created := NewAcpProjectSession(baseKey, cwd, sysText)
+		gs.bindSessionDeps(created)
+		gs.sessions[baseKey] = created
+		gs.tenants[created.TenantKey] = created
+		return markSessionClaimedIfRequested(created, claim)
+	}
+
 	for slot := 0; slot < 8; slot++ {
 		slotKey := baseKey
 		if slot > 0 {
@@ -4843,6 +4856,12 @@ func (gs *GatewayServer) HandleMessagesRequest(r *http.Request, body map[string]
 
 	firstUserFp := computeFirstUserFingerprint(messages)
 	baseKey := deriveConversationKeyWithFirstFp(r, body, sysText, toolsCatalog, messages, firstUserFp)
+	// Tier 3 (ACP fallback for unhandled utility calls): collapse bursty per-call util: keys onto
+	// a persistent warm util:pool:<hash> session keyed by (systemPrefix, model, tier) so requests
+	// serialize via acquireTurnQueue and reuse the warm system-prompt KV prefix.
+	if strings.HasPrefix(baseKey, "util:") && !strings.HasPrefix(baseKey, "util:waf-bisect") && gwcfg.Current().UtilityReuseSession {
+		baseKey = deriveReusableUtilityPoolKey(r, sysText, modelID, thoughtLevel)
+	}
 	clientIdent := DetectClientIdentity(r, body, baseKey, rawSys, sysText, body["tools"])
 	if CleanroomExemptPi && clientIdent.ID == "pi" {
 		sysText = rawSys

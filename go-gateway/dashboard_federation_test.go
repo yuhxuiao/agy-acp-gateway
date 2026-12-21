@@ -549,6 +549,9 @@ func TestSingleContainerAccountManagerRoutingOAuthAndAPI(t *testing.T) {
 	}
 
 	// Multi-account same-model Round-Robin + per-(session, model) Sticky Session
+	if _, err := GlobalAccountManager.UpdateRoutingConfig(AccountPoolConfig{Strategy: RouteStrategyRoundRobin}); err != nil {
+		t.Fatalf("set round-robin strategy: %v", err)
+	}
 	reqMasterA := httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	reqMasterA.Header.Set("x-api-key", "master-secret-key")
 	accA1, modeA1, errA1, _ := GlobalAccountManager.ResolveTargetAccountDetailed(reqMasterA, "gemini-4-neon", "hdr:sess-A")
