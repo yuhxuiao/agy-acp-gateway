@@ -1044,7 +1044,7 @@ func main() {
 				})
 				continue
 			}
-			if cid == "thought_level" && val == "xhigh" && curModel != "gemini-4-hydrogen" && curModel != "gemini-4-neon" {
+			if cid == "thought_level" && val == "xhigh" && curModel != "gemini-4-hydrogen" && curModel != "gemini-4-neon" && curModel != "gemini-helium" {
 				send(rpcMsg{
 					JSONRPC: "2.0",
 					ID:      msg.ID,

@@ -1507,6 +1507,7 @@
             <button data-pm="pi-ultra/gemini-4-neon">Neon</button>
             <button data-pm="pi-ultra/gemini-4-carbon">Carbon</button>
             <button data-pm="pi-ultra/gemini-4-hydrogen">Hydrogen</button>
+            <button data-pm="pi-ultra/gemini-helium">Helium</button>
             <button data-pm="pi-ultra/gemini-3.5-flash-lite">Flash-Lite</button>
           </div>
         </div>
@@ -2016,6 +2017,7 @@ const MODEL_CATALOG = [
   { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-4-neon', label: 'Gemini 4 Neon', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen', family: 'gemini', quotaGroup: 'gemini' },
+  { id: 'gemini-helium', label: 'Gemini Helium', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-pro-orchestrator', label: 'Gemini Pro Orchestrator', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-pro-orchestrator-neon', label: 'Gemini Pro Orchestrator Neon', family: 'gemini', quotaGroup: 'gemini' },
   { id: 'gemini-pro-orchestrator-argon', label: 'Gemini Pro Orchestrator Argon', family: 'gemini', quotaGroup: 'gemini' },
@@ -2151,7 +2153,7 @@ function buildPools() {
       <div class="pool-foot" id="f-${key}"></div>
       <div id="a-${key}"></div>
     </div>`;
-  document.getElementById('pool-gem').innerHTML = tpl('gem', 'Gemini 额度池', 'Carbon · Neon · Hydrogen · Orchestrator · Flash Image', 'var(--gem)');
+  document.getElementById('pool-gem').innerHTML = tpl('gem', 'Gemini 额度池', 'Carbon · Neon · Hydrogen · Helium · Orchestrator · Flash Image', 'var(--gem)');
   document.getElementById('pool-3p').innerHTML = tpl('tp', 'Claude / 3P 额度池', 'Opus 5.5 · Sonnet 5.5', 'var(--cla)');
 }
 
@@ -6374,6 +6376,7 @@ const PIU_DEFAULT_MODELS = [
   { id: 'pi-ultra/gemini-4-neon', label: 'Gemini 4 Neon' },
   { id: 'pi-ultra/gemini-4-carbon', label: 'Gemini 4 Carbon' },
   { id: 'pi-ultra/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+  { id: 'pi-ultra/gemini-helium', label: 'Gemini Helium' },
   { id: 'pi-ultra/gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite' },
 ];
 function getPiUltraProxyPresets() {
@@ -7569,6 +7572,7 @@ function piuModelShortName(id) {
   if (s === 'gemini-4-neon') return 'Gemini 4 Neon';
   if (s === 'gemini-4-carbon') return 'Gemini 4 Carbon';
   if (s === 'gemini-4-hydrogen') return 'Gemini 4 Hydrogen';
+  if (s === 'gemini-helium' || s === 'gemini-4-helium') return 'Gemini Helium';
   if (s === 'gemini-3.5-flash-lite') return '3.5 Flash-Lite';
   return id || '--';
 }
@@ -8324,6 +8328,7 @@ function renderPiUltraMainLogs(d, selAcc, fromPoll = false) {
     'pi-ultra/gemini-4-neon': 'Neon',
     'pi-ultra/gemini-4-carbon': 'Carbon',
     'pi-ultra/gemini-4-hydrogen': 'Hydrogen',
+    'pi-ultra/gemini-helium': 'Helium',
     'pi-ultra/gemini-3.5-flash-lite': 'Flash-Lite',
   };
   document.querySelectorAll('#piu-model-seg button').forEach(b => {

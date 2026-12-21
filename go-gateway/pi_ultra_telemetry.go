@@ -106,6 +106,14 @@ func (s *piUltraTelemetryStore) load() {
 		if rec.TsISO == "" {
 			rec.TsISO = time.UnixMilli(rec.TsMs).UTC().Format(time.RFC3339)
 		}
+		if rec.TotalTokens <= 0 {
+			rec.TotalTokens = rec.InputTokens + rec.CacheReadTokens + rec.OutputTokens
+		}
+		// Always re-evaluate historical non-error records against the current official
+		// Pi Ultra pricing table so older telemetry.jsonl entries reflect accurate USD figures.
+		if !rec.IsError && (rec.InputTokens > 0 || rec.CacheReadTokens > 0 || rec.OutputTokens > 0) {
+			rec.EstCostUsd, rec.EstSavedUsd = estimatePiUltraRefCost(rec.UpstreamModel, rec.InputTokens, rec.CacheReadTokens, rec.OutputTokens, rec.TsMs/1000)
+		}
 		loaded = append(loaded, rec)
 	}
 	if len(loaded) > piUltraTelemetryMaxRows {
@@ -267,7 +275,11 @@ func computePiDecodeTps(outTok, durMs, ttftMs int64) float64 {
 	return v
 }
 
-func estimatePiUltraRefCost(upstreamModel string, uncachedIn, cacheRead, outTok, tsSec int64) (costUsd, savedUsd float64) {
+// estimatePiUltraRefCost computes equivalent Google Gemini API standard USD cost and
+// implicit-cache savings for a completed pi-ultra/* turn. Uses official flat 1M-context
+// Gemini API rates (verified against @earendil-works/pi-ai google.json/google-vertex.json
+// and Google AI Ultra monthly quota metering) rather than Antigravity ACP internal weights.
+func estimatePiUltraRefCost(upstreamModel string, uncachedIn, cacheRead, outTok, _ int64) (costUsd, savedUsd float64) {
 	if uncachedIn < 0 {
 		uncachedIn = 0
 	}
@@ -277,54 +289,24 @@ func estimatePiUltraRefCost(upstreamModel string, uncachedIn, cacheRead, outTok,
 	if outTok < 0 {
 		outTok = 0
 	}
+	key := strings.ToLower(strings.TrimSpace(upstreamModel))
+	key = strings.TrimPrefix(key, "models/")
+	key = strings.TrimPrefix(key, PiUltraModelPrefix)
+
 	var inPerM, crPerM, outPerM float64
-	if m := GetModel(upstreamModel); m != nil {
-		p := m.PricingAt(tsSec)
-		inPerM = p.InPerM
-		crPerM = p.CachedPerM
-		outPerM = p.OutPerM
-		ctxTot := int(uncachedIn + cacheRead)
-		if p.LongCtxThreshold > 0 && ctxTot > p.LongCtxThreshold {
-			inM := p.LongCtxInMult
-			if inM <= 0 {
-				inM = p.LongCtxMult
-			}
-			crM := p.LongCtxCrMult
-			if crM <= 0 {
-				crM = p.LongCtxMult
-			}
-			outM := p.LongCtxOutMult
-			if outM <= 0 {
-				outM = p.LongCtxMult
-			}
-			if inM > 0 {
-				inPerM *= inM
-			}
-			if crM > 0 {
-				crPerM *= crM
-			}
-			if outM > 0 {
-				outPerM *= outM
-			}
-		} else if p.MidCtxThreshold > 0 && ctxTot > p.MidCtxThreshold && p.MidCtxMult > 0 {
-			inPerM *= p.MidCtxMult
-			crPerM *= p.MidCtxMult
-			outPerM *= p.MidCtxMult
-		}
-	}
-	if inPerM == 0 && outPerM == 0 {
-		switch strings.ToLower(strings.TrimSpace(upstreamModel)) {
-		case "gemini-4-carbon":
-			inPerM, crPerM, outPerM = 4.0, 0.20, 20.0
-		case "gemini-4-neon":
-			inPerM, crPerM, outPerM = 2.0, 0.20, 12.0
-		case "gemini-4-hydrogen":
-			inPerM, crPerM, outPerM = 0.50, 0.05, 3.0
-		case "gemini-3.5-flash-lite":
-			inPerM, crPerM, outPerM = 0.25, 0.025, 1.50
-		default:
-			inPerM, crPerM, outPerM = 1.0, 0.10, 6.0
-		}
+	switch key {
+	case "gemini-4-carbon":
+		inPerM, crPerM, outPerM = 4.0, 0.20, 20.0
+	case "gemini-4-neon":
+		inPerM, crPerM, outPerM = 3.0, 0.15, 15.0
+	case "gemini-4-hydrogen":
+		inPerM, crPerM, outPerM = 1.50, 0.075, 7.50
+	case "gemini-helium", "gemini-4-helium":
+		inPerM, crPerM, outPerM = 1.50, 0.075, 7.50
+	case "gemini-3.5-flash-lite":
+		inPerM, crPerM, outPerM = 0.30, 0.03, 2.50
+	default:
+		inPerM, crPerM, outPerM = 1.50, 0.075, 7.50
 	}
 	const perM = 1_000_000.0
 	costUsd = (float64(uncachedIn)*inPerM + float64(cacheRead)*crPerM + float64(outTok)*outPerM) / perM
@@ -346,6 +328,8 @@ func piUltraShortModelLabel(upstreamModel, modelID string) string {
 		return "Gemini 4 Carbon"
 	case "gemini-4-hydrogen":
 		return "Gemini 4 Hydrogen"
+	case "gemini-helium", "gemini-4-helium":
+		return "Gemini Helium"
 	case "gemini-3.5-flash-lite":
 		return "Gemini 3.5 Flash-Lite"
 	default:
@@ -378,7 +362,7 @@ type piModelAgg struct {
 	tiers         map[string]int64
 }
 
-func aggregatePiWindow(rows []PiUltraTurnRecord, accountFilter string, cutoffMs int64) map[string]any {
+func aggregatePiWindow(rows []PiUltraTurnRecord, accountFilter string, cutoffMs, sinceMs int64) map[string]any {
 	var (
 		stepsCount   int64
 		errorCount   int64
@@ -399,9 +383,14 @@ func aggregatePiWindow(rows []PiUltraTurnRecord, accountFilter string, cutoffMs 
 	)
 	byModel := make(map[string]*piModelAgg, len(PiUltraModels))
 
+	effCutoff := cutoffMs
+	if sinceMs > effCutoff {
+		effCutoff = sinceMs
+	}
+
 	for i := range rows {
 		r := &rows[i]
-		if cutoffMs > 0 && r.TsMs < cutoffMs {
+		if effCutoff > 0 && r.TsMs < effCutoff {
 			continue
 		}
 		if accountFilter != "" && r.AccountID != accountFilter {
@@ -606,6 +595,14 @@ func aggregatePiWindow(rows []PiUltraTurnRecord, accountFilter string, cutoffMs 
 }
 
 func (s *piUltraTelemetryStore) SnapshotWindowsAndRecent(accountIDs []string, now time.Time) (poolWindows map[string]any, byAccount map[string]map[string]any, recent []PiUltraTurnRecord) {
+	poolWindows, byAccount, recent, _ = s.SnapshotWindowsAndRecentSince(accountIDs, nil, now)
+	return poolWindows, byAccount, recent
+}
+
+// SnapshotWindowsAndRecentSince aggregates pool-wide windows across all historical turns
+// while optionally scoping each per-account window to turns at or after sinceByAccountMs[id]
+// (e.g., an account's LastLoginAt when an account slot was swapped in-place to a new Google login).
+func (s *piUltraTelemetryStore) SnapshotWindowsAndRecentSince(accountIDs []string, sinceByAccountMs map[string]int64, now time.Time) (poolWindows map[string]any, byAccount map[string]map[string]any, recent []PiUltraTurnRecord, hasPreLoginHistory map[string]bool) {
 	var rows []PiUltraTurnRecord
 	if s != nil {
 		s.mu.RLock()
@@ -617,19 +614,28 @@ func (s *piUltraTelemetryStore) SnapshotWindowsAndRecent(accountIDs []string, no
 	c24h := now.Add(-24 * time.Hour).UnixMilli()
 	c7d := now.Add(-7 * 24 * time.Hour).UnixMilli()
 
-	buildAll4 := func(accFilter string) map[string]any {
+	buildAll4 := func(accFilter string, sinceMs int64) map[string]any {
 		return map[string]any{
-			"rolling5h": aggregatePiWindow(rows, accFilter, c5h),
-			"last24h":   aggregatePiWindow(rows, accFilter, c24h),
-			"rolling7d": aggregatePiWindow(rows, accFilter, c7d),
-			"allTime":   aggregatePiWindow(rows, accFilter, 0),
+			"rolling5h": aggregatePiWindow(rows, accFilter, c5h, sinceMs),
+			"last24h":   aggregatePiWindow(rows, accFilter, c24h, sinceMs),
+			"rolling7d": aggregatePiWindow(rows, accFilter, c7d, sinceMs),
+			"allTime":   aggregatePiWindow(rows, accFilter, 0, sinceMs),
 		}
 	}
 
-	poolWindows = buildAll4("")
+	poolWindows = buildAll4("", 0)
 	byAccount = make(map[string]map[string]any, len(accountIDs))
+	hasPreLoginHistory = make(map[string]bool, len(accountIDs))
+	if len(sinceByAccountMs) > 0 {
+		for i := range rows {
+			r := &rows[i]
+			if sinceMs := sinceByAccountMs[r.AccountID]; sinceMs > 0 && r.TsMs < sinceMs {
+				hasPreLoginHistory[r.AccountID] = true
+			}
+		}
+	}
 	for _, id := range accountIDs {
-		byAccount[id] = buildAll4(id)
+		byAccount[id] = buildAll4(id, sinceByAccountMs[id])
 	}
 
 	lim := piUltraTelemetryRecentLimit
@@ -640,7 +646,7 @@ func (s *piUltraTelemetryStore) SnapshotWindowsAndRecent(accountIDs []string, no
 	for i := len(rows) - 1; i >= len(rows)-lim; i-- {
 		recent = append(recent, rows[i])
 	}
-	return poolWindows, byAccount, recent
+	return poolWindows, byAccount, recent, hasPreLoginHistory
 }
 
 // ListLiveWorkers snapshots resident `pi --mode rpc` subprocesses for the main dashboard.
@@ -780,16 +786,20 @@ func (m *PiUltraManager) BuildDashboardPayload(forceQuota bool) map[string]any {
 	m.mu.RLock()
 	ids := append([]string(nil), m.order...)
 	labels := make(map[string]string, len(ids))
+	sinceByAccMs := make(map[string]int64, len(ids))
 	for _, id := range ids {
 		if acc := m.accounts[id]; acc != nil {
 			labels[id] = acc.Label
+			if acc.LastLoginAt > 0 {
+				sinceByAccMs[id] = acc.LastLoginAt * 1000
+			}
 		}
 	}
 	store := m.telemetry
 	pool := m.pool
 	m.mu.RUnlock()
 
-	poolWindows, byAccount, recent := store.SnapshotWindowsAndRecent(ids, now)
+	poolWindows, byAccount, recent, hasPreLoginHistory := store.SnapshotWindowsAndRecentSince(ids, sinceByAccMs, now)
 	liveWorkers, maxLiveWorkers := pool.ListLiveWorkers(labels)
 	if maxLiveWorkers <= 0 {
 		maxLiveWorkers = 8
@@ -802,20 +812,31 @@ func (m *PiUltraManager) BuildDashboardPayload(forceQuota bool) map[string]any {
 				item["windows"] = w
 				if all, ok := w["allTime"].(map[string]any); ok {
 					allSteps := piMapInt64(all, "stepsCount")
-					if allSteps > piMapInt64(item, "requestCount") {
+					if hasPreLoginHistory[id] {
+						// Slot was re-logged-in/swapped after earlier turns: scope card counters
+						// to the current login epoch instead of bleeding old account totals.
 						item["requestCount"] = allSteps
-					}
-					if v := piMapInt64(all, "alignedIn"); v > piMapInt64(item, "inputTokens") {
-						item["inputTokens"] = v
-					}
-					if v := piMapInt64(all, "alignedCr"); v > piMapInt64(item, "cacheReadTokens") {
-						item["cacheReadTokens"] = v
-					}
-					if v := piMapInt64(all, "outTok"); v > piMapInt64(item, "outputTokens") {
-						item["outputTokens"] = v
-					}
-					if v := piMapInt64(all, "thTok"); v > piMapInt64(item, "reasoningTokens") {
-						item["reasoningTokens"] = v
+						item["inputTokens"] = piMapInt64(all, "alignedIn")
+						item["cacheReadTokens"] = piMapInt64(all, "alignedCr")
+						item["outputTokens"] = piMapInt64(all, "outTok")
+						item["reasoningTokens"] = piMapInt64(all, "thTok")
+						item["statsScopedSinceLogin"] = true
+					} else {
+						if allSteps > piMapInt64(item, "requestCount") {
+							item["requestCount"] = allSteps
+						}
+						if v := piMapInt64(all, "alignedIn"); v > piMapInt64(item, "inputTokens") {
+							item["inputTokens"] = v
+						}
+						if v := piMapInt64(all, "alignedCr"); v > piMapInt64(item, "cacheReadTokens") {
+							item["cacheReadTokens"] = v
+						}
+						if v := piMapInt64(all, "outTok"); v > piMapInt64(item, "outputTokens") {
+							item["outputTokens"] = v
+						}
+						if v := piMapInt64(all, "thTok"); v > piMapInt64(item, "reasoningTokens") {
+							item["reasoningTokens"] = v
+						}
 					}
 				}
 			}

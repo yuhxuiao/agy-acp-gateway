@@ -171,6 +171,7 @@ type Snapshot struct {
 	PiUseDefaultAgentDir            bool
 	PiMaxWorkers                    int
 	PiIdleTtlSec                    int
+	PiInteractionContinuation       bool
 }
 
 // DashboardPeerConfig describes a peer gateway instance aggregated into the primary dashboard.
@@ -644,6 +645,7 @@ func LoadFromEnv() *Snapshot {
 		PiUseDefaultAgentDir:            EnvBool("AGY_PI_USE_DEFAULT_AGENT_DIR", true),
 		PiMaxWorkers:                    EnvInt("AGY_PI_MAX_WORKERS", 12),
 		PiIdleTtlSec:                    EnvInt("AGY_PI_IDLE_TTL_SEC", 600),
+		PiInteractionContinuation:       EnvBool("AGY_PI_INTERACTION_CONTINUATION", true),
 	}
 }
 

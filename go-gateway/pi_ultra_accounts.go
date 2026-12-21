@@ -87,6 +87,15 @@ var PiUltraModels = []PiUltraModelSpec{
 		DefaultTier:   "medium",
 	},
 	{
+		ID:            "pi-ultra/gemini-helium",
+		UpstreamModel: "gemini-helium",
+		DisplayName:   "Pi Ultra / Gemini Helium (1M)",
+		ContextWindow: 1048576,
+		MaxOutput:     65536,
+		ThinkingTiers: []string{"minimal", "low", "medium", "high", "xhigh"},
+		DefaultTier:   "medium",
+	},
+	{
 		ID:            "pi-ultra/gemini-3.5-flash-lite",
 		UpstreamModel: "gemini-3.5-flash-lite",
 		DisplayName:   "Pi Ultra / Gemini 3.5 Flash-Lite (1M)",
@@ -127,6 +136,17 @@ func ResolvePiUltraModel(requested string) (PiUltraModelSelection, bool) {
 		return PiUltraModelSelection{}, false
 	}
 
+	// Short convenient aliases inside pi-ultra/ namespace (also accepted with tier suffixes).
+	aliasMap := map[string]string{
+		"neon":            "gemini-4-neon",
+		"carbon":          "gemini-4-carbon",
+		"hydrogen":        "gemini-4-hydrogen",
+		"helium":          "gemini-helium",
+		"gemini-4-helium": "gemini-helium",
+		"flash-lite":      "gemini-3.5-flash-lite",
+		"flash":           "gemini-3.5-flash-lite",
+	}
+
 	// Exact match first.
 	for _, m := range PiUltraModels {
 		if rest == m.UpstreamModel {
@@ -138,6 +158,9 @@ func ResolvePiUltraModel(requested string) (PiUltraModelSelection, bool) {
 	for _, suffix := range []string{"-minimal", "-low", "-medium", "-high", "-xhigh", ":minimal", ":low", ":medium", ":high", ":xhigh"} {
 		if strings.HasSuffix(rest, suffix) {
 			base := strings.TrimSuffix(rest, suffix)
+			if mapped, ok := aliasMap[base]; ok {
+				base = mapped
+			}
 			tier := suffix[1:]
 			for _, m := range PiUltraModels {
 				if base == m.UpstreamModel {
@@ -151,14 +174,6 @@ func ResolvePiUltraModel(requested string) (PiUltraModelSelection, bool) {
 		}
 	}
 
-	// Short convenient aliases inside pi-ultra/ namespace.
-	aliasMap := map[string]string{
-		"neon":       "gemini-4-neon",
-		"carbon":     "gemini-4-carbon",
-		"hydrogen":   "gemini-4-hydrogen",
-		"flash-lite": "gemini-3.5-flash-lite",
-		"flash":      "gemini-3.5-flash-lite",
-	}
 	if mapped, ok := aliasMap[rest]; ok {
 		for _, m := range PiUltraModels {
 			if m.UpstreamModel == mapped {
@@ -718,6 +733,7 @@ func (m *PiUltraManager) loadAccountsLocked() {
 	}
 	m.accounts = make(map[string]*PiUltraAccount, len(disk.Accounts))
 	m.order = make([]string, 0, len(disk.Accounts))
+	now := time.Now().Unix()
 	for i := range disk.Accounts {
 		a := disk.Accounts[i]
 		id := sanitizePiAccountID(a.ID)
@@ -735,6 +751,10 @@ func (m *PiUltraManager) loadAccountsLocked() {
 		a.MaxConcurrency = clampPiMaxConcurrency(a.MaxConcurrency)
 		a.AllowedModels = normalizePiAllowedModels(a.AllowedModels)
 		a.ProxyPreset = strings.ToLower(strings.TrimSpace(a.ProxyPreset))
+		if a.CooldownUntil <= now && (a.CooldownUntil != 0 || a.CooldownReason != "") {
+			a.CooldownUntil = 0
+			a.CooldownReason = ""
+		}
 		if a.LastProbe != nil {
 			a.LastProbe.ProxyMasked = maskProxyURL(a.LastProbe.ProxyMasked)
 		}
@@ -2288,6 +2308,12 @@ func (m *PiUltraManager) SubmitOAuth(id, callbackInput string) error {
 		acc.Tripped = false
 		acc.TrippedReason = ""
 		acc.LastError = ""
+		acc.LastQuota = nil
+		acc.RequestCount = 0
+		acc.InputTokens = 0
+		acc.OutputTokens = 0
+		acc.CacheReadTokens = 0
+		acc.ReasoningTokens = 0
 		_ = m.saveAccountsLocked()
 	}
 	pool := m.pool
@@ -3052,8 +3078,10 @@ func (m *PiUltraManager) StatusSnapshot() map[string]any {
 			}
 		}
 		var cooldownLeftSec int64
+		var cooldownReason string
 		if acc.CooldownUntil > now {
 			cooldownLeftSec = acc.CooldownUntil - now
+			cooldownReason = acc.CooldownReason
 		}
 
 		effPreset := strings.ToLower(strings.TrimSpace(acc.ProxyPreset))
@@ -3136,7 +3164,7 @@ func (m *PiUltraManager) StatusSnapshot() map[string]any {
 			"lastLoginAt":          acc.LastLoginAt,
 			"expiresInSec":         expiresInSec,
 			"cooldownLeftSec":      cooldownLeftSec,
-			"cooldownReason":       acc.CooldownReason,
+			"cooldownReason":       cooldownReason,
 			"tripped":              acc.Tripped,
 			"trippedReason":        acc.TrippedReason,
 			"lastError":            acc.LastError,

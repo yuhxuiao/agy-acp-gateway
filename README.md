@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+" />
   <img src="https://img.shields.io/badge/API-Anthropic_%7C_OpenAI_%7C_Gemini-0856F5?style=flat-square&logoColor=white" alt="APIs" />
   <img src="https://img.shields.io/badge/Lanes-agy_ACP_%2B_Pi_Ultra_OAuth-0F766E?style=flat-square" alt="Dual Official Lanes" />
-  <img src="https://img.shields.io/badge/Models-8_Chat_%2B_Image_%2B_4_Pi_Ultra-7C3AED?style=flat-square" alt="Models" />
+  <img src="https://img.shields.io/badge/Models-9_Chat_%2B_Image_%2B_5_Pi_Ultra-7C3AED?style=flat-square" alt="Models" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -35,7 +35,7 @@
 The gateway serves AI APIs on `:18890` and a web admin console on `:18891`, supporting **two isolated official upstream lanes** out of the box:
 
 - **Multi-Protocol APIs (`:18890`)**: Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` and `/v1/responses`, OpenAI `/v1/images/*`, and Google Gemini `/v1beta`.
-- **Official `agy` ACP Lane**: 8 active chat models (Gemini 4 Carbon / Neon / Hydrogen, Claude Opus/Sonnet 5.5, `gemini-pro-orchestrator` series) plus `gemini-3.1-flash-image` for image generation and editing (retired `gemini-3.8-flash`, `gemini-4-argon`, and `gpt-oss-120b-medium` are aliased cleanly).
+- **Official `agy` ACP Lane**: 9 active chat models (Gemini 4 Carbon / Neon / Hydrogen, Gemini Helium, Claude Opus/Sonnet 5.5, `gemini-pro-orchestrator` series) plus `gemini-3.1-flash-image` for image generation and editing (retired `gemini-3.8-flash`, `gemini-4-argon`, and `gpt-oss-120b-medium` are aliased cleanly).
 - **Official Third-Party OAuth Lane (`pi-ultra/*`)**: Integrates Google's official third-party agent OAuth program via `@earendil-works/pi-coding-agent` (`google-ai-ultra` monthly allowance, zero API keys, zero binary patching). Preserves native tool-calling loops for `Claude Code`, `Codex`, `Pi`, and `OpenCode` with independent multi-account OAuth login, per-account proxy & exit-region verification, monthly quota monitoring, **Quota-Balanced** scheduling, and automatic failover.
 - **Multi-Account Pool (`:18891`)**: Manage multiple Google accounts across both lanes in one console, with per-account HTTP/SOCKS5 proxies, model allowlists, restricted API keys, and standby failover.
 - **Single Binary, Low RAM**: One static binary with the web UI built in and zero runtime dependencies for the core gateway. Idle workers hibernate automatically so a 6 GB server can run ~20 concurrent `Claude Code` or `Codex` sessions.
@@ -210,6 +210,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 | **`gemini-4-carbon`** *(default)* | Gemini | `1M` (`<=900K` recommended) | `low`, `medium`, `high` | `carbon` |
 | **`gemini-4-neon`** | Gemini | `1M` (`<=900K` recommended) | `low`, `medium`, `high`, `xhigh` | `neon` |
 | **`gemini-4-hydrogen`** | Gemini | `1M` (`<=900K` recommended) | `low`, `medium`, `high`, `xhigh` | `hydrogen`, `gemini-flash`, `gemini-2.5-flash*` |
+| **`gemini-helium`** | Gemini | [512K](https://antigravity.google/docs/models/) | `low`, `medium`, `high`, `xhigh` | `helium`, `gemini-4-helium` |
 | **`claude-opus-5-5`** | Claude / GPT | `1M` (`<=900K` recommended) | `low`, `medium`, `high` | `agy-opus` |
 | **`claude-sonnet-5-5`** | Claude / GPT | `1M` (`<=900K` recommended) | `low`, `medium`, `high` | `agy-sonnet` |
 | **`gemini-pro-orchestrator`** | Gemini | `1M` (`<=900K` recommended) | Fixed `high` | `gemini-pro-orchestrator*` |
@@ -254,6 +255,7 @@ Alongside `agy` ACP, the gateway supports an **isolated third-party OAuth lane**
 | **`pi-ultra/gemini-4-carbon`** | `1M` | `-low`, `-medium`, `-high` | Strongest coding quality & ~90% implicit cache stability |
 | **`pi-ultra/gemini-4-neon`** | `1M` | `-low`, `-medium`, `-high`, `-xhigh` | Fast reasoning workhorse |
 | **`pi-ultra/gemini-4-hydrogen`** | `1M` | `-low`, `-medium`, `-high`, `-xhigh` | High-throughput lightweight tier |
+| **`pi-ultra/gemini-helium`** | `1M` | `-minimal`, `-low`, `-medium`, `-high`, `-xhigh` | New Gemini Helium tier (`pi-ultra/helium` alias) |
 | **`pi-ultra/gemini-3.5-flash-lite`** | `1M` | `-minimal`, `-low`, `-medium`, `-high` | Lowest-latency utility model |
 
 ```bash
@@ -490,6 +492,7 @@ Text PDFs work out of the box on all models. Scanned PDFs, audio, and video requ
 
 ## Recent Releases
 
+- **`v2.8.2` (2026-12-21)**: Added **Gemini Helium** (`gemini-helium` / `helium` / `gemini-4-helium`) to both the official `agy` ACP catalog (PR #14, plus `gemini-4-helium` request/served-model normalization) and the isolated **Pi Ultra (`pi-ultra/gemini-helium`)** lane with all five effort levels (`minimal` through `xhigh`); added server-side Google Interactions continuation (`store: true` + `previous_interaction_id` + incremental `input` delta with `400/404/410` fail-open retry and forward-compatible native pass-through, `AGY_PI_INTERACTION_CONTINUATION=true`) inside `pi_ultra_bridge.js` to keep multi-turn prefix KV caches pinned across turns; calibrated Pi Ultra USD telemetry to official flat Gemini API pricing (`Carbon $4/$0.20/$20`, `Neon $3/$0.15/$15`, `Hydrogen/Helium $1.50/$0.075/$7.50`, `3.5 Flash-Lite $0.30/$0.03/$2.50`) with automatic historical repricing on load, isolated per-account metrics across in-place OAuth account swaps via `lastLoginAt`, and cleared expired `cooldownReason` entries on load and status snapshots.
 - **`v2.8.1` (2026-12-16)**: Added **Quota-Balanced (`quota-balanced`)** remaining-allowance scheduling for the Pi Ultra multi-account pool (`go-gateway/pi_ultra_accounts.go` + `:18891` selector, preferring highest remaining quota with inflight burst spread), classified Google's transient `malformed response` errors as retryable `503 transient_upstream_error` with bounded fast pre-stream recovery (without cooling healthy accounts), cleared expired `CooldownReason` fields on `RecordSuccess`, added an image-only user message placeholder guard (`[image]`) to prevent Google Interactions `400 Missing text` rejections, and documented the third-party official OAuth lane prominently in both READMEs.
 - **`v2.8.0` (2026-12-15)**: Added the isolated **Pi Ultra (`pi-ultra/*`)** multi-account lane backed by the official `@earendil-works/pi-coding-agent` (`pi --mode rpc`) alongside full multi-account pooling, KV-cache preservation, and error-recovery hardening:
   - **Multi-Protocol `pi-ultra/*` API & Isolated Worker Pool**: Exposed `pi-ultra/gemini-4-neon`, `pi-ultra/gemini-4-carbon`, `pi-ultra/gemini-4-hydrogen`, and `pi-ultra/gemini-3.5-flash-lite` (with thinking-tier suffixes) across Anthropic `/v1/messages`, OpenAI `/v1/chat/completions` & `/v1/responses`, and Gemini `/v1beta`, keeping client tool loops intact via `pi_ultra_bridge.js` parked tool-call relay (`AGY_PI_MAX_WORKERS=12`, `AGY_PI_IDLE_TTL_SEC=600`).

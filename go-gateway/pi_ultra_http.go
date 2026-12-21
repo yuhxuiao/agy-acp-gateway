@@ -297,7 +297,7 @@ func normalizePiUltraRequest(r *http.Request, path string, body map[string]any, 
 		sel, ok = ResolvePiUltraModel(PiUltraModelPrefix + strings.TrimSpace(requestedModel))
 	}
 	if !ok {
-		return nil, fmt.Errorf("unknown pi-ultra model %q; supported: pi-ultra/gemini-4-neon, pi-ultra/gemini-4-carbon, pi-ultra/gemini-4-hydrogen, pi-ultra/gemini-3.5-flash-lite", requestedModel)
+		return nil, fmt.Errorf("unknown pi-ultra model %q; supported: pi-ultra/gemini-4-neon, pi-ultra/gemini-4-carbon, pi-ultra/gemini-4-hydrogen, pi-ultra/gemini-helium, pi-ultra/gemini-3.5-flash-lite", requestedModel)
 	}
 	if !sel.ExplicitTier && explicitThinking != "" {
 		sel.ThinkingLevel = clampPiThinkingTier(sel.Spec, explicitThinking)

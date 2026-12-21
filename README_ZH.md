@@ -26,7 +26,7 @@
   <img src="https://img.shields.io/badge/Go-1.26%2B-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.26+" />
   <img src="https://img.shields.io/badge/API-Anthropic_%7C_OpenAI_%7C_Gemini-0856F5?style=flat-square&logoColor=white" alt="APIs" />
   <img src="https://img.shields.io/badge/Lanes-agy_ACP_%2B_Pi_Ultra_OAuth-0F766E?style=flat-square" alt="双官方通道" />
-  <img src="https://img.shields.io/badge/Models-8_Chat_%2B_Image_%2B_4_Pi_Ultra-7C3AED?style=flat-square" alt="模型数量" />
+  <img src="https://img.shields.io/badge/Models-9_Chat_%2B_Image_%2B_5_Pi_Ultra-7C3AED?style=flat-square" alt="模型数量" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT License" /></a>
 </p>
 
@@ -35,7 +35,7 @@
 网关在 `:18890` 提供 AI 接口，在 `:18891` 提供网页后台，原生支持**两条完全隔离的官方上游通道**：
 
 - **多协议接口 (`:18890`)**：兼容 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、OpenAI `/v1/images/*`、Google Gemini `/v1beta`。
-- **官方 `agy` ACP 通道**：支持 8 个对话模型（Gemini 4 Carbon / Neon / Hydrogen、Claude Opus/Sonnet 5.5、`gemini-pro-orchestrator` 系列）与 `gemini-3.1-flash-image` 生图模型（已退役的 `gemini-3.8-flash`、`gemini-4-argon`、`gpt-oss-120b-medium` 已平滑别名兼容）。
+- **官方 `agy` ACP 通道**：支持 9 个对话模型（Gemini 4 Carbon / Neon / Hydrogen、Gemini Helium、Claude Opus/Sonnet 5.5、`gemini-pro-orchestrator` 系列）与 `gemini-3.1-flash-image` 生图模型（已退役的 `gemini-3.8-flash`、`gemini-4-argon`、`gpt-oss-120b-medium` 已平滑别名兼容）。
 - **第三方官方 OAuth 通道 (`pi-ultra/*`)**：基于官方 `@earendil-works/pi-coding-agent` 接入 Google AI Ultra 第三方代理月度额度（官方浏览器 OAuth 登录、免 API Key、零二进制补丁），完整保留 `Claude Code`、`Codex`、`Pi`、`OpenCode` 等客户端原生工具循环；内置独立多账号池、分号代理与出口地区探活、月度余量监控、**余量优先 (`quota-balanced`)** 调度与 `429`/`503`/地区异常自动恢复。
 - **多账号池 (`:18891`)**：在一个后台统一管理双通道下的多个 Google 账号，支持分账号 HTTP/SOCKS5 代理、模型白名单、客户端专属 Key 与备用号顶替。
 - **单文件低内存**：核心网关单个可执行文件内置网页后台，无外部依赖；空闲进程自动休眠，6 GB 内存可同时跑约 20 个 `Claude Code` / `Codex` 会话。
@@ -210,6 +210,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 | **`gemini-4-carbon`** *(默认)* | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `carbon` |
 | **`gemini-4-neon`** | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high`, `xhigh` | `neon` |
 | **`gemini-4-hydrogen`** | Gemini 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high`, `xhigh` | `hydrogen`, `gemini-flash`, `gemini-2.5-flash*` |
+| **`gemini-helium`** | Gemini 池 | [512K](https://antigravity.google/docs/models/) | `low`, `medium`, `high`, `xhigh` | `helium`, `gemini-4-helium` |
 | **`claude-opus-5-5`** | Claude / GPT 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `agy-opus` |
 | **`claude-sonnet-5-5`** | Claude / GPT 池 | `1M`（建议 `<=900K`） | `low`, `medium`, `high` | `agy-sonnet` |
 | **`gemini-pro-orchestrator`** | Gemini 池 | `1M`（建议 `<=900K`） | 固定 `high` | `gemini-pro-orchestrator*` |
@@ -254,6 +255,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 | **`pi-ultra/gemini-4-carbon`** | `1M` | `-low`, `-medium`, `-high` | 旗舰编码与长上下文首选，隐式缓存命中稳居 ~90% |
 | **`pi-ultra/gemini-4-neon`** | `1M` | `-low`, `-medium`, `-high`, `-xhigh` | 高速主力推理模型 |
 | **`pi-ultra/gemini-4-hydrogen`** | `1M` | `-low`, `-medium`, `-high`, `-xhigh` | 轻量高吞吐模型 |
+| **`pi-ultra/gemini-helium`** | `1M` | `-minimal`, `-low`, `-medium`, `-high`, `-xhigh` | 新增 Gemini Helium 模型（支持 `pi-ultra/helium` 别名） |
 | **`pi-ultra/gemini-3.5-flash-lite`** | `1M` | `-minimal`, `-low`, `-medium`, `-high` | 极速辅助与分类模型 |
 
 ```bash
@@ -490,6 +492,7 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.8.2` (2026-12-21)**：在官方 `agy` ACP 通道（合入 PR #14 并补齐上游 `gemini-4-helium` 路由与回传元数据归一化）与隔离 **Pi Ultra (`pi-ultra/gemini-helium`)** 通道同步接入 **Gemini Helium**（支持 `minimal`/`low`/`medium`/`high`/`xhigh` 思考档位与 `helium` 别名）；在 `pi_ultra_bridge.js` 内置 Google Interactions 服务端会话延续（`store: true` + `previous_interaction_id` + 增量 `input`，遇到 `400/404/410` 自动回退全量重试，上游 `pi` 原生启用后自动无感直通，开关 `AGY_PI_INTERACTION_CONTINUATION=true`）稳定多轮前缀 KV 缓存命中；校准 Pi Ultra 官方 Gemini API 计费单价（`Carbon $4/$0.20/$20`、`Neon $3/$0.15/$15`、`Hydrogen/Helium $1.50/$0.075/$7.50`、`3.5 Flash-Lite $0.30/$0.03/$2.50`）并在加载时自动重算历史账单，按 `lastLoginAt` 隔离槽位原地换号前后的单号统计，同时在加载与状态快照中清理已过期的 `cooldownReason`。
 - **`v2.8.1` (2026-12-16)**：Pi Ultra 多账号池新增**余量优先 (`quota-balanced`)** 调度策略（按月度剩余额度自动拉平各号消耗并结合在途并发分散突发流量，面板支持一键切换）；将上游偶发 `malformed response` 识别为可重试 `503 transient_upstream_error` 并支持快速流前自愈（不误冷却健康账号）；`RecordSuccess` 自动清理已过期的残留 `CooldownReason`；为纯图片无文本用户消息补齐 `[image]` 占位文本防范 Google Interactions `400 Missing text`；并在中英文 README 补齐第三方官方 OAuth 通道完整介绍。
 - **`v2.8.0` (2026-12-15)**：新增基于官方 `@earendil-works/pi-coding-agent`（`pi --mode rpc`）的隔离 **Pi Ultra (`pi-ultra/*`)** 多账号通道，补齐多号调度、KV 缓存连续性与异常自愈加固：
   - **四协议 `pi-ultra/*` 接口与热进程池**：在 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 `/v1/responses`、Gemini `/v1beta` 统一接入 `pi-ultra/gemini-4-neon`、`pi-ultra/gemini-4-carbon`、`pi-ultra/gemini-4-hydrogen` 与 `pi-ultra/gemini-3.5-flash-lite`（支持思考档位后缀），通过 `pi_ultra_bridge.js` 挂起恢复完整保留第三方客户端原生工具循环（默认 `AGY_PI_MAX_WORKERS=12`、`AGY_PI_IDLE_TTL_SEC=600`）。

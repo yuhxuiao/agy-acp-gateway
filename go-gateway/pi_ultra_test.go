@@ -33,6 +33,12 @@ func TestPiUltraModelResolutionAndIsolation(t *testing.T) {
 		{"pi-ultra/gemini-4-carbon-high", true, "pi-ultra/gemini-4-carbon", "gemini-4-carbon", "high"},
 		{"pi-ultra/gemini-4-carbon-xhigh", true, "pi-ultra/gemini-4-carbon", "gemini-4-carbon", "high"},
 		{"pi-ultra/gemini-4-hydrogen:xhigh", true, "pi-ultra/gemini-4-hydrogen", "gemini-4-hydrogen", "xhigh"},
+		{"pi-ultra/gemini-helium", true, "pi-ultra/gemini-helium", "gemini-helium", "medium"},
+		{"pi-ultra/gemini-helium-minimal", true, "pi-ultra/gemini-helium", "gemini-helium", "minimal"},
+		{"pi-ultra/gemini-helium-xhigh", true, "pi-ultra/gemini-helium", "gemini-helium", "xhigh"},
+		{"pi-ultra/helium", true, "pi-ultra/gemini-helium", "gemini-helium", "medium"},
+		{"pi-ultra/helium-xhigh", true, "pi-ultra/gemini-helium", "gemini-helium", "xhigh"},
+		{"pi-ultra/gemini-4-helium-low", true, "pi-ultra/gemini-helium", "gemini-helium", "low"},
 		{"pi-ultra/gemini-4-neon-minimal", true, "pi-ultra/gemini-4-neon", "gemini-4-neon", "low"},
 		{"pi-ultra/gemini-3.5-flash-lite-minimal", true, "pi-ultra/gemini-3.5-flash-lite", "gemini-3.5-flash-lite", "minimal"},
 		{"models/pi-ultra/gemini-4-neon", true, "pi-ultra/gemini-4-neon", "gemini-4-neon", "medium"},
@@ -41,6 +47,7 @@ func TestPiUltraModelResolutionAndIsolation(t *testing.T) {
 		// Non pi-ultra models MUST NEVER be intercepted
 		{"gemini-4-neon", false, "", "", ""},
 		{"gemini-4-carbon", false, "", "", ""},
+		{"gemini-helium", false, "", "", ""},
 		{"claude-opus-4-6", false, "", "", ""},
 		{"pi-ultra/nonexistent-model", false, "", "", ""},
 	}
@@ -3353,5 +3360,175 @@ func TestPiUltraV2811QuotaBalancedMalformedRetryAndImageOnlyGuard(t *testing.T) 
 	}
 	if !foundPlaceholder {
 		t.Fatalf("expected historical image-only user turn to contain [image] text part, got %+v", firstParts)
+	}
+}
+
+func TestPiUltraV282OfficialPricingReloadSwapIsolationAndCooldownSnapshot(t *testing.T) {
+	// 1. Official Gemini API standard rates (flat across 1M context, 95% cache read discount on Gemini 4).
+	checkRate := func(model string, inTok, crTok, outTok int64, wantCost, wantSaved float64) {
+		t.Helper()
+		gotCost, gotSaved := estimatePiUltraRefCost(model, inTok, crTok, outTok, time.Now().Unix())
+		if gotCost != wantCost || gotSaved != wantSaved {
+			t.Fatalf("%s pricing mismatch: got cost=%.4f saved=%.4f, want cost=%.4f saved=%.4f",
+				model, gotCost, gotSaved, wantCost, wantSaved)
+		}
+	}
+	checkRate("gemini-4-neon", 1_000_000, 1_000_000, 1_000_000, 18.15, 2.85)
+	checkRate("pi-ultra/gemini-4-carbon", 1_000_000, 1_000_000, 1_000_000, 24.20, 3.80)
+	checkRate("gemini-4-hydrogen", 1_000_000, 1_000_000, 1_000_000, 9.075, 1.425)
+	checkRate("gemini-helium", 1_000_000, 1_000_000, 1_000_000, 9.075, 1.425)
+	checkRate("pi-ultra/gemini-4-helium", 1_000_000, 1_000_000, 1_000_000, 9.075, 1.425)
+	checkRate("gemini-3.5-flash-lite", 1_000_000, 1_000_000, 1_000_000, 2.83, 0.27)
+
+	// 2. Loading legacy telemetry.jsonl MUST re-price old 3x-understated neon/hydrogen records,
+	//    and BuildDashboardPayload MUST keep pre-swap history in poolWindows while isolating
+	//    per-account windows & counters to turns at or after LastLoginAt.
+	tmpDir := t.TempDir()
+	telPath := filepath.Join(tmpDir, "telemetry.jsonl")
+	now := time.Now()
+	swapAt := now.Add(-1 * time.Hour).Unix()
+	oldTsMs := now.Add(-2 * time.Hour).UnixMilli()
+	newTsMs := now.Add(-10 * time.Minute).UnixMilli()
+
+	// Write a legacy understated neon row (pre-swap old account) and a new hydrogen row (post-swap new account).
+	legacyRows := []PiUltraTurnRecord{
+		{
+			ID: "old-neon-1", TsMs: oldTsMs, AccountID: "slot-a", AccountLabel: "old-user",
+			ModelID: "pi-ultra/gemini-4-neon", UpstreamModel: "gemini-4-neon",
+			InputTokens: 1_000_000, CacheReadTokens: 0, OutputTokens: 0, TotalTokens: 1_000_000,
+			EstCostUsd: 1.0, EstSavedUsd: 0, HTTPStatus: 200,
+		},
+		{
+			ID: "new-hydro-1", TsMs: newTsMs, AccountID: "slot-a", AccountLabel: "new-user",
+			ModelID: "pi-ultra/gemini-4-hydrogen", UpstreamModel: "gemini-4-hydrogen",
+			InputTokens: 1_000_000, CacheReadTokens: 1_000_000, OutputTokens: 0, TotalTokens: 2_000_000,
+			EstCostUsd: 0.525, EstSavedUsd: 0.475, HTTPStatus: 200,
+		},
+		{
+			ID: "other-carbon-1", TsMs: oldTsMs, AccountID: "slot-b", AccountLabel: "slot-b",
+			ModelID: "pi-ultra/gemini-4-carbon", UpstreamModel: "gemini-4-carbon",
+			InputTokens: 500_000, CacheReadTokens: 0, OutputTokens: 0, TotalTokens: 500_000,
+			EstCostUsd: 2.0, EstSavedUsd: 0, HTTPStatus: 200,
+		},
+	}
+	var buf strings.Builder
+	for _, r := range legacyRows {
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatalf("marshal row: %v", err)
+		}
+		buf.Write(b)
+		buf.WriteByte('\n')
+	}
+	if err := os.WriteFile(telPath, []byte(buf.String()), 0600); err != nil {
+		t.Fatalf("write telemetry.jsonl: %v", err)
+	}
+
+	// Write accounts.json with slot-a swapped at swapAt (carrying stale pre-swap requestCount=99)
+	// and slot-b carrying an expired cooldownReason that MUST be cleared on load + hidden in snapshot.
+	accFile := filepath.Join(tmpDir, "accounts.json")
+	disk := piUltraAccountsDisk{
+		Version: 2,
+		Accounts: []PiUltraAccount{
+			{
+				ID: "slot-a", Label: "new-user", Enabled: true, AuthStatus: "ready",
+				LastLoginAt: swapAt, RequestCount: 99, InputTokens: 9_999_999,
+			},
+			{
+				ID: "slot-b", Label: "slot-b", Enabled: true, AuthStatus: "ready",
+				LastLoginAt:    now.Add(-4 * time.Hour).Unix(),
+				CooldownUntil:  now.Add(-30 * time.Second).Unix(),
+				CooldownReason: "upstream_overloaded_503",
+			},
+		},
+	}
+	accBytes, err := json.Marshal(disk)
+	if err != nil {
+		t.Fatalf("marshal accounts.json: %v", err)
+	}
+	if err := os.WriteFile(accFile, accBytes, 0600); err != nil {
+		t.Fatalf("write accounts.json: %v", err)
+	}
+
+	mgr := NewPiUltraManager()
+	mgr.accountsDir = tmpDir
+	mgr.accountsFile = accFile
+	mgr.telemetry = newPiUltraTelemetryStore(telPath)
+	mgr.mu.Lock()
+	mgr.loadAccountsLocked()
+	mgr.mu.Unlock()
+
+	// 3a. loadAccountsLocked MUST clear expired cooldownUntil/cooldownReason immediately.
+	mgr.mu.RLock()
+	slotB := mgr.accounts["slot-b"]
+	bCDUntil, bCDReason := slotB.CooldownUntil, slotB.CooldownReason
+	mgr.mu.RUnlock()
+	if bCDUntil != 0 || bCDReason != "" {
+		t.Fatalf("expected expired cooldown cleared on loadAccountsLocked, got until=%d reason=%q", bCDUntil, bCDReason)
+	}
+
+	// 3b. StatusSnapshot MUST hide expired cooldownReason even if mutated in memory without reload,
+	//     while keeping an active future cooldownReason visible.
+	mgr.mu.Lock()
+	mgr.accounts["slot-b"].CooldownUntil = time.Now().Unix() - 5
+	mgr.accounts["slot-b"].CooldownReason = "upstream_overloaded_503"
+	mgr.accounts["slot-a"].CooldownUntil = time.Now().Unix() + 90
+	mgr.accounts["slot-a"].CooldownReason = "rate_limit_429"
+	mgr.mu.Unlock()
+
+	payload := mgr.BuildDashboardPayload(false)
+	poolAll := payload["windows"].(map[string]any)["allTime"].(map[string]any)
+	// Pool total = old-neon ($3.00) + new-hydro ($1.575) + other-carbon ($2.00) = $6.575, steps = 3.
+	if got := poolAll["stepsCount"].(int64); got != 3 {
+		t.Fatalf("expected pool allTime stepsCount=3 (preserving swapped old account), got %d", got)
+	}
+	if got := poolAll["costUsd"].(float64); got != 6.575 {
+		t.Fatalf("expected pool allTime costUsd=6.575 after official repricing, got %.4f", got)
+	}
+
+	accsOut := payload["accounts"].([]map[string]any)
+	byID := map[string]map[string]any{}
+	for _, item := range accsOut {
+		byID[item["id"].(string)] = item
+	}
+	// slot-a swapped at swapAt: per-account allTime and card counters MUST show ONLY new-hydro-1 (1 step, $1.575).
+	slotAAll := byID["slot-a"]["windows"].(map[string]any)["allTime"].(map[string]any)
+	if got := slotAAll["stepsCount"].(int64); got != 1 {
+		t.Fatalf("expected slot-a post-swap stepsCount=1, got %d", got)
+	}
+	if got := slotAAll["costUsd"].(float64); got != 1.575 {
+		t.Fatalf("expected slot-a post-swap costUsd=1.575, got %.4f", got)
+	}
+	if got := piMapInt64(byID["slot-a"], "requestCount"); got != 1 {
+		t.Fatalf("expected slot-a card requestCount reset to post-swap 1 (not stale 99), got %d", got)
+	}
+	if got := byID["slot-a"]["cooldownReason"].(string); got != "rate_limit_429" {
+		t.Fatalf("expected active cooldownReason=rate_limit_429 preserved in snapshot, got %q", got)
+	}
+	// slot-b expired cooldownReason MUST be hidden in snapshot.
+	if got := byID["slot-b"]["cooldownReason"].(string); got != "" {
+		t.Fatalf("expected expired cooldownReason hidden in StatusSnapshot, got %q", got)
+	}
+	if got := byID["slot-b"]["windows"].(map[string]any)["allTime"].(map[string]any)["costUsd"].(float64); got != 2.0 {
+		t.Fatalf("expected slot-b allTime costUsd=2.0, got %.4f", got)
+	}
+}
+
+func TestPiInteractionContinuationConfigToggle(t *testing.T) {
+	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "")
+	if snap := gwcfg.LoadFromEnv(); !snap.PiInteractionContinuation {
+		t.Fatalf("expected PiInteractionContinuation default true, got false")
+	}
+	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "0")
+	if snap := gwcfg.LoadFromEnv(); snap.PiInteractionContinuation {
+		t.Fatalf("expected PiInteractionContinuation=false when env=0, got true")
+	}
+	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "false")
+	if snap := gwcfg.LoadFromEnv(); snap.PiInteractionContinuation {
+		t.Fatalf("expected PiInteractionContinuation=false when env=false, got true")
+	}
+	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "true")
+	if snap := gwcfg.LoadFromEnv(); !snap.PiInteractionContinuation {
+		t.Fatalf("expected PiInteractionContinuation=true when env=true, got false")
 	}
 }

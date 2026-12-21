@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	gwcfg "agy-acp-gateway-go/internal/config"
 )
 
 //go:embed pi_ultra_bridge.js
@@ -650,10 +652,15 @@ func (p *PiUltraWorkerPool) spawnWorker(ctx context.Context, acc *PiUltraAccount
 	cmd := exec.Command(p.piBin, args...)
 	cmd.Dir = DefaultCwd
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	contVal := "1"
+	if !gwcfg.Current().PiInteractionContinuation {
+		contVal = "0"
+	}
 	extraEnv := map[string]string{
-		"PI_BRIDGE_CONTROL_URL": bridgeURL + "/internal/pi-bridge/" + workerID,
-		"PI_BRIDGE_TOKEN":       token,
-		"NO_COLOR":              "1",
+		"PI_BRIDGE_CONTROL_URL":           bridgeURL + "/internal/pi-bridge/" + workerID,
+		"PI_BRIDGE_TOKEN":                 token,
+		"NO_COLOR":                        "1",
+		"AGY_PI_INTERACTION_CONTINUATION": contVal,
 	}
 	if agentDir != "" {
 		extraEnv["PI_CODING_AGENT_DIR"] = agentDir

@@ -105,6 +105,14 @@ func init() {
 			Pricing:       ModelPricing{InPerM: 0.50, CachedPerM: 0.025, OutPerM: 2.50},
 		},
 		{
+			ID: "gemini-helium", Label: "Gemini Helium", Family: "gemini", QuotaGroup: "gemini",
+			ContextWindow: snap.ContextGemini, TranscriptChars: snap.TranscriptCharsGemini, MaxImages: 200,
+			// Resolve dynamic ACP enums from gen_metadata.modelVersion until stable IDs are known.
+			Enums:         map[int]string{},
+			SupportsXHigh: true,
+			Pricing:       ModelPricing{InPerM: 1.50, CachedPerM: 0.075, OutPerM: 7.50},
+		},
+		{
 			ID: "claude-opus-5-5", Label: "Claude Opus 5.5", Family: "claude", QuotaGroup: "3p",
 			ContextWindow: snap.ContextClaude, TranscriptChars: snap.TranscriptCharsClaude, MaxImages: 100,
 			Enums: map[int]string{1400: "low", 1401: "medium", 1402: "high"},
@@ -322,6 +330,11 @@ func ModelFromEnumOrServed(e int, servedModel string) (*ModelInfo, string) {
 	if clean == "" || clean == "unknown" {
 		return UnknownModel, ""
 	}
+	if clean == "gemini-4-helium" {
+		clean = "gemini-helium"
+	} else if strings.HasPrefix(clean, "gemini-4-helium-") || strings.HasPrefix(clean, "gemini-4-helium_") {
+		clean = "gemini-helium" + clean[len("gemini-4-helium"):]
+	}
 	if m, ok := modelByID[clean]; ok {
 		return m, m.FixedTier
 	}
@@ -420,6 +433,8 @@ func ResolveRequestedModel(requested string, body map[string]any) ModelSelection
 			m = modelByID["gemini-4-carbon"]
 		case strings.HasPrefix(s, "gemini-4-neon") || s == "neon":
 			m = modelByID["gemini-4-neon"]
+		case strings.HasPrefix(s, "gemini-4-helium") || strings.HasPrefix(s, "gemini-helium") || s == "helium":
+			m = modelByID["gemini-helium"]
 		case strings.HasPrefix(s, "gemini-4-hydrogen") || s == "hydrogen":
 			m = modelByID["gemini-4-hydrogen"]
 		case strings.HasPrefix(s, "gemini-4") || s == "argon":
