@@ -328,6 +328,7 @@ func setupIsolatedPiUltraTestEnv(t *testing.T) (*GatewayServer, *PiUltraManager,
 	gwcfg.Reload()
 
 	prevMgr := GlobalPiUltraManager
+	prevUserInfoURL := setPiUltraUserInfoURL("")
 	mgr := NewPiUltraManager()
 	GlobalPiUltraManager = mgr
 	mgr.Init()
@@ -346,6 +347,7 @@ func setupIsolatedPiUltraTestEnv(t *testing.T) (*GatewayServer, *PiUltraManager,
 		gs.Close()
 		mgr.Close()
 		GlobalPiUltraManager = prevMgr
+		setPiUltraUserInfoURL(prevUserInfoURL)
 		gwcfg.Reload()
 	})
 	return gs, mgr, tmp
@@ -3530,5 +3532,286 @@ func TestPiInteractionContinuationConfigToggle(t *testing.T) {
 	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "true")
 	if snap := gwcfg.LoadFromEnv(); !snap.PiInteractionContinuation {
 		t.Fatalf("expected PiInteractionContinuation=true when env=true, got false")
+	}
+}
+
+func TestPiUltraAutoIdentityOAuthSwapQuotaAndCheck(t *testing.T) {
+	// 1. Unit checks for sanitization & auto-label heuristic.
+	if got := sanitizePiAccountEmail("  Alice.Test+1@Gmail.com \t"); got != "Alice.Test+1@Gmail.com" {
+		t.Fatalf("unexpected sanitizePiAccountEmail result: %q", got)
+	}
+	for _, bad := range []string{"", "no-at-sign", "a@b", "a@b.", "a@.b", "a b@gmail.com", "a@b@c.com", "x\ny@gmail.com"} {
+		if got := sanitizePiAccountEmail(bad); got != "" {
+			t.Fatalf("expected sanitizePiAccountEmail(%q) == empty, got %q", bad, got)
+		}
+	}
+	if !shouldAutoFillPiAccountLabel("", "ultra-2", "") ||
+		!shouldAutoFillPiAccountLabel("ultra-2", "ultra-2", "") ||
+		!shouldAutoFillPiAccountLabel("Google AI Ultra #2", "ultra-2", "") ||
+		!shouldAutoFillPiAccountLabel("Ultra #3", "ultra-3", "") ||
+		!shouldAutoFillPiAccountLabel("本机默认 Pi (~/.pi/agent)", "default", "") ||
+		!shouldAutoFillPiAccountLabel("alice@example.com", "ultra-2", "alice@example.com") ||
+		!shouldAutoFillPiAccountLabel("alice", "ultra-2", "alice@example.com") {
+		t.Fatal("expected generic/default/swapped labels to be eligible for auto-fill")
+	}
+	if shouldAutoFillPiAccountLabel("主力号A", "ultra-2", "alice@example.com") {
+		t.Fatal("explicit custom label must NOT be overwritten by auto-fill")
+	}
+
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	dashHandler := gs.DashboardOnlyHandler()
+
+	var userInfoHits atomic.Int32
+	var userInfoMode atomic.Int32 // 0=alice, 1=bob, 2=500, 3=carol, 4=302 redirect
+	var redirectHit atomic.Bool
+	var seenProxyAuth atomic.Value
+
+	redirectTrap := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTrap.Close()
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if !strings.HasPrefix(auth, "Bearer ya29.fake-") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/userinfo") {
+			userInfoHits.Add(1)
+			if strings.Contains(auth, "ultra-custom") {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"email":"custom@example.com","name":"Custom User","email_verified":true}`))
+				return
+			}
+			switch userInfoMode.Load() {
+			case 0:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"email":"alice@example.com","name":"Alice Lin","email_verified":true}`))
+			case 1:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"email":"bob@example.com","name":"Bob Chen","email_verified":true}`))
+			case 2:
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"userinfo outage ` + auth + `"}`))
+			case 3:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"email":"carol@example.com","name":"Carol Wu","email_verified":true}`))
+			case 4:
+				http.Redirect(w, r, redirectTrap.URL+"/steal", http.StatusFound)
+			}
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1alpha:getUsagePerUserQuota") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"remainingPercentage":88.5,"resetTime":"2099-01-09T00:00:00Z","modelUsages":[{"modelId":"gemini-4-neon","usedPercentage":100.0}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer upstreamSrv.Close()
+
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenProxyAuth.Store(r.Header.Get("Proxy-Authorization"))
+		req, err := http.NewRequestWithContext(r.Context(), r.Method, r.RequestURI, r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		for k, vs := range r.Header {
+			if strings.EqualFold(k, "Proxy-Authorization") || strings.EqualFold(k, "Proxy-Connection") {
+				continue
+			}
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
+		}
+		resp, err := http.DefaultTransport.RoundTrip(req)
+		if err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, vs := range resp.Header {
+			for _, v := range vs {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxySrv.Close()
+
+	origQuotaURL := piUltraQuotaURL
+	origUserInfo := setPiUltraUserInfoURL(upstreamSrv.URL + "/v1/userinfo")
+	origDebounce := piUltraQuotaForceDebounce
+	piUltraQuotaURL = upstreamSrv.URL + "/v1alpha:getUsagePerUserQuota"
+	piUltraQuotaForceDebounce = 0
+	t.Cleanup(func() {
+		piUltraQuotaURL = origQuotaURL
+		setPiUltraUserInfoURL(origUserInfo)
+		piUltraQuotaForceDebounce = origDebounce
+	})
+
+	proxyWithSecret := strings.Replace(proxySrv.URL, "http://", "http://idUser:TopSecretIdPass77@", 1)
+
+	findAccountInSnap := func(snap map[string]any, id string) map[string]any {
+		t.Helper()
+		rawAccs := snap["accounts"]
+		switch accs := rawAccs.(type) {
+		case []map[string]any:
+			for _, a := range accs {
+				if a["id"] == id {
+					return a
+				}
+			}
+		case []any:
+			for _, item := range accs {
+				if m, ok := item.(map[string]any); ok && m["id"] == id {
+					return m
+				}
+			}
+		}
+		t.Fatalf("account %q not found in snapshot", id)
+		return nil
+	}
+
+	// 2. Create ultra-2 with blank label + Basic-Auth proxy, then complete OAuth login -> auto-detect email & auto-fill label!
+	recAdd := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts", map[string]any{
+		"id":          "ultra-2",
+		"label":       "",
+		"proxyPreset": "custom",
+		"proxy":       proxyWithSecret,
+	})
+	if recAdd.Code != http.StatusOK {
+		t.Fatalf("create ultra-2 failed: %d %s", recAdd.Code, recAdd.Body.String())
+	}
+
+	runOAuth := func(id string) map[string]any {
+		t.Helper()
+		recStart := postDashJSON(t, dashHandler, "/api/pi-ultra/oauth/start", map[string]any{"id": id})
+		if recStart.Code != http.StatusOK {
+			t.Fatalf("oauth/start(%s) failed: %d %s", id, recStart.Code, recStart.Body.String())
+		}
+		recSub := postDashJSON(t, dashHandler, "/api/pi-ultra/oauth/submit", map[string]any{
+			"id":   id,
+			"code": "http://127.0.0.1:42099/oauth2callback?state=ok123&code=4/fake-code",
+		})
+		if recSub.Code != http.StatusOK {
+			t.Fatalf("oauth/submit(%s) failed: %d %s", id, recSub.Code, recSub.Body.String())
+		}
+		bodyStr := recSub.Body.String()
+		if strings.Contains(bodyStr, "TopSecretIdPass77") || strings.Contains(bodyStr, "ya29.fake-") {
+			t.Fatalf("secret leaked in oauth/submit response: %s", bodyStr)
+		}
+		var out map[string]any
+		if err := json.Unmarshal(recSub.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode oauth/submit failed: %v", err)
+		}
+		return out
+	}
+
+	userInfoMode.Store(0) // alice@example.com
+	resAlice := runOAuth("ultra-2")
+	if resAlice["email"] != "alice@example.com" || resAlice["accountName"] != "Alice Lin" {
+		t.Fatalf("expected alice identity in oauth/submit response, got email=%v name=%v", resAlice["email"], resAlice["accountName"])
+	}
+	accAlice := findAccountInSnap(resAlice["snapshot"].(map[string]any), "ultra-2")
+	if accAlice["email"] != "alice@example.com" || accAlice["label"] != "alice@example.com" || accAlice["accountName"] != "Alice Lin" {
+		t.Fatalf("expected auto-filled alice label+email in snapshot, got %+v", accAlice)
+	}
+	wantProxyAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("idUser:TopSecretIdPass77"))
+	if got, _ := seenProxyAuth.Load().(string); got != wantProxyAuth {
+		t.Fatalf("expected UserInfo lookup to route via account proxy with auth, got %q", got)
+	}
+
+	// 3. In-place OAuth swap to bob@example.com MUST update email AND auto-update previous email label.
+	userInfoMode.Store(1) // bob@example.com
+	resBob := runOAuth("ultra-2")
+	accBob := findAccountInSnap(resBob["snapshot"].(map[string]any), "ultra-2")
+	if accBob["email"] != "bob@example.com" || accBob["label"] != "bob@example.com" || accBob["accountName"] != "Bob Chen" {
+		t.Fatalf("expected in-place swap to update email+label to bob, got %+v", accBob)
+	}
+
+	// 4. In-place OAuth swap during transient UserInfo 500 MUST still succeed and clear stale bob@example.com!
+	userInfoMode.Store(2) // HTTP 500
+	resOutage := runOAuth("ultra-2")
+	accOutage := findAccountInSnap(resOutage["snapshot"].(map[string]any), "ultra-2")
+	if accOutage["email"] != "" || accOutage["accountName"] != "" {
+		t.Fatalf("expected stale email cleared on swap when UserInfo fails, got %+v", accOutage)
+	}
+	if accOutage["lastError"] != "" {
+		t.Fatalf("UserInfo outage must not pollute lastError, got %q", accOutage["lastError"])
+	}
+
+	// 5. Opportunistic identity backfill inside RefreshAccountQuotaCtx (reuses same bearer token) + skips once cached.
+	userInfoMode.Store(3) // carol@example.com
+	hitsBeforeQuota := userInfoHits.Load()
+	qSnap, err := mgr.RefreshAccountQuotaCtx(t.Context(), "ultra-2", true)
+	if err != nil || qSnap == nil || qSnap.RemainingPercentage == nil || *qSnap.RemainingPercentage != 88.5 {
+		t.Fatalf("quota refresh failed: snap=%+v err=%v", qSnap, err)
+	}
+	if gotEmail, gotName := mgr.GetAccountIdentity("ultra-2"); gotEmail != "carol@example.com" || gotName != "Carol Wu" {
+		t.Fatalf("expected quota refresh to backfill carol identity, got email=%q name=%q", gotEmail, gotName)
+	}
+	hitsAfterBackfill := userInfoHits.Load()
+	if hitsAfterBackfill != hitsBeforeQuota+1 {
+		t.Fatalf("expected exactly 1 UserInfo hit during quota backfill, got %d -> %d", hitsBeforeQuota, hitsAfterBackfill)
+	}
+	// Second quota refresh must NOT hit UserInfo again because email is now cached.
+	if _, err := mgr.RefreshAccountQuotaCtx(t.Context(), "ultra-2", true); err != nil {
+		t.Fatalf("second quota refresh failed: %v", err)
+	}
+	if userInfoHits.Load() != hitsAfterBackfill {
+		t.Fatalf("expected cached email to skip UserInfo on subsequent quota refresh, got %d vs %d", userInfoHits.Load(), hitsAfterBackfill)
+	}
+
+	// 6. Explicit custom label MUST be preserved on CheckAccountAuth backfill; removing creds clears email.
+	recCust := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts", map[string]any{
+		"id":    "ultra-custom",
+		"label": "主力号A",
+	})
+	if recCust.Code != http.StatusOK {
+		t.Fatalf("create ultra-custom failed: %d %s", recCust.Code, recCust.Body.String())
+	}
+	custDir := filepath.Join(mgr.accountsDir, "ultra-custom")
+	_ = os.MkdirAll(custDir, 0700)
+	_ = os.WriteFile(filepath.Join(custDir, "auth.ready"), []byte("ok\n"), 0600)
+
+	recChk := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts/ultra-custom/check", map[string]any{})
+	if recChk.Code != http.StatusOK {
+		t.Fatalf("check ultra-custom failed: %d %s", recChk.Code, recChk.Body.String())
+	}
+	var chkResp map[string]any
+	if err := json.Unmarshal(recChk.Body.Bytes(), &chkResp); err != nil {
+		t.Fatalf("decode check response failed: %v", err)
+	}
+	if chkResp["email"] != "custom@example.com" {
+		t.Fatalf("expected check response email=custom@example.com, got %v", chkResp["email"])
+	}
+	accCust := findAccountInSnap(chkResp["snapshot"].(map[string]any), "ultra-custom")
+	if accCust["label"] != "主力号A" || accCust["email"] != "custom@example.com" {
+		t.Fatalf("expected custom label preserved alongside detected email, got %+v", accCust)
+	}
+	// Removing credentials sets not_ready and clears cached email.
+	_ = os.Remove(filepath.Join(custDir, "auth.ready"))
+	recChkNotReady := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts/ultra-custom/check", map[string]any{})
+	if recChkNotReady.Code != http.StatusOK {
+		t.Fatalf("second check ultra-custom failed: %d %s", recChkNotReady.Code, recChkNotReady.Body.String())
+	}
+	if gotEmail, _ := mgr.GetAccountIdentity("ultra-custom"); gotEmail != "" {
+		t.Fatalf("expected not_ready check to clear stale email, got %q", gotEmail)
+	}
+
+	// 7. Redirect refusal: 302 on UserInfo MUST NOT follow redirect or leak bearer token.
+	userInfoMode.Store(4)
+	if _, _, err := mgr.RefreshAccountIdentityCtx(t.Context(), "ultra-2", true, ""); err == nil {
+		t.Fatal("expected error when UserInfo responds with 302 redirect")
+	} else if strings.Contains(err.Error(), "ya29.fake-") || strings.Contains(err.Error(), "TopSecretIdPass77") {
+		t.Fatalf("secret leaked in UserInfo redirect error: %v", err)
+	}
+	if redirectHit.Load() {
+		t.Fatal("SECURITY VIOLATION: UserInfo client followed HTTP 302 redirect!")
 	}
 }

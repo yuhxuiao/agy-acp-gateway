@@ -1291,7 +1291,15 @@
 .piu-acc-table tbody tr { transition: background-color 0.14s var(--ease); }
 .piu-acc-table tbody tr:hover { background: var(--surface-pure); }
 .piu-tbl-name { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
-.piu-tbl-name .inst-qname { font-size: 13px; font-weight: 600; max-width: 165px; }
+.piu-tbl-name .inst-qname { font-size: 13px; font-weight: 600; max-width: 220px; }
+.piu-acc-email {
+  font-family: var(--mono); font-size: 11px; color: var(--ink-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 190px;
+}
+.piu-card-subemail {
+  font-family: var(--mono); font-size: 11px; color: var(--ink-3);
+  margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .piu-tbl-q { display: grid; grid-template-columns: minmax(68px, 110px) 46px 42px; align-items: center; gap: 8px; }
 .piu-tbl-q .inst-qbar { height: 5px; }
 .piu-tbl-q b { font-family: var(--display); font-size: 13px; text-align: right; }
@@ -6471,12 +6479,43 @@ function computePiUltraPoolStats(snap) {
   const stickySessions = ps.stickySessions ?? accounts.reduce((sum, a) => sum + Number((a && a.stickySessions) || 0), 0);
   return { total, ready, notReady, cooling, tripped, liveWorkers, totalInflight, stickySessions };
 }
+function piuAccountEmailOf(a) {
+  return String((a && a.email) || '').trim();
+}
+function piuAccountPrimaryName(a) {
+  if (!a) return '';
+  const lbl = String(a.label || '').trim();
+  const email = piuAccountEmailOf(a);
+  const id = String(a.id || '').trim();
+  if (email && (!lbl || lbl.toLowerCase() === id.toLowerCase() || lbl === '本机默认 Pi (~/.pi/agent)')) {
+    return email;
+  }
+  return lbl || email || id;
+}
+function piuAccountSubEmail(a) {
+  const email = piuAccountEmailOf(a);
+  if (!email) return '';
+  const primary = piuAccountPrimaryName(a);
+  return primary.toLowerCase() === email.toLowerCase() ? '' : email;
+}
+function piuAccountTitleTip(a) {
+  if (!a) return '';
+  const primary = piuAccountPrimaryName(a);
+  const email = piuAccountEmailOf(a);
+  const name = String(a.accountName || '').trim();
+  const id = String(a.id || '').trim();
+  const parts = [primary];
+  if (email && email.toLowerCase() !== primary.toLowerCase()) parts.push(email);
+  if (name && name.toLowerCase() !== primary.toLowerCase()) parts.push(name);
+  if (id && id.toLowerCase() !== primary.toLowerCase()) parts.push('#' + id);
+  return parts.filter(Boolean).join(' · ');
+}
 function nextPiUltraAccountSuggestion(accounts) {
   const list = Array.isArray(accounts) ? accounts : [];
   const existing = new Set(list.map(a => String((a && a.id) || '').trim().toLowerCase()).filter(Boolean));
   let n = (existing.has('default') && !existing.has('ultra-1')) ? 2 : 1;
   while (existing.has('ultra-' + n)) n++;
-  return { id: 'ultra-' + n, label: 'Google AI Ultra #' + n };
+  return { id: 'ultra-' + n, label: '' };
 }
 function updateChannelSwitcher(snap) {
   const seg = document.getElementById('chan-seg');
@@ -6624,7 +6663,10 @@ function buildPiUltraPoolBarHTML(snap, scope = 'modal') {
     }
     const disAttr = (sched === 'disabled' && !isSel) ? ' disabled' : '';
     const suffix = tags.length ? (' [' + tags.join('/') + ']') : '';
-    return '<option value="' + esc(a.id) + '"' + (isSel ? ' selected' : '') + disAttr + '>' + esc((a.label || a.id) + ' (' + a.id + ')' + suffix) + '</option>';
+    const pName = piuAccountPrimaryName(a);
+    const subEmail = piuAccountSubEmail(a);
+    const metaTag = subEmail || a.id;
+    return '<option value="' + esc(a.id) + '"' + (isSel ? ' selected' : '') + disAttr + '>' + esc(pName + (metaTag && metaTag !== pName ? (' (' + metaTag + ')') : '') + suffix) + '</option>';
   }).join('');
 
   const clearStyle = (st.cooling + st.tripped) > 0 ? ' style="color:var(--warn);border-color:rgba(163,95,11,0.36)"' : '';
@@ -6741,7 +6783,7 @@ function filterPiUltraAccounts(accounts) {
     if (!q) return true;
     const probe = accState.piuProbeMap[a.id] || a.lastProbe || null;
     const hay = [
-      a.id, a.label, a.proxyPreset, a.effectiveProxyPreset, piuProxyDisplayText(a),
+      a.id, a.label, a.email, a.accountName, a.proxyPreset, a.effectiveProxyPreset, piuProxyDisplayText(a),
       a.proxyMasked, a.notes, probe && probe.ip, probe && probe.country, probe && probe.region, probe && probe.city,
     ].filter(Boolean).join(' ').toLowerCase();
     return hay.includes(q);
@@ -6873,12 +6915,21 @@ function renderPiUltraList(fromPoll = false) {
       moreItems.push('<button type="button" class="acc-more-item danger" data-piu-del="' + esc(a.id) + '">' + svg('trash-2') + '<span>删除账号</span></button>');
     }
 
+    const primaryName = piuAccountPrimaryName(a);
+    const emailTxt = piuAccountEmailOf(a);
+    const subEmail = piuAccountSubEmail(a);
+    const showAccountRow = !!emailTxt && (!!subEmail || !!a.accountName);
+    const accountRowHtml = showAccountRow
+      ? '<div class="acc-kv-row" style="grid-column:1/-1"><b>账号</b><span class="mono" title="' + esc(piuAccountTitleTip(a)) + '">' + esc(emailTxt) + (a.accountName ? (' (' + esc(a.accountName) + ')') : '') + '</span></div>'
+      : '';
+
     return '<div class="acc-item">' +
       '<div class="acc-item-top">' +
-      '<div class="acc-item-title"><span class="inst-dot ' + dotCls + '"></span><span>' + esc(a.label || a.id) + '</span><code class="tag">' + esc(a.id) + '</code>' + badges.join('') + quotaBadge + '</div>' +
+      '<div class="acc-item-title"><span class="inst-dot ' + dotCls + '"></span><span title="' + esc(piuAccountTitleTip(a)) + '">' + esc(primaryName) + '</span><code class="tag">' + esc(a.id) + '</code>' + badges.join('') + quotaBadge + '</div>' +
       '<span class="m-note mono">' + esc(metaRight.join(' · ')) + '</span>' +
       '</div>' +
       '<div class="piu-acc-kv-compact">' +
+      accountRowHtml +
       '<div class="acc-kv-row" style="grid-column:1/-1"><b>出口</b><span class="piu-probe-line" title="' + esc(proxyDisplay) + '"><span>' + esc(proxyShort) + '</span>' + probeBadge + '</span></div>' +
       '<div class="acc-kv-row"><b>凭据</b><span class="piu-probe-line">' + expTxt + ' ' + dirTxt + '</span></div>' +
       '<div class="acc-kv-row"><b>用量</b><span class="mono">' + esc(usageTxt) + '</span></div>' +
@@ -6956,12 +7007,16 @@ function openPiUltraEditForm(acc) {
   box.dataset.isEdit = isEdit ? '1' : '';
   box.dataset.editId = isEdit ? a.id : '';
   box.dataset.hadCustomProxy = (isEdit && hasCustomProxy) ? '1' : '';
+  const editEmailNote = (isEdit && piuAccountEmailOf(a))
+    ? '<div class="m-note" style="margin-bottom:8px">已识别 Google 账号: <b class="mono">' + esc(piuAccountEmailOf(a)) + '</b>' + (a.accountName ? (' (' + esc(a.accountName) + ')') : '') + '</div>'
+    : '';
   box.innerHTML =
-    '<h4><span>' + (isEdit ? ('编辑 Pi Ultra 账号 · ' + esc(a.label || a.id) + ' (<code>' + esc(a.id) + '</code>)') : '新增 Pi Ultra 隔离账号') + '</span>' +
+    '<h4><span>' + (isEdit ? ('编辑 Pi Ultra 账号 · ' + esc(piuAccountPrimaryName(a)) + ' (<code>' + esc(a.id) + '</code>)') : '新增 Pi Ultra 隔离账号') + '</span>' +
     '<button type="button" class="up-x" data-close-box="acc-piu-edit-box" aria-label="关闭">' + svg('x') + '</button></h4>' +
+    editEmailNote +
     '<div class="acc-form-grid">' +
     '<label class="acc-field"><span>账号 ID</span><input id="piu-id" class="mono" type="text" value="' + esc(a.id || '') + '" ' + (isEdit ? 'readonly' : 'placeholder="ultra-2"') + '></label>' +
-    '<label class="acc-field"><span>显示名称</span><input id="piu-label" type="text" value="' + esc(a.label || '') + '" placeholder="Ultra #2"></label>' +
+    '<label class="acc-field"><span>显示名称</span><input id="piu-label" type="text" value="' + esc(a.label || '') + '" placeholder="可选, 留空则登录后自动识别 Google 邮箱"></label>' +
     '<div class="acc-field" style="grid-column:1/-1"><span>出口代理</span>' +
     '<div class="acc-field-inline">' +
     '<select id="piu-proxy-preset">' + presetOpts + '</select>' +
@@ -7122,11 +7177,12 @@ function openPiUltraOAuthBox(accId) {
   const list = (accState.piUltra && Array.isArray(accState.piUltra.accounts)) ? accState.piUltra.accounts : [];
   const acc = list.find(x => x && x.id === accId) || { id: accId, label: accId };
   const proxyInfo = piuProxyDisplayText(acc);
+  const oaEmail = piuAccountEmailOf(acc);
   box.hidden = false;
   box.innerHTML =
-    '<h4><span>Pi Ultra 官方 OAuth 登录 · ' + esc(acc.label || acc.id) + ' (<code>' + esc(accId) + '</code>)</span>' +
+    '<h4><span id="piu-oa-title">Pi Ultra 官方 OAuth 登录 · ' + esc(piuAccountPrimaryName(acc)) + ' (<code>' + esc(accId) + '</code>)</span>' +
     '<button type="button" class="up-x" data-close-box="acc-piu-oauth-box" aria-label="关闭">' + svg('x') + '</button></h4>' +
-    '<div class="m-note">出口代理: <b>' + esc(proxyInfo) + '</b> · 授权有效期 7 天</div>' +
+    '<div class="m-note">' + (oaEmail ? ('当前账号: <b class="mono">' + esc(oaEmail) + '</b> · ') : '') + '出口代理: <b>' + esc(proxyInfo) + '</b> · 授权有效期 7 天</div>' +
     '<div class="acc-form-grid" style="margin-top:10px">' +
     '<div class="acc-field" style="grid-column:1/-1"><span>第 1 步: 生成 Google OAuth 链接</span>' +
     '<div class="inst-qacts"><button type="button" class="btn solid" id="piu-oa-start-btn" data-piu-oa-start="' + esc(accId) + '">' + svg('external-link') + '<span>生成授权链接</span></button>' +
@@ -7190,12 +7246,24 @@ async function submitPiUltraOAuth(accId) {
     });
     const d = await r.json();
     if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
-    if (msg) { msg.className = 'up-msg ok'; msg.textContent = 'Google AI Ultra 授权成功并已激活。可继续点击“继续新增下一号”批量录入。'; }
+    const snapAccs = (d.snapshot && Array.isArray(d.snapshot.accounts)) ? d.snapshot.accounts : [];
+    const updatedAcc = snapAccs.find(x => x && x.id === accId);
+    const detectedEmail = String(d.email || (updatedAcc && updatedAcc.email) || '').trim();
+    if (msg) {
+      msg.className = 'up-msg ok';
+      msg.textContent = detectedEmail
+        ? ('Google AI Ultra 授权成功: ' + detectedEmail + ' (已自动识别并激活)。可继续点击“继续新增下一号”批量录入。')
+        : 'Google AI Ultra 授权成功并已激活。可继续点击“继续新增下一号”批量录入。';
+    }
+    const oaTitle = document.getElementById('piu-oa-title');
+    if (oaTitle && updatedAcc) {
+      oaTitle.innerHTML = 'Pi Ultra 官方 OAuth 登录 · ' + esc(piuAccountPrimaryName(updatedAcc)) + ' (<code>' + esc(accId) + '</code>)';
+    }
     const addNext = document.getElementById('piu-oa-add-next');
     if (addNext) addNext.hidden = false;
     applyPiUltraSnapshot(d.snapshot, false);
     if (state.channel === 'piultra') load(false, false);
-    showAccToast('Pi Ultra 账号 ' + accId + ' 授权成功');
+    showAccToast(detectedEmail ? ('Pi Ultra 授权成功: ' + detectedEmail) : ('Pi Ultra 账号 ' + accId + ' 授权成功'));
   } catch (e) {
     if (msg) { msg.className = 'up-msg bad'; msg.textContent = '提交回调失败: ' + e.message; }
   }
@@ -7419,7 +7487,8 @@ async function checkPiUltraAuth(accId) {
     if (!r.ok || !d.ok) throw new Error(d.error || ('HTTP ' + r.status));
     applyPiUltraSnapshot(d.snapshot, false);
     if (state.channel === 'piultra') load(false, false);
-    showAccToast('Pi Ultra ' + accId + ' 授权状态: ' + (d.status || 'unknown'));
+    const chkEmail = String(d.email || '').trim();
+    showAccToast('Pi Ultra ' + accId + ' 授权状态: ' + (d.status || 'unknown') + (chkEmail ? (' · ' + chkEmail) : ''));
   } catch (e) {
     showAccToast('校验失败: ' + e.message, true);
   } finally {
@@ -7626,7 +7695,7 @@ function renderPiUltraMainTop(d, selAcc) {
         const pctTag = (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale'))
           ? '<span class="piu-inst-pct">' + (Number(q.remainingPercentage) >= 99.95 ? '100%' : Number(q.remainingPercentage).toFixed(0) + '%') + '</span>'
           : '';
-        btns.push('<button type="button" role="tab" aria-selected="' + (onCls ? 'true' : 'false') + '" data-inst="' + esc(a.id) + '" class="' + onCls + '" title="' + esc(a.label || a.id) + '"><span class="inst-dot ' + dotCls + '"></span>' + esc(a.label || a.id) + pctTag + '</button>');
+        btns.push('<button type="button" role="tab" aria-selected="' + (onCls ? 'true' : 'false') + '" data-inst="' + esc(a.id) + '" class="' + onCls + '" title="' + esc(piuAccountTitleTip(a)) + '"><span class="inst-dot ' + dotCls + '"></span>' + esc(piuAccountPrimaryName(a)) + pctTag + '</button>');
       }
       setHTML('inst-seg', btns.join(''));
       if (jumpWrap && jumpSel) {
@@ -7638,7 +7707,8 @@ function renderPiUltraMainTop(d, selAcc) {
             const pct = (q && q.remainingPercentage != null && (q.status === 'known' || q.status === 'stale'))
               ? (' · ' + (Number(q.remainingPercentage) >= 99.95 ? '100%' : Number(q.remainingPercentage).toFixed(0) + '%'))
               : (a.authStatus !== 'ready' ? ' · 未登录' : '');
-            opts.push('<option value="' + esc(a.id) + '"' + (state.piuInst === a.id ? ' selected' : '') + '>' + esc((a.label || a.id) + pct) + '</option>');
+            const subEm = piuAccountSubEmail(a);
+            opts.push('<option value="' + esc(a.id) + '"' + (state.piuInst === a.id ? ' selected' : '') + '>' + esc(piuAccountPrimaryName(a) + (subEm ? (' (' + subEm + ')') : '') + pct) + '</option>');
           }
           const optHtml = opts.join('');
           if (jumpSel._lastOptHtml !== optHtml) {
@@ -7659,7 +7729,11 @@ function renderPiUltraMainBanners(d, selAcc) {
 
   const badAuth = scopeAccs.filter(a => a && (a.tripped || a.authStatus === 'invalid'));
   if (badAuth.length) {
-    const names = badAuth.map(a => a.label || a.id).join(', ');
+    const names = badAuth.map(a => {
+      const p = piuAccountPrimaryName(a);
+      const em = piuAccountSubEmail(a);
+      return em ? (p + ' (' + em + ')') : p;
+    }).join(', ');
     out.push(
       '<div class="alert-strip bad"><div class="lhs">' + svg('triangle-alert') +
       '<span><b>授权失效或熔断 (' + badAuth.length + ')</b> · ' + esc(names) + '</span></div>' +
@@ -7668,7 +7742,7 @@ function renderPiUltraMainBanners(d, selAcc) {
   }
   const exhausted = scopeAccs.filter(a => a && a.authStatus === 'ready' && a.lastQuota && a.lastQuota.remainingPercentage != null && Number(a.lastQuota.remainingPercentage) <= 0.05);
   if (exhausted.length) {
-    const names = exhausted.map(a => a.label || a.id).join(', ');
+    const names = exhausted.map(a => piuAccountPrimaryName(a)).join(', ');
     out.push(
       '<div class="alert-strip canary"><div class="lhs">' + svg('gauge') +
       '<span><b>月度额度耗尽 (' + exhausted.length + ')</b> · ' + esc(names) + '</span></div>' +
@@ -7677,7 +7751,7 @@ function renderPiUltraMainBanners(d, selAcc) {
   }
   const expiring = scopeAccs.filter(a => a && a.authStatus === 'ready' && Number(a.expiresInSec || 0) > 0 && Number(a.expiresInSec) < 86400);
   if (expiring.length) {
-    const names = expiring.map(a => (a.label || a.id) + ' (' + fmtPiuRemain(a.expiresInSec) + ')').join(', ');
+    const names = expiring.map(a => piuAccountPrimaryName(a) + ' (' + fmtPiuRemain(a.expiresInSec) + ')').join(', ');
     out.push(
       '<div class="alert-strip canary"><div class="lhs">' + svg('clock') +
       '<span><b>授权即将到期</b> · ' + esc(names) + '</span></div>' +
@@ -7695,7 +7769,7 @@ function renderPiUltraMainHero(d, selAcc) {
   const visOut = Math.max(0, (w.outTok || 0) - (w.thTok || 0));
   const totTok = (w.alignedCr || 0) + (w.alignedIn || 0) + (w.outTok || 0);
 
-  document.getElementById('hero-heading').textContent = (selAcc ? ((selAcc.label || selAcc.id) + ' · ') : 'Pi Ultra · ') + WIN_LABEL[state.win] + '吞吐';
+  document.getElementById('hero-heading').textContent = (selAcc ? (piuAccountPrimaryName(selAcc) + ' · ') : 'Pi Ultra · ') + WIN_LABEL[state.win] + '吞吐';
   document.getElementById('hero-tokens').textContent = unit(totTok);
   document.getElementById('hero-steps').textContent = fmt(w.stepsCount || 0);
   document.getElementById('hero-cost').textContent = usd(w.costUsd || 0);
@@ -7767,9 +7841,9 @@ function renderPiUltraQuotaMiniBar(d, selAcc) {
       pctTxt = rem >= 99.95 ? '100%' : rem.toFixed(0) + '%';
       pctClr = piuQuotaColor(rem);
     }
-    return '<button type="button" class="qmini-chip" data-jump-inst="' + esc(a.id) + '" title="' + esc((a.label || a.id) + ' · 点击查看该账号详情') + '">' +
+    return '<button type="button" class="qmini-chip" data-jump-inst="' + esc(a.id) + '" title="' + esc(piuAccountTitleTip(a) + ' · 点击查看该账号详情') + '">' +
       '<span class="inst-dot ' + dotCls + '"></span>' +
-      '<span class="qm-name">' + esc(a.label || a.id) + '</span>' +
+      '<span class="qm-name">' + esc(piuAccountPrimaryName(a)) + '</span>' +
       '<span class="qm-pct" style="color:' + pctClr + '">' + esc(pctTxt) + '</span>' +
       '</button>';
   }).join('');
@@ -7830,7 +7904,7 @@ function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
 
     const leftHTML =
       '<div class="pool-head">' +
-      '<div class="pool-name"><span class="swatch" style="background:var(--gem)"></span><span>' + esc(singleAcc.label || singleAcc.id) + '</span>' + statusBadge + '</div>' +
+      '<div class="pool-name"><span class="swatch" style="background:var(--gem)"></span><span title="' + esc(piuAccountTitleTip(singleAcc)) + '">' + esc(piuAccountPrimaryName(singleAcc)) + '</span>' + statusBadge + '</div>' +
       '<div class="pool-meta"><span class="pool-models">月度共享池</span></div>' +
       '</div>' +
       '<div class="piu-single-card" style="margin-top:14px">' +
@@ -7861,6 +7935,10 @@ function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
     const proxyLine = piuProxyDisplayText(singleAcc);
     const probeHtml = formatPiUltraProbeLine(accState.piuProbeMap[singleAcc.id] || singleAcc.lastProbe || null);
     const expSec = Number(singleAcc.expiresInSec || 0);
+    const singleEmail = piuAccountEmailOf(singleAcc);
+    const singleEmailRow = singleEmail
+      ? '<div class="acc-kv-row"><b>Google 账号</b><span class="mono" title="' + esc(piuAccountTitleTip(singleAcc)) + '">' + esc(singleEmail) + (singleAcc.accountName ? (' (' + esc(singleAcc.accountName) + ')') : '') + '</span></div>'
+      : '';
     const rightHTML =
       '<div class="pool-head">' +
       '<div class="pool-name"><span class="swatch" style="background:var(--accent)"></span><span>已用占比与账号状态</span></div>' +
@@ -7868,6 +7946,7 @@ function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
       '</div>' +
       sharesHTML +
       '<div class="acc-kv" style="margin-top:12px">' +
+      singleEmailRow +
       '<div class="acc-kv-row"><b>出口代理</b><span class="piu-probe-line"><span>' + esc(proxyLine) + '</span>' + probeHtml + '</span></div>' +
       '<div class="acc-kv-row"><b>授权余期</b><span>' + (expSec > 0 ? esc(fmtPiuRemain(expSec)) : (singleAcc.authStatus === 'ready' ? '已授权' : '未登录')) + '</span></div>' +
       '<div class="acc-kv-row"><b>调度参数</b><span class="mono">' + esc((piuRoleOf(singleAcc) === 'standby' ? '备用' : '主力') + ' · P' + (singleAcc.priority || 100) + ' · W' + (singleAcc.weight || 1) + ' · 并发 ' + (singleAcc.inflight || 0) + '/' + (singleAcc.maxConcurrency > 0 ? singleAcc.maxConcurrency : '不限')) + '</span></div>' +
@@ -8003,9 +8082,12 @@ function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
       const usageCell = fmt(a.requestCount || 0) + ' 次 · ' + unit(totTok) + (expSec > 0 ? (' · 余 ' + fmtPiuRemain(expSec)) : '');
       const canSetActive = !a.isActiveTarget && sched !== 'disabled' && isReady && !a.tripped;
 
+      const tblPrimary = piuAccountPrimaryName(a);
+      const tblSubEmail = piuAccountSubEmail(a);
       return '<tr>' +
         '<td><div class="piu-tbl-name"><span class="inst-dot ' + dotCls + '"></span>' +
-        '<button type="button" class="inst-qname" data-piu-jump="' + esc(a.id) + '" title="查看 ' + esc(a.label || a.id) + ' 独立视图">' + esc(a.label || a.id) + '</button>' +
+        '<button type="button" class="inst-qname" data-piu-jump="' + esc(a.id) + '" title="查看 ' + esc(piuAccountTitleTip(a)) + ' 独立视图">' + esc(tblPrimary) + '</button>' +
+        (tblSubEmail ? '<span class="piu-acc-email" title="' + esc(tblSubEmail) + '">' + esc(tblSubEmail) + '</span>' : '') +
         badges.join('') + '</div></td>' +
         '<td>' + qCell + '</td>' +
         '<td class="col-hide-sm">' + shareCell + '</td>' +
@@ -8088,11 +8170,13 @@ function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
     if (expSec > 0) footParts.push('余 ' + fmtPiuRemain(expSec));
 
     const canSetActive = !a.isActiveTarget && sched !== 'disabled' && isReady && !a.tripped;
+    const cardPrimary = piuAccountPrimaryName(a);
+    const cardSubEmail = piuAccountSubEmail(a);
     return '<div class="inst-qcard">' +
       '<div class="inst-qhead">' +
       '<div class="inst-qtitle">' +
       '<span class="inst-dot ' + dotCls + '"></span>' +
-      '<button type="button" class="inst-qname" data-piu-jump="' + esc(a.id) + '" title="查看该账号独立视图">' + esc(a.label || a.id) + '</button>' +
+      '<button type="button" class="inst-qname" data-piu-jump="' + esc(a.id) + '" title="查看 ' + esc(piuAccountTitleTip(a)) + ' 独立视图">' + esc(cardPrimary) + '</button>' +
       badges.join('') +
       '</div>' +
       '<div class="inst-qacts">' +
@@ -8101,6 +8185,7 @@ function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
       '<button type="button" class="icon-btn" data-piu-edit="' + esc(a.id) + '" aria-label="编辑" title="编辑">' + svg('sliders-horizontal') + '</button>' +
       (!isReady ? '<button type="button" class="btn-sm solid" data-piu-oauth="' + esc(a.id) + '">登录</button>' : '') +
       '</div></div>' +
+      (cardSubEmail ? '<div class="piu-card-subemail" title="' + esc(piuAccountTitleTip(a)) + '">' + esc(cardSubEmail) + (a.accountName ? (' · ' + esc(a.accountName)) : '') + '</div>' : '') +
       qRowHtml +
       '<div class="inst-qfoot" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:6px;padding-top:6px;border-top:1px solid var(--line);font-size:11.5px;color:var(--ink-3)">' +
       '<span class="piu-probe-line"><span>' + esc(piuPresetLabelOf(a.effectiveProxyPreset || a.proxyPreset || '')) + '</span>' + probeLine + '</span>' +

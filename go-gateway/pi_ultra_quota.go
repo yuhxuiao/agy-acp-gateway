@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -25,16 +26,34 @@ const (
 	PiQuotaStateNotReady = "not_ready"
 	PiQuotaStateLoading  = "loading"
 
-	piUltraQuotaMaxBodyBytes = 256 * 1024
+	piUltraQuotaMaxBodyBytes    = 256 * 1024
+	piUltraUserInfoMaxBodyBytes = 32 * 1024
 )
 
 var (
 	// Overridable in unit tests.
 	piUltraQuotaURL           = "https://generativelanguage.googleapis.com/v1alpha:getUsagePerUserQuota"
+	piUltraUserInfoURL        = "https://openidconnect.googleapis.com/v1/userinfo"
+	piUltraUserInfoURLMu      sync.RWMutex
 	piUltraQuotaCacheTTL      = 10 * time.Minute
 	piUltraQuotaForceDebounce = 30 * time.Second
 	piQuotaModelIDPattern     = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,160}$`)
+	piGenericAccountLabelRe   = regexp.MustCompile(`^(?:google\s+ai\s+)?ultra(?:\s*#|\s+|[-_])?\d+$|^pi(?:\s*#|\s+|[-_])?\d+$`)
 )
+
+func getPiUltraUserInfoURL() string {
+	piUltraUserInfoURLMu.RLock()
+	defer piUltraUserInfoURLMu.RUnlock()
+	return strings.TrimSpace(piUltraUserInfoURL)
+}
+
+func setPiUltraUserInfoURL(raw string) string {
+	piUltraUserInfoURLMu.Lock()
+	defer piUltraUserInfoURLMu.Unlock()
+	prev := piUltraUserInfoURL
+	piUltraUserInfoURL = raw
+	return prev
+}
 
 // PiUltraModelUsageShare records one model's share (%) of the account's consumed monthly pilot allowance.
 type PiUltraModelUsageShare struct {
@@ -411,9 +430,22 @@ func (m *PiUltraManager) RefreshAccountQuotaCtx(parentCtx context.Context, id st
 		return resultSnap, resultErr
 	}
 
+	// Opportunistically backfill the signed-in Google account email reusing the already-fetched
+	// bearer token and fail-closed proxy client (zero extra `pi` subprocess; strictly non-fatal).
+	var detectedEmail, detectedName string
+	if accCopy.Email == "" && getPiUltraUserInfoURL() != "" {
+		if em, nm, uerr := fetchPiAccountIdentityWithToken(parentCtx, cli, token, piVer, proxyURL, accCopy.Proxy); uerr == nil && em != "" {
+			detectedEmail = em
+			detectedName = nm
+		}
+	}
+
 	m.mu.Lock()
 	if cur, ok := m.accounts[cleanID]; ok && cur != nil {
 		cur.LastQuota = clonePiQuota(parsed)
+		if detectedEmail != "" && cur.Email == "" && cur.LastLoginAt == accCopy.LastLoginAt {
+			applyPiAccountIdentityLocked(cur, detectedEmail, detectedName, "")
+		}
 		if cur.ImplicitDefault && cur.AuthStatus == "ready" {
 			m.promoteImplicitDefaultLocked()
 		}
@@ -423,6 +455,257 @@ func (m *PiUltraManager) RefreshAccountQuotaCtx(parentCtx context.Context, id st
 	invalidateAPIDashboardCache()
 	resultSnap = parsed
 	return clonePiQuota(resultSnap), nil
+}
+
+func sanitizePiAccountEmail(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 254 {
+		return ""
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	local, domain, ok := strings.Cut(s, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") {
+		return ""
+	}
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return ""
+	}
+	return s
+}
+
+func sanitizePiAccountName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	lastSpace := false
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !lastSpace {
+				b.WriteByte(' ')
+				lastSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		lastSpace = false
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), 80)
+}
+
+func piEmailLocalPart(email string) string {
+	local, _, ok := strings.Cut(strings.TrimSpace(email), "@")
+	if !ok {
+		return ""
+	}
+	return local
+}
+
+func shouldAutoFillPiAccountLabel(label, accountID, prevEmail string) bool {
+	lbl := strings.TrimSpace(label)
+	if lbl == "" {
+		return true
+	}
+	if strings.EqualFold(lbl, strings.TrimSpace(accountID)) {
+		return true
+	}
+	if lbl == "本机默认 Pi (~/.pi/agent)" {
+		return true
+	}
+	if piGenericAccountLabelRe.MatchString(strings.ToLower(lbl)) {
+		return true
+	}
+	if prev := strings.TrimSpace(prevEmail); prev != "" {
+		if strings.EqualFold(lbl, prev) || strings.EqualFold(lbl, piEmailLocalPart(prev)) {
+			return true
+		}
+	}
+	return false
+}
+
+func applyPiAccountIdentityLocked(acc *PiUltraAccount, email, accountName, prevEmail string) bool {
+	if acc == nil {
+		return false
+	}
+	cleanEmail := sanitizePiAccountEmail(email)
+	if cleanEmail == "" {
+		return false
+	}
+	cleanName := sanitizePiAccountName(accountName)
+	changed := false
+	if acc.Email != cleanEmail {
+		acc.Email = cleanEmail
+		changed = true
+	}
+	if acc.AccountName != cleanName {
+		acc.AccountName = cleanName
+		changed = true
+	}
+	if shouldAutoFillPiAccountLabel(acc.Label, acc.ID, prevEmail) && acc.Label != cleanEmail {
+		acc.Label = cleanEmail
+		changed = true
+	}
+	return changed
+}
+
+func fetchPiAccountIdentityWithToken(parentCtx context.Context, cli *http.Client, token, piVer, proxyURL, rawProxy string) (string, string, error) {
+	endpoint := getPiUltraUserInfoURL()
+	if endpoint == "" {
+		return "", "", nil
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	reqCtx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", "", errors.New(redactProbeError(err.Error(), token, proxyURL, rawProxy))
+	}
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	ua := "pi"
+	if piVer != "" {
+		ua = "pi/" + piVer
+	}
+	httpReq.Header.Set("User-Agent", ua)
+	httpReq.Header.Set("Accept", "application/json")
+
+	resp, doErr := cli.Do(httpReq)
+	if doErr != nil {
+		return "", "", errors.New(redactProbeError(doErr.Error(), token, proxyURL, rawProxy))
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, piUltraUserInfoMaxBodyBytes))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return "", "", errors.New(redactProbeError(readErr.Error(), token, proxyURL, rawProxy))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("userinfo HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Email string `json:"email"`
+		Name  string `json:"name"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return "", "", errors.New("invalid userinfo JSON response")
+	}
+	email := sanitizePiAccountEmail(payload.Email)
+	if email == "" {
+		return "", "", errors.New("userinfo response missing valid email")
+	}
+	return email, sanitizePiAccountName(payload.Name), nil
+}
+
+// GetAccountIdentity returns the cached Google email and profile name for a managed Pi Ultra account.
+func (m *PiUltraManager) GetAccountIdentity(id string) (email, accountName string) {
+	cleanID := sanitizePiAccountID(id)
+	if cleanID == "" {
+		return "", ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if acc, ok := m.accounts[cleanID]; ok && acc != nil {
+		return acc.Email, acc.AccountName
+	}
+	return "", ""
+}
+
+// RefreshAccountIdentityCtx queries Google's OIDC UserInfo endpoint using the short-lived bearer token
+// from official `pi auth print-bearer-token` over the account's fail-closed proxy and persists the
+// detected email/name (plus auto-filling generic/default/swapped labels). Strictly secret-free.
+func (m *PiUltraManager) RefreshAccountIdentityCtx(parentCtx context.Context, id string, force bool, prevEmail string) (string, string, error) {
+	if getPiUltraUserInfoURL() == "" {
+		return "", "", nil
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	cleanID := sanitizePiAccountID(id)
+	if cleanID == "" {
+		return "", "", errors.New("accountId is required")
+	}
+
+	m.mu.RLock()
+	if !m.initialized || m.piBinPath == "" {
+		m.mu.RUnlock()
+		return "", "", errors.New("pi binary not initialized")
+	}
+	acc, ok := m.accounts[cleanID]
+	if !ok || acc == nil {
+		m.mu.RUnlock()
+		return "", "", fmt.Errorf("account %q not found", cleanID)
+	}
+	accCopy := clonePiAccount(acc)
+	piBin := m.piBinPath
+	piVer := m.piVersion
+	agentDir := m.effectiveAgentDirLocked(acc)
+	m.mu.RUnlock()
+
+	if !force && accCopy.Email != "" {
+		return accCopy.Email, accCopy.AccountName, nil
+	}
+	if accCopy.AuthStatus == "not_ready" || accCopy.AuthStatus == "invalid" {
+		return "", "", nil
+	}
+
+	proxyURL, proxyErr := m.resolveAccountProxyChecked(&accCopy)
+	if proxyErr != nil {
+		return "", "", errors.New(redactProbeError(proxyErr.Error(), accCopy.Proxy, proxyURL))
+	}
+	token, tokErr := m.obtainPiBearerToken(parentCtx, piBin, agentDir, &accCopy, proxyURL)
+	if tokErr != nil {
+		return "", "", errors.New(redactProbeError(tokErr.Error(), token, proxyURL, accCopy.Proxy))
+	}
+
+	tr := &http.Transport{Proxy: nil}
+	defer tr.CloseIdleConnections()
+	if proxyURL != "" {
+		u, err := url.Parse(proxyURL)
+		if err != nil {
+			return "", "", errors.New(redactProbeError(err.Error(), token, proxyURL, accCopy.Proxy))
+		}
+		tr.Proxy = http.ProxyURL(u)
+	}
+	cli := &http.Client{
+		Transport: tr,
+		Timeout:   8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	email, name, err := fetchPiAccountIdentityWithToken(parentCtx, cli, token, piVer, proxyURL, accCopy.Proxy)
+	if err != nil || email == "" {
+		return "", "", err
+	}
+
+	changed := false
+	m.mu.Lock()
+	if cur, ok := m.accounts[cleanID]; ok && cur != nil {
+		if cur.LastLoginAt == accCopy.LastLoginAt && (force || cur.Email == "") {
+			changed = applyPiAccountIdentityLocked(cur, email, name, prevEmail)
+			if cur.ImplicitDefault && cur.AuthStatus == "ready" {
+				m.promoteImplicitDefaultLocked()
+			}
+			if changed {
+				_ = m.saveAccountsLocked()
+			}
+		}
+	}
+	m.mu.Unlock()
+	if changed {
+		invalidateAPIDashboardCache()
+	}
+	return email, name, nil
 }
 
 func (m *PiUltraManager) obtainPiBearerToken(parentCtx context.Context, piBin, agentDir string, acc *PiUltraAccount, proxyURL string) (string, error) {

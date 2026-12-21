@@ -306,6 +306,8 @@ func (c PiUltraRoutingConfig) ToMap() map[string]any {
 type PiUltraAccount struct {
 	ID              string                `json:"id"`
 	Label           string                `json:"label"`
+	Email           string                `json:"email,omitempty"`
+	AccountName     string                `json:"accountName,omitempty"`
 	AgentDir        string                `json:"agentDir"` // empty or "default" uses pi's default ~/.pi/agent
 	Enabled         bool                  `json:"enabled"`
 	Role            string                `json:"role,omitempty"`           // primary | standby
@@ -595,7 +597,7 @@ func (m *PiUltraManager) Init() {
 	m.bgWg.Add(1)
 	go func() {
 		defer m.bgWg.Done()
-		m.checkAllAccountsAuthCtx(bgCtx)
+		m.checkAllAccountsAuthCtx(bgCtx, false)
 	}()
 	LogEvent("PI_ULTRA_READY", "Isolated pi-ultra lane initialized", map[string]any{
 		"piBin":        resolvedBin,
@@ -741,6 +743,8 @@ func (m *PiUltraManager) loadAccountsLocked() {
 			continue
 		}
 		a.ID = id
+		a.Email = sanitizePiAccountEmail(a.Email)
+		a.AccountName = sanitizePiAccountName(a.AccountName)
 		if a.AuthStatus == "" {
 			a.AuthStatus = "unknown"
 		}
@@ -1386,7 +1390,7 @@ func (m *PiUltraManager) PerformAction(ctx context.Context, req PiUltraActionReq
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		results := m.checkAllAccountsAuthResultsCtx(ctx)
+		results := m.checkAllAccountsAuthResultsCtx(ctx, true)
 		return map[string]any{
 			"ok":       true,
 			"action":   act,
@@ -1943,14 +1947,14 @@ func (m *PiUltraManager) ClearCooldown(id string) error {
 
 // CheckAllAccountsAuth checks auth status for all configured pi-ultra accounts.
 func (m *PiUltraManager) CheckAllAccountsAuth() {
-	m.checkAllAccountsAuthCtx(context.Background())
+	m.checkAllAccountsAuthCtx(context.Background(), false)
 }
 
-func (m *PiUltraManager) checkAllAccountsAuthCtx(ctx context.Context) {
-	_ = m.checkAllAccountsAuthResultsCtx(ctx)
+func (m *PiUltraManager) checkAllAccountsAuthCtx(ctx context.Context, forceIdentity bool) {
+	_ = m.checkAllAccountsAuthResultsCtx(ctx, forceIdentity)
 }
 
-func (m *PiUltraManager) checkAllAccountsAuthResultsCtx(ctx context.Context) map[string]string {
+func (m *PiUltraManager) checkAllAccountsAuthResultsCtx(ctx context.Context, forceIdentity bool) map[string]string {
 	m.mu.RLock()
 	ids := append([]string(nil), m.order...)
 	m.mu.RUnlock()
@@ -1974,7 +1978,7 @@ func (m *PiUltraManager) checkAllAccountsAuthResultsCtx(ctx context.Context) map
 				return
 			}
 			defer func() { <-sem }()
-			st, _ := m.checkAccountAuthCtx(ctx, accID)
+			st, _ := m.checkAccountAuthWithOptsCtx(ctx, accID, true, forceIdentity)
 			resMu.Lock()
 			results[accID] = st
 			resMu.Unlock()
@@ -1995,10 +1999,14 @@ type piAuthCheckOutput struct {
 // CheckAccountAuth runs official `pi [--agent-dir <dir>] auth check --provider google-ai-ultra --json`.
 // Never reads auth.json directly.
 func (m *PiUltraManager) CheckAccountAuth(id string) (string, error) {
-	return m.checkAccountAuthCtx(context.Background(), id)
+	return m.checkAccountAuthWithOptsCtx(context.Background(), id, true, true)
 }
 
 func (m *PiUltraManager) checkAccountAuthCtx(parentCtx context.Context, id string) (string, error) {
+	return m.checkAccountAuthWithOptsCtx(parentCtx, id, true, false)
+}
+
+func (m *PiUltraManager) checkAccountAuthWithOptsCtx(parentCtx context.Context, id string, backfillIdentity, forceIdentity bool) (string, error) {
 	m.mu.RLock()
 	if !m.initialized || m.piBinPath == "" {
 		m.mu.RUnlock()
@@ -2055,6 +2063,8 @@ func (m *PiUltraManager) checkAccountAuthCtx(parentCtx context.Context, id strin
 	}
 
 	now := time.Now().Unix()
+	needIdentityFetch := false
+	prevEmail := ""
 	m.mu.Lock()
 	if cur, ok := m.accounts[id]; ok {
 		cur.AuthStatus = status
@@ -2064,18 +2074,31 @@ func (m *PiUltraManager) checkAccountAuthCtx(parentCtx context.Context, id strin
 			if cur.LastLoginAt == 0 {
 				cur.LastLoginAt = now
 			}
+			if backfillIdentity && (forceIdentity || cur.Email == "") {
+				needIdentityFetch = true
+				prevEmail = cur.Email
+			}
 			// Promote ready implicitDefault so already-logged-in `default` persists across restarts!
 			if cur.ImplicitDefault {
 				m.promoteImplicitDefaultLocked()
 			}
-		} else if status == "not_ready" && lastErr == "" {
-			cur.LastError = ""
+		} else if status == "not_ready" {
+			cur.Email = ""
+			cur.AccountName = ""
+			if lastErr == "" {
+				cur.LastError = ""
+			} else {
+				cur.LastError = lastErr
+			}
 		} else if lastErr != "" {
 			cur.LastError = lastErr
 		}
 		_ = m.saveAccountsLocked()
 	}
 	m.mu.Unlock()
+	if needIdentityFetch && getPiUltraUserInfoURL() != "" {
+		_, _, _ = m.RefreshAccountIdentityCtx(parentCtx, id, forceIdentity, prevEmail)
+	}
 	return status, nil
 }
 
@@ -2289,7 +2312,7 @@ func (m *PiUltraManager) SubmitOAuth(id, callbackInput string) error {
 		return fmt.Errorf("pi auth login failed: %s", redactAccountErrorString(summarizeOAuthFailureOutput(sanitized), sess.proxyRaw))
 	}
 
-	status, err := m.CheckAccountAuth(cleanID)
+	status, err := m.checkAccountAuthWithOptsCtx(context.Background(), cleanID, false, false)
 	if err != nil {
 		return err
 	}
@@ -2297,11 +2320,17 @@ func (m *PiUltraManager) SubmitOAuth(id, callbackInput string) error {
 		return fmt.Errorf("sign-in completed but pi auth check reported status=%s", status)
 	}
 	now := time.Now().Unix()
+	prevEmail := ""
 	m.mu.Lock()
 	if acc, ok := m.accounts[cleanID]; ok {
 		if acc.ImplicitDefault {
 			m.promoteImplicitDefaultLocked()
 		}
+		prevEmail = acc.Email
+		// Clear stale identity immediately before querying UserInfo so an in-place account swap
+		// never displays the previous Google account if UserInfo transiently fails.
+		acc.Email = ""
+		acc.AccountName = ""
 		acc.LastLoginAt = now
 		acc.CooldownUntil = 0
 		acc.CooldownReason = ""
@@ -2321,6 +2350,10 @@ func (m *PiUltraManager) SubmitOAuth(id, callbackInput string) error {
 	if pool != nil {
 		// Recycle workers so newly refreshed credentials take effect immediately.
 		pool.StopAccountWorkers(cleanID)
+	}
+	// Best-effort Google OIDC UserInfo lookup to auto-populate email/accountName (and generic/swapped label).
+	if getPiUltraUserInfoURL() != "" {
+		_, _, _ = m.RefreshAccountIdentityCtx(context.Background(), cleanID, true, prevEmail)
 	}
 	return nil
 }
@@ -3139,6 +3172,8 @@ func (m *PiUltraManager) StatusSnapshot() map[string]any {
 		list = append(list, map[string]any{
 			"id":                   acc.ID,
 			"label":                acc.Label,
+			"email":                acc.Email,
+			"accountName":          acc.AccountName,
 			"enabled":              acc.Enabled,
 			"useDefaultDir":        strings.TrimSpace(acc.AgentDir) == "" || strings.EqualFold(strings.TrimSpace(acc.AgentDir), "default"),
 			"implicitDefault":      acc.ImplicitDefault,

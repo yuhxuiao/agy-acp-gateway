@@ -3190,7 +3190,13 @@ func (gs *GatewayServer) handlePiUltraAdminAPI(w http.ResponseWriter, r *http.Re
 			return
 		}
 		invalidateAPIDashboardCache()
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "snapshot": GlobalPiUltraManager.StatusSnapshot()})
+		email, accName := GlobalPiUltraManager.GetAccountIdentity(body.ID)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"email":       email,
+			"accountName": accName,
+			"snapshot":    GlobalPiUltraManager.StatusSnapshot(),
+		})
 		return
 
 	case strings.HasPrefix(path, "/api/pi-ultra/accounts/"):
@@ -3217,7 +3223,14 @@ func (gs *GatewayServer) handlePiUltraAdminAPI(w http.ResponseWriter, r *http.Re
 					return
 				}
 				invalidateAPIDashboardCache()
-				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "status": status, "snapshot": GlobalPiUltraManager.StatusSnapshot()})
+				email, accName := GlobalPiUltraManager.GetAccountIdentity(id)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":          true,
+					"status":      status,
+					"email":       email,
+					"accountName": accName,
+					"snapshot":    GlobalPiUltraManager.StatusSnapshot(),
+				})
 				return
 			case "clear-cooldown":
 				if err := GlobalPiUltraManager.ClearCooldown(id); err != nil {
