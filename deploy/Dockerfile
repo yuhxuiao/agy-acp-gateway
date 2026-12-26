@@ -8,7 +8,7 @@ RUN apt-get update \
 
 # Optional: build with `--build-arg INSTALL_PI_CLI=1` to bundle Node 22 + official `pi` CLI for the isolated `pi-ultra/*` lane.
 ARG INSTALL_PI_CLI=0
-ARG PI_AGENT_VERSION=1.10.0
+ARG PI_AGENT_VERSION=1.11.0
 RUN if [ "$INSTALL_PI_CLI" = "1" ]; then \
       apt-get update \
    && apt-get install -y --no-install-recommends gnupg \

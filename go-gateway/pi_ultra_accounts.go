@@ -34,8 +34,12 @@ const (
 	PiRouteStrategyPriorityWeighted = "priority-weighted"
 	PiRouteStrategyManualActive     = "manual-active"
 
-	piUltraStickyTTL        = 30 * time.Minute
-	piUltraStickyMaxEntries = 4096
+	piUltraStickyTTL             = 30 * time.Minute
+	piUltraStickyMaxEntries      = 4096
+	piMalformedRotateThreshold   = 2
+	piMalformedStreakWindow      = 15 * time.Minute
+	piMalformedAvoidTTL          = 10 * time.Minute
+	piMalformedMaxTrackedEntries = 1024
 )
 
 var (
@@ -304,37 +308,38 @@ func (c PiUltraRoutingConfig) ToMap() map[string]any {
 
 // PiUltraAccount is one isolated Google AI Ultra account managed via official `pi --agent-dir`.
 type PiUltraAccount struct {
-	ID              string                `json:"id"`
-	Label           string                `json:"label"`
-	Email           string                `json:"email,omitempty"`
-	AccountName     string                `json:"accountName,omitempty"`
-	AgentDir        string                `json:"agentDir"` // empty or "default" uses pi's default ~/.pi/agent
-	Enabled         bool                  `json:"enabled"`
-	Role            string                `json:"role,omitempty"`           // primary | standby
-	SchedState      string                `json:"schedState,omitempty"`     // active | draining | disabled
-	Priority        int                   `json:"priority,omitempty"`       // 1..1000, default 100 (lower = higher priority)
-	Weight          int                   `json:"weight,omitempty"`         // 1..100, default 1
-	MaxConcurrency  int                   `json:"maxConcurrency,omitempty"` // 0 = unlimited, 1..64
-	AllowedModels   []string              `json:"allowedModels,omitempty"`  // empty = all 4 pi-ultra/* models
-	Notes           string                `json:"notes,omitempty"`
-	Proxy           string                `json:"proxy,omitempty"`
-	ProxyPreset     string                `json:"proxyPreset,omitempty"`
-	LastProbe       *PiUltraProbeResult   `json:"lastProbe,omitempty"`
-	LastQuota       *PiUltraQuotaSnapshot `json:"lastQuota,omitempty"`
-	AuthStatus      string                `json:"authStatus"` // ready | not_ready | invalid | unknown
-	LastAuthCheckAt int64                 `json:"lastAuthCheckAt,omitempty"`
-	LastLoginAt     int64                 `json:"lastLoginAt,omitempty"`
-	CooldownUntil   int64                 `json:"cooldownUntil,omitempty"`
-	CooldownReason  string                `json:"cooldownReason,omitempty"`
-	Tripped         bool                  `json:"tripped,omitempty"`
-	TrippedReason   string                `json:"trippedReason,omitempty"`
-	LastError       string                `json:"lastError,omitempty"`
-	RequestCount    int64                 `json:"requestCount,omitempty"`
-	InputTokens     int64                 `json:"inputTokens,omitempty"`
-	OutputTokens    int64                 `json:"outputTokens,omitempty"`
-	CacheReadTokens int64                 `json:"cacheReadTokens,omitempty"`
-	ReasoningTokens int64                 `json:"reasoningTokens,omitempty"`
-	ImplicitDefault bool                  `json:"implicitDefault,omitempty"`
+	ID                string                `json:"id"`
+	Label             string                `json:"label"`
+	Email             string                `json:"email,omitempty"`
+	AccountName       string                `json:"accountName,omitempty"`
+	AgentDir          string                `json:"agentDir"` // empty or "default" uses pi's default ~/.pi/agent
+	Enabled           bool                  `json:"enabled"`
+	Role              string                `json:"role,omitempty"`           // primary | standby
+	SchedState        string                `json:"schedState,omitempty"`     // active | draining | disabled
+	Priority          int                   `json:"priority,omitempty"`       // 1..1000, default 100 (lower = higher priority)
+	Weight            int                   `json:"weight,omitempty"`         // 1..100, default 1
+	MaxConcurrency    int                   `json:"maxConcurrency,omitempty"` // 0 = unlimited, 1..64
+	AllowedModels     []string              `json:"allowedModels,omitempty"`  // empty = all 4 pi-ultra/* models
+	Notes             string                `json:"notes,omitempty"`
+	Proxy             string                `json:"proxy,omitempty"`
+	ProxyPreset       string                `json:"proxyPreset,omitempty"`
+	LastProbe         *PiUltraProbeResult   `json:"lastProbe,omitempty"`
+	LastQuota         *PiUltraQuotaSnapshot `json:"lastQuota,omitempty"`
+	AuthStatus        string                `json:"authStatus"` // ready | not_ready | invalid | unknown
+	LastAuthCheckAt   int64                 `json:"lastAuthCheckAt,omitempty"`
+	LastLoginAt       int64                 `json:"lastLoginAt,omitempty"`
+	CacheStatsResetAt int64                 `json:"cacheStatsResetAt,omitempty"`
+	CooldownUntil     int64                 `json:"cooldownUntil,omitempty"`
+	CooldownReason    string                `json:"cooldownReason,omitempty"`
+	Tripped           bool                  `json:"tripped,omitempty"`
+	TrippedReason     string                `json:"trippedReason,omitempty"`
+	LastError         string                `json:"lastError,omitempty"`
+	RequestCount      int64                 `json:"requestCount,omitempty"`
+	InputTokens       int64                 `json:"inputTokens,omitempty"`
+	OutputTokens      int64                 `json:"outputTokens,omitempty"`
+	CacheReadTokens   int64                 `json:"cacheReadTokens,omitempty"`
+	ReasoningTokens   int64                 `json:"reasoningTokens,omitempty"`
+	ImplicitDefault   bool                  `json:"implicitDefault,omitempty"`
 }
 
 func (a *PiUltraAccount) EffectiveRole() string {
@@ -483,6 +488,14 @@ type piUltraOAuthSession struct {
 	proxyRaw  string
 }
 
+type piSessionMalformedState struct {
+	accountID      string
+	streak         int
+	lastAt         time.Time
+	avoidAccountID string
+	avoidUntil     time.Time
+}
+
 // PiUltraManager coordinates isolated official `pi` accounts, OAuth login, auth checks,
 // scheduling, cooldowns, sticky affinity, and the warm `pi --mode rpc` worker pool.
 type PiUltraManager struct {
@@ -500,6 +513,7 @@ type PiUltraManager struct {
 	inflight         map[string]int
 	stickyMu         sync.Mutex
 	stickyLRU        *stickySessionLRU
+	malformedStreaks map[string]*piSessionMalformedState
 	oauthMu          sync.Mutex
 	oauthSess        map[string]*piUltraOAuthSession
 	quotaMu          sync.Mutex
@@ -521,6 +535,7 @@ func NewPiUltraManager() *PiUltraManager {
 		swrrState:        make(map[string]*swrrEntry),
 		inflight:         make(map[string]int),
 		stickyLRU:        newStickySessionLRU(),
+		malformedStreaks: make(map[string]*piSessionMalformedState),
 		oauthSess:        make(map[string]*piUltraOAuthSession),
 		quotaFlight:      make(map[string]*piQuotaFlight),
 		quotaLastAttempt: make(map[string]time.Time),
@@ -736,6 +751,7 @@ func (m *PiUltraManager) loadAccountsLocked() {
 	m.accounts = make(map[string]*PiUltraAccount, len(disk.Accounts))
 	m.order = make([]string, 0, len(disk.Accounts))
 	now := time.Now().Unix()
+	repairedStaleLabel := false
 	for i := range disk.Accounts {
 		a := disk.Accounts[i]
 		id := sanitizePiAccountID(a.ID)
@@ -745,6 +761,10 @@ func (m *PiUltraManager) loadAccountsLocked() {
 		a.ID = id
 		a.Email = sanitizePiAccountEmail(a.Email)
 		a.AccountName = sanitizePiAccountName(a.AccountName)
+		if a.Email != "" && sanitizePiAccountEmail(a.Label) != "" && !strings.EqualFold(a.Label, a.Email) {
+			a.Label = a.Email
+			repairedStaleLabel = true
+		}
 		if a.AuthStatus == "" {
 			a.AuthStatus = "unknown"
 		}
@@ -770,6 +790,9 @@ func (m *PiUltraManager) loadAccountsLocked() {
 		if _, ok := m.accounts[m.routing.ActiveAccountID]; !ok {
 			m.routing.ActiveAccountID = ""
 		}
+	}
+	if repairedStaleLabel {
+		_ = m.saveAccountsLocked()
 	}
 }
 
@@ -852,6 +875,98 @@ func (m *PiUltraManager) ClearStickyKey(callerScope, sessionKey string) {
 		m.stickyLRU.deleteKey(key)
 	}
 	m.stickyMu.Unlock()
+}
+
+// RecordSessionMalformed tracks consecutive Google Interactions malformed-response failures
+// per session+account. Once a session hits piMalformedRotateThreshold consecutive failures on
+// the same account, sticky affinity is cleared and that account is temporarily deprioritized
+// for this session's next retry so client retries break out of poisoned worker/shard loops.
+func (m *PiUltraManager) RecordSessionMalformed(callerScope, sessionKey, accountID string) (streak int, rotated bool) {
+	if sessionKey == "" || accountID == "" {
+		return 0, false
+	}
+	key := callerScope + "\x00" + sessionKey
+	now := time.Now()
+	m.stickyMu.Lock()
+	defer m.stickyMu.Unlock()
+	if m.malformedStreaks == nil {
+		m.malformedStreaks = make(map[string]*piSessionMalformedState)
+	}
+	if len(m.malformedStreaks) >= piMalformedMaxTrackedEntries {
+		for k, st := range m.malformedStreaks {
+			if st == nil || (now.Sub(st.lastAt) > piMalformedStreakWindow && now.After(st.avoidUntil)) {
+				delete(m.malformedStreaks, k)
+			}
+		}
+		if len(m.malformedStreaks) >= piMalformedMaxTrackedEntries {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, st := range m.malformedStreaks {
+				if oldestKey == "" || (st != nil && st.lastAt.Before(oldestAt)) {
+					oldestKey = k
+					if st != nil {
+						oldestAt = st.lastAt
+					}
+				}
+			}
+			if oldestKey != "" {
+				delete(m.malformedStreaks, oldestKey)
+			}
+		}
+	}
+	st := m.malformedStreaks[key]
+	if st == nil || st.accountID != accountID || now.Sub(st.lastAt) > piMalformedStreakWindow {
+		st = &piSessionMalformedState{
+			accountID: accountID,
+			streak:    1,
+			lastAt:    now,
+		}
+		m.malformedStreaks[key] = st
+	} else {
+		st.streak++
+		st.lastAt = now
+	}
+	streak = st.streak
+	if st.streak >= piMalformedRotateThreshold {
+		if m.stickyLRU != nil {
+			m.stickyLRU.deleteKey(key)
+		}
+		st.avoidAccountID = accountID
+		st.avoidUntil = now.Add(piMalformedAvoidTTL)
+		st.streak = 0
+		rotated = true
+	}
+	return streak, rotated
+}
+
+// ClearSessionMalformed resets any tracked malformed-response streak or avoidance once a session succeeds.
+func (m *PiUltraManager) ClearSessionMalformed(callerScope, sessionKey string) {
+	if sessionKey == "" {
+		return
+	}
+	key := callerScope + "\x00" + sessionKey
+	m.stickyMu.Lock()
+	if m.malformedStreaks != nil {
+		delete(m.malformedStreaks, key)
+	}
+	m.stickyMu.Unlock()
+}
+
+func (m *PiUltraManager) sessionMalformedAvoidAccountLocked(stickyKey string, now time.Time) string {
+	if stickyKey == "" || m.malformedStreaks == nil {
+		return ""
+	}
+	st := m.malformedStreaks[stickyKey]
+	if st == nil {
+		return ""
+	}
+	if st.avoidAccountID != "" && now.Before(st.avoidUntil) {
+		return st.avoidAccountID
+	}
+	if now.Sub(st.lastAt) > piMalformedStreakWindow {
+		delete(m.malformedStreaks, stickyKey)
+	}
+	return ""
 }
 
 func (m *PiUltraManager) FailoverOn429Enabled() bool {
@@ -952,22 +1067,46 @@ func (m *PiUltraManager) resolveAccountProxyChecked(acc *PiUltraAccount) (string
 	return resolvePiProxyChecked(acc.ID, acc.Proxy, acc.ProxyPreset)
 }
 
+const piNodeAutoSelectFamilyFlag = "--network-family-autoselection-attempt-timeout=2000"
+
 func (m *PiUltraManager) buildPiSubprocessEnv(acc *PiUltraAccount, proxyURL string, extra map[string]string) []string {
 	stripProxyEnv := proxyURL != "" || (acc != nil && strings.EqualFold(strings.TrimSpace(acc.ProxyPreset), "direct"))
-	env := make([]string, 0, len(os.Environ())+len(extra)+4)
+	env := make([]string, 0, len(os.Environ())+len(extra)+12)
+	existingNodeOpts := ""
 	for _, kv := range os.Environ() {
 		if isStrippedLeafAgySubprocessEnv(kv) {
 			continue
 		}
 		if stripProxyEnv {
 			upper := strings.ToUpper(kv)
-			if strings.HasPrefix(upper, "HTTP_PROXY=") || strings.HasPrefix(upper, "HTTPS_PROXY=") || strings.HasPrefix(upper, "ALL_PROXY=") {
+			if strings.HasPrefix(upper, "HTTP_PROXY=") ||
+				strings.HasPrefix(upper, "HTTPS_PROXY=") ||
+				strings.HasPrefix(upper, "ALL_PROXY=") ||
+				strings.HasPrefix(upper, "NODE_USE_ENV_PROXY=") {
 				continue
 			}
+		}
+		if proxyURL != "" && strings.HasPrefix(kv, "NODE_OPTIONS=") {
+			existingNodeOpts = strings.TrimSpace(strings.TrimPrefix(kv, "NODE_OPTIONS="))
+			continue
 		}
 		env = append(env, kv)
 	}
 	if proxyURL != "" {
+		// NODE_USE_ENV_PROXY=1 forces Node 22+'s built-in undici fetch() to honor HTTP_PROXY/HTTPS_PROXY
+		// even in `pi auth print-bearer-token` / `pi auth check`, where pi's runAuthCommand returns
+		// before configureHttpDispatcher(). Match pi's 2000ms autoSelectFamilyAttemptTimeout via
+		// NODE_OPTIONS so high-latency proxy hops do not abort at Node's 250ms default.
+		// NO_PROXY keeps loopback bridge calls direct, and NODE_NO_WARNINGS=1 prevents Node's
+		// experimental [UNDICI-EHPA] banner from polluting stderr.
+		nodeOpts := existingNodeOpts
+		if !strings.Contains(nodeOpts, "--network-family-autoselection-attempt-timeout") {
+			if nodeOpts != "" {
+				nodeOpts += " " + piNodeAutoSelectFamilyFlag
+			} else {
+				nodeOpts = piNodeAutoSelectFamilyFlag
+			}
+		}
 		env = append(env,
 			"HTTP_PROXY="+proxyURL,
 			"HTTPS_PROXY="+proxyURL,
@@ -977,7 +1116,12 @@ func (m *PiUltraManager) buildPiSubprocessEnv(acc *PiUltraAccount, proxyURL stri
 			"all_proxy="+proxyURL,
 			"NO_PROXY=127.0.0.1,localhost,::1",
 			"no_proxy=127.0.0.1,localhost,::1",
+			"NODE_USE_ENV_PROXY=1",
+			"NODE_NO_WARNINGS=1",
+			"NODE_OPTIONS="+nodeOpts,
 		)
+	} else if stripProxyEnv {
+		env = append(env, "NODE_USE_ENV_PROXY=0")
 	}
 	for k, v := range extra {
 		env = append(env, k+"="+v)
@@ -989,6 +1133,7 @@ func (m *PiUltraManager) buildPiSubprocessEnv(acc *PiUltraAccount, proxyURL stri
 type PiUltraAccountUpsertInput struct {
 	ID             string    `json:"id"`
 	Label          string    `json:"label"`
+	ClearLabel     bool      `json:"clearLabel,omitempty"`
 	Proxy          string    `json:"proxy"`
 	CustomProxy    string    `json:"customProxy"`
 	ProxyPreset    *string   `json:"proxyPreset"`
@@ -1001,6 +1146,27 @@ type PiUltraAccountUpsertInput struct {
 	MaxConcurrency *int      `json:"maxConcurrency"`
 	AllowedModels  *[]string `json:"allowedModels"`
 	Notes          *string   `json:"notes"`
+}
+
+// UnmarshalJSON distinguishes an explicitly cleared `"label": ""` from an omitted `"label"`
+// in partial JSON updates so callers can reset a custom nickname back to auto-detected email
+// without breaking partial edits such as `{"id":"x","role":"standby"}`.
+func (in *PiUltraAccountUpsertInput) UnmarshalJSON(data []byte) error {
+	type alias PiUltraAccountUpsertInput
+	var tmp alias
+	if err := json.Unmarshal(data, &tmp); err != nil {
+		return err
+	}
+	*in = PiUltraAccountUpsertInput(tmp)
+	if strings.TrimSpace(in.Label) == "" && !in.ClearLabel {
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(data, &raw); err == nil {
+			if _, hasLabel := raw["label"]; hasLabel {
+				in.ClearLabel = true
+			}
+		}
+	}
+	return nil
 }
 
 // UpsertAccount creates or updates a managed isolated pi-ultra account (legacy signature wrapper).
@@ -1152,8 +1318,14 @@ func (m *PiUltraManager) UpsertAccountEx(in PiUltraAccountUpsertInput) (*PiUltra
 	} else {
 		oldProxy, oldPreset, oldDir, oldEnabled, oldWeight := acc.Proxy, acc.ProxyPreset, acc.AgentDir, acc.Enabled, acc.Weight
 		acc.ImplicitDefault = false
-		if strings.TrimSpace(in.Label) != "" {
-			acc.Label = strings.TrimSpace(in.Label)
+		if cleanLabel := strings.TrimSpace(in.Label); cleanLabel != "" {
+			acc.Label = cleanLabel
+		} else if in.ClearLabel {
+			if acc.Email != "" {
+				acc.Label = acc.Email
+			} else {
+				acc.Label = cleanID
+			}
 		}
 		enabled := acc.Enabled
 		if in.Enabled != nil {
@@ -1253,7 +1425,8 @@ func (m *PiUltraManager) advanceActiveOnDisableLocked(disabledID string) {
 	if m.routing.ActiveAccountID != disabledID {
 		return
 	}
-	now := time.Now().Unix()
+	nowTime := time.Now()
+	now := nowTime.Unix()
 	pickNext := func(allowStandby, allowCooling bool) string {
 		for _, oid := range m.order {
 			if oid == disabledID {
@@ -1269,7 +1442,7 @@ func (m *PiUltraManager) advanceActiveOnDisableLocked(disabledID string) {
 			if !allowStandby && a.IsStandby() {
 				continue
 			}
-			if !allowCooling && a.CooldownUntil > now {
+			if !allowCooling && (a.CooldownUntil > now || piQuotaIsExhausted(a.LastQuota, nowTime)) {
 				continue
 			}
 			return oid
@@ -1331,7 +1504,7 @@ func (m *PiUltraManager) UpdateRoutingConfig(in PiUltraRoutingUpdateInput) (PiUl
 	if in.Strategy != nil {
 		norm, ok := normalizePiRouteStrategy(*in.Strategy)
 		if !ok {
-			return PiUltraRoutingConfig{}, fmt.Errorf("invalid routing strategy %q: must be round-robin, least-loaded, priority-weighted, or manual-active", *in.Strategy)
+			return PiUltraRoutingConfig{}, fmt.Errorf("invalid routing strategy %q: must be round-robin, quota-balanced, least-loaded, priority-weighted, or manual-active", *in.Strategy)
 		}
 		next.Strategy = norm
 	}
@@ -2327,6 +2500,12 @@ func (m *PiUltraManager) SubmitOAuth(id, callbackInput string) error {
 			m.promoteImplicitDefaultLocked()
 		}
 		prevEmail = acc.Email
+		if prevEmail == "" && sanitizePiAccountEmail(acc.Label) != "" {
+			prevEmail = acc.Label
+		}
+		if sanitizePiAccountEmail(acc.Label) != "" {
+			acc.Label = cleanID
+		}
 		// Clear stale identity immediately before querying UserInfo so an in-place account swap
 		// never displays the previous Google account if UserInfo transiently fails.
 		acc.Email = ""
@@ -2358,7 +2537,8 @@ func (m *PiUltraManager) SubmitOAuth(id, callbackInput string) error {
 	return nil
 }
 
-// IsAccountResumable reports whether accountID is still enabled (active or draining), un-tripped, and authenticated.
+// IsAccountResumable reports whether accountID is still enabled (active or draining), un-tripped,
+// authenticated, not cooling down, and not known to have exhausted its monthly allowance.
 func (m *PiUltraManager) IsAccountResumable(accountID string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -2366,7 +2546,17 @@ func (m *PiUltraManager) IsAccountResumable(accountID string) bool {
 	if !ok || acc == nil {
 		return false
 	}
-	return acc.Enabled && acc.EffectiveSchedState() != SchedStateDisabled && !acc.Tripped && acc.AuthStatus != "invalid"
+	nowTime := time.Now()
+	if !acc.Enabled || acc.EffectiveSchedState() == SchedStateDisabled || acc.Tripped || acc.AuthStatus == "invalid" {
+		return false
+	}
+	if acc.CooldownUntil > nowTime.Unix() {
+		return false
+	}
+	if piQuotaIsExhausted(acc.LastQuota, nowTime) {
+		return false
+	}
+	return true
 }
 
 // AcquireInflight tracks an in-flight turn on an already-bound account (e.g., resumed parked tool call).
@@ -2476,6 +2666,9 @@ func (m *PiUltraManager) AcquireAccountForRequest(opts PiUltraAcquireOptions) (*
 		if acc.Tripped || acc.CooldownUntil > now {
 			return false
 		}
+		if piQuotaIsExhausted(acc.LastQuota, nowTime) {
+			return false
+		}
 		if acc.AuthStatus == "not_ready" || acc.AuthStatus == "invalid" {
 			return false
 		}
@@ -2533,19 +2726,29 @@ func (m *PiUltraManager) AcquireAccountForRequest(opts PiUltraAcquireOptions) (*
 		if normRouting.StickySessionEnabled() && opts.SessionKey != "" {
 			stickyKey = opts.CallerScope + "\x00" + opts.SessionKey
 		}
-		if stickyKey != "" && len(opts.ExcludeIDs) == 0 {
+		sessionAvoidKey := ""
+		if opts.SessionKey != "" {
+			sessionAvoidKey = opts.CallerScope + "\x00" + opts.SessionKey
+		}
+		malformedAvoidID := ""
+		if sessionAvoidKey != "" {
 			m.stickyMu.Lock()
-			if m.stickyLRU == nil {
-				m.stickyLRU = newStickySessionLRU()
-			}
-			node, hit := m.stickyLRU.getFresh(stickyKey, nowTime, piUltraStickyTTL)
-			if hit {
-				stickyAcc := m.accounts[node.accountID]
-				if isEligible(stickyAcc, true) {
-					m.stickyLRU.touch(stickyKey, nowTime)
-					chosen = stickyAcc
-				} else {
-					m.stickyLRU.deleteKey(stickyKey)
+			malformedAvoidID = m.sessionMalformedAvoidAccountLocked(sessionAvoidKey, nowTime)
+			if stickyKey != "" && len(opts.ExcludeIDs) == 0 {
+				if m.stickyLRU == nil {
+					m.stickyLRU = newStickySessionLRU()
+				}
+				node, hit := m.stickyLRU.getFresh(stickyKey, nowTime, piUltraStickyTTL)
+				if hit {
+					stickyAcc := m.accounts[node.accountID]
+					if malformedAvoidID != "" && node.accountID == malformedAvoidID {
+						m.stickyLRU.deleteKey(stickyKey)
+					} else if isEligible(stickyAcc, true) {
+						m.stickyLRU.touch(stickyKey, nowTime)
+						chosen = stickyAcc
+					} else {
+						m.stickyLRU.deleteKey(stickyKey)
+					}
 				}
 			}
 			m.stickyMu.Unlock()
@@ -2609,11 +2812,21 @@ func (m *PiUltraManager) AcquireAccountForRequest(opts PiUltraAcquireOptions) (*
 				}
 			}
 
-			// Manual-active prefers explicit ActiveAccountID directly when eligible (even if role=standby).
+			// Manual-active prefers explicit ActiveAccountID directly when eligible (even if role=standby),
+			// unless it is known 0%-exhausted and another non-exhausted candidate is available.
 			if normRouting.Strategy == PiRouteStrategyManualActive && normRouting.ActiveAccountID != "" {
+				hasOtherNonExhausted := false
+				for _, c := range candidates {
+					if c.ID != normRouting.ActiveAccountID && !piQuotaIsExhausted(c.LastQuota, nowTime) {
+						hasOtherNonExhausted = true
+						break
+					}
+				}
 				for _, c := range candidates {
 					if c.ID == normRouting.ActiveAccountID {
-						chosen = c
+						if !piQuotaIsExhausted(c.LastQuota, nowTime) || !hasOtherNonExhausted {
+							chosen = c
+						}
 						break
 					}
 				}
@@ -2630,6 +2843,19 @@ func (m *PiUltraManager) AcquireAccountForRequest(opts PiUltraAcquireOptions) (*
 					}
 					if len(nonExhausted) > 0 {
 						candidates = nonExhausted
+					}
+				}
+				// Session-scoped malformed-response avoidance: steer the retry away from an account
+				// that just hit consecutive malformed failures on this session when a healthy peer exists.
+				if malformedAvoidID != "" && len(candidates) > 1 {
+					var nonAvoided []*PiUltraAccount
+					for _, c := range candidates {
+						if c.ID != malformedAvoidID {
+							nonAvoided = append(nonAvoided, c)
+						}
+					}
+					if len(nonAvoided) > 0 {
+						candidates = nonAvoided
 					}
 				}
 				// Priority tiering: prefer primary role accounts before standby accounts.
@@ -2664,16 +2890,27 @@ func (m *PiUltraManager) AcquireAccountForRequest(opts PiUltraAcquireOptions) (*
 					chosen = best
 
 				case PiRouteStrategyQuotaBalanced:
-					// Pick the account with the highest remaining monthly quota percentage,
+					// Pick the account with the highest cache-adjusted effective remaining quota,
 					// applying a 5% per-inflight spread penalty so concurrent bursts distribute
-					// across healthy high-quota accounts rather than piling onto a single slot.
+					// across healthy high-efficiency accounts without pinning all traffic onto
+					// low-cache accounts that burn 3-5x more quota per turn.
 					var knownSum float64
 					knownCnt := 0
+					candIDs := make([]string, 0, len(candidates))
+					sinceByAcc := make(map[string]int64, len(candidates))
 					for _, c := range candidates {
+						candIDs = append(candIDs, c.ID)
+						if c.CacheStatsResetAt > 0 {
+							sinceByAcc[c.ID] = c.CacheStatsResetAt
+						}
 						if c.LastQuota != nil && c.LastQuota.RemainingPercentage != nil {
 							knownSum += *c.LastQuota.RemainingPercentage
 							knownCnt++
 						}
+					}
+					var cacheEffByAcc map[string]piAccountCacheEfficiency
+					if m.telemetry != nil && len(candidates) > 1 {
+						cacheEffByAcc = m.telemetry.AccountWarmCacheEfficiency(candIDs, sinceByAcc, nowTime)
 					}
 					fallbackRem := 50.0
 					if knownCnt > 0 {
@@ -2692,7 +2929,11 @@ func (m *PiUltraManager) AcquireAccountForRequest(opts PiUltraAcquireOptions) (*
 						if c.LastQuota != nil && c.LastQuota.RemainingPercentage != nil {
 							rem = *c.LastQuota.RemainingPercentage
 						}
-						score := rem - float64(m.inflight[c.ID])*5.0
+						effMult := 1.0
+						if eff, ok := cacheEffByAcc[c.ID]; ok && eff.Measured {
+							effMult = eff.Multiplier
+						}
+						score := rem*effMult - float64(m.inflight[c.ID])*5.0
 						if best == nil || score > bestScore+1e-6 {
 							best = c
 							bestScore = score
@@ -2958,20 +3199,36 @@ func (m *PiUltraManager) RecordFailure(accountID, resolvedProxy, errMsg string) 
 			m.advanceActiveOnDisableLocked(accountID)
 			_ = m.saveAccountsLocked()
 		case isAllowanceExhausted:
-			dur := parsePiAllowanceResetDuration(errMsg)
-			if dur < 10*time.Minute {
-				dur = 6 * time.Hour
+			parsedDur := parsePiAllowanceResetDuration(errMsg)
+			cooldownUntil := int64(0)
+			resetISO := ""
+			if parsedDur > 0 {
+				sec := int64(parsedDur.Seconds())
+				if sec < 60 {
+					sec = 60
+				}
+				cooldownUntil = now + sec
+				resetISO = time.Unix(now, 0).Add(parsedDur).UTC().Format(time.RFC3339)
+			} else if acc.LastQuota != nil && acc.LastQuota.ResetTime != "" {
+				rt, parseErr := time.Parse(time.RFC3339Nano, acc.LastQuota.ResetTime)
+				if parseErr != nil {
+					rt, parseErr = time.Parse(time.RFC3339, acc.LastQuota.ResetTime)
+				}
+				if parseErr == nil && rt.Unix() > now {
+					resetISO = rt.UTC().Format(time.RFC3339)
+					cooldownUntil = rt.Unix()
+					if cooldownUntil < now+60 {
+						cooldownUntil = now + 60
+					}
+				}
 			}
-			acc.CooldownUntil = now + int64(dur.Seconds())
+			if cooldownUntil <= now {
+				cooldownUntil = now + int64((6 * time.Hour).Seconds())
+			}
+			acc.CooldownUntil = cooldownUntil
 			acc.CooldownReason = "monthly_allowance_reached"
 			zeroRem := 0.0
 			fullUsed := 100.0
-			resetISO := ""
-			if parsedDur := parsePiAllowanceResetDuration(errMsg); parsedDur > 0 {
-				resetISO = time.Unix(now, 0).Add(parsedDur).UTC().Format(time.RFC3339)
-			} else if acc.LastQuota != nil && acc.LastQuota.ResetTime != "" {
-				resetISO = acc.LastQuota.ResetTime
-			}
 			prevModels := []PiUltraModelUsageShare(nil)
 			if acc.LastQuota != nil && len(acc.LastQuota.ModelUsages) > 0 {
 				prevModels = append([]PiUltraModelUsageShare(nil), acc.LastQuota.ModelUsages...)
@@ -2985,6 +3242,8 @@ func (m *PiUltraManager) RecordFailure(accountID, resolvedProxy, errMsg string) 
 				FetchedAt:           now,
 				CheckedAt:           now,
 			}
+			m.clearStickyForAccountLocked(accountID)
+			m.advanceActiveOnDisableLocked(accountID)
 			_ = m.saveAccountsLocked()
 		case isRateLimit:
 			acc.CooldownUntil = now + 60
@@ -3003,7 +3262,7 @@ func (m *PiUltraManager) RecordFailure(accountID, resolvedProxy, errMsg string) 
 	}
 	m.mu.Unlock()
 
-	if (isTosOrVerify || isAuthExpired || isLocationBlocked || isProxyTransportErr) && pool != nil {
+	if (isTosOrVerify || isAuthExpired || isLocationBlocked || isAllowanceExhausted || isProxyTransportErr) && pool != nil {
 		pool.StopAccountWorkers(accountID)
 	}
 
@@ -3055,6 +3314,17 @@ func (m *PiUltraManager) StatusSnapshot() map[string]any {
 		totalSticky, stickyByAcc = m.stickyLRU.snapshotCounts(nowTime, piUltraStickyTTL)
 	}
 	m.stickyMu.Unlock()
+
+	var cacheEffByAcc map[string]piAccountCacheEfficiency
+	if m.telemetry != nil && len(m.order) > 0 {
+		sinceByAcc := make(map[string]int64, len(m.order))
+		for _, id := range m.order {
+			if acc := m.accounts[id]; acc != nil && acc.CacheStatsResetAt > 0 {
+				sinceByAcc[id] = acc.CacheStatsResetAt
+			}
+		}
+		cacheEffByAcc = m.telemetry.AccountWarmCacheEfficiency(m.order, sinceByAcc, nowTime)
+	}
 
 	list := make([]map[string]any, 0, len(m.order))
 	readyCount := 0
@@ -3169,6 +3439,18 @@ func (m *PiUltraManager) StatusSnapshot() map[string]any {
 			}
 		}
 
+		var warmCacheRate *float64
+		warmCacheSamples := 0
+		cacheEfficiency := 1.0
+		if eff, ok := cacheEffByAcc[acc.ID]; ok {
+			warmCacheSamples = eff.Samples
+			cacheEfficiency = eff.Multiplier
+			if eff.Measured {
+				pct := math.Round(eff.HitRatio*1000) / 10
+				warmCacheRate = &pct
+			}
+		}
+
 		list = append(list, map[string]any{
 			"id":                   acc.ID,
 			"label":                acc.Label,
@@ -3194,6 +3476,9 @@ func (m *PiUltraManager) StatusSnapshot() map[string]any {
 			"lastProbe":            lastProbeOut,
 			"lastQuota":            lastQuotaOut,
 			"quotaRefreshing":      quotaRefreshingByAcc[acc.ID],
+			"warmCacheHitRate":     warmCacheRate,
+			"warmCacheSamples":     warmCacheSamples,
+			"cacheEfficiency":      cacheEfficiency,
 			"authStatus":           acc.AuthStatus,
 			"lastAuthCheckAt":      acc.LastAuthCheckAt,
 			"lastLoginAt":          acc.LastLoginAt,

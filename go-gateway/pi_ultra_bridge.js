@@ -267,8 +267,8 @@ export function createInteractionsContinuationFetch(origFetch, options = {}) {
     typeof options.isEnabled === "function"
       ? options.isEnabled
       : () => {
-          const v = String(process.env.AGY_PI_INTERACTION_CONTINUATION ?? "1").trim().toLowerCase();
-          return v !== "0" && v !== "false" && v !== "off" && v !== "no";
+          const v = String(process.env.AGY_PI_INTERACTION_CONTINUATION ?? "0").trim().toLowerCase();
+          return v === "1" || v === "true" || v === "on" || v === "yes";
         };
 
   let contState = null;

@@ -242,16 +242,31 @@ for (const failStatus of [400, 404, 410]) {
   const off = mod.createInteractionsContinuationFetch(mockFetch, { isEnabled: () => false });
   await drainText(await off.fetch(URL_CREATE, { method: "POST", body: JSON.stringify({ model: "gemini-helium", store: false, stream: true, input: [u1] }) }));
   assert.equal(seen[4].body.store, false);
+
+  // Default env (AGY_PI_INTERACTION_CONTINUATION unset) MUST default to disabled (store:false).
+  const prevEnv = process.env.AGY_PI_INTERACTION_CONTINUATION;
+  delete process.env.AGY_PI_INTERACTION_CONTINUATION;
+  try {
+    const defOff = mod.createInteractionsContinuationFetch(mockFetch);
+    await drainText(await defOff.fetch(URL_CREATE, { method: "POST", body: JSON.stringify({ model: "gemini-helium", store: false, stream: true, input: [u1] }) }));
+    assert.equal(seen[5].body.store, false);
+    assert.equal(seen[5].body.previous_interaction_id, undefined);
+  } finally {
+    if (prevEnv === undefined) delete process.env.AGY_PI_INTERACTION_CONTINUATION;
+    else process.env.AGY_PI_INTERACTION_CONTINUATION = prevEnv;
+  }
 }
 
 // 7: Default extension lifecycle hooks reset continuation on session_switch and resetSession/injectMessages.
 {
   const prevUrl = process.env.PI_BRIDGE_CONTROL_URL;
   const prevTok = process.env.PI_BRIDGE_TOKEN;
+  const prevCont = process.env.AGY_PI_INTERACTION_CONTINUATION;
   const prevFetch = globalThis.fetch;
   try {
     process.env.PI_BRIDGE_CONTROL_URL = "http://127.0.0.1:1/internal/pi-bridge/test";
     process.env.PI_BRIDGE_TOKEN = "tok_test";
+    process.env.AGY_PI_INTERACTION_CONTINUATION = "1";
 
     const upstreamCalls = [];
     let turnCfg = { tools: [], systemPrompt: "sys" };
@@ -298,6 +313,8 @@ for (const failStatus of [400, 404, 410]) {
     else process.env.PI_BRIDGE_CONTROL_URL = prevUrl;
     if (prevTok === undefined) delete process.env.PI_BRIDGE_TOKEN;
     else process.env.PI_BRIDGE_TOKEN = prevTok;
+    if (prevCont === undefined) delete process.env.AGY_PI_INTERACTION_CONTINUATION;
+    else process.env.AGY_PI_INTERACTION_CONTINUATION = prevCont;
   }
 }
 

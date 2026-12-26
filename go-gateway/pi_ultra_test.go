@@ -118,6 +118,12 @@ if len(pos) >= 2 and pos[0] == "auth" and pos[1] == "print-bearer-token":
     if agent_dir:
         ready = os.path.exists(os.path.join(agent_dir, "auth.ready"))
         tok = "ya29.fake-secret-" + os.path.basename(agent_dir)
+        if os.path.exists(os.path.join(agent_dir, "short_ttl_oauth")) and ("--min-expiry" not in pos or "1m" not in pos):
+            sys.stderr.write("Error: Failed to resolve credential\n")
+            sys.exit(1)
+        if os.path.exists(os.path.join(agent_dir, "reject_min_expiry_flag")) and "--min-expiry" in pos:
+            sys.stderr.write("Unknown option --min-expiry for \"auth print-bearer-token\".\n")
+            sys.exit(1)
     if not ready:
         sys.stderr.write("credentials not configured\n")
         sys.exit(1)
@@ -178,6 +184,15 @@ if "--mode" in args and "rpc" in args:
         ctype = cmd.get("type", "")
         if ctype == "get_state":
             emit({"type": "response", "id": cid, "command": "get_state", "success": True, "data": {"model": model, "thinkingLevel": thinking}})
+        elif ctype == "set_auto_retry":
+            if agent_dir:
+                try:
+                    os.makedirs(agent_dir, exist_ok=True)
+                    with open(os.path.join(agent_dir, "auto_retry_setting.txt"), "w") as f:
+                        f.write("true" if cmd.get("enabled") else "false")
+                except Exception:
+                    pass
+            emit({"type": "response", "id": cid, "command": "set_auto_retry", "success": True})
         elif ctype == "new_session":
             emit({"type": "response", "id": cid, "command": "new_session", "success": True})
         elif ctype == "set_model":
@@ -260,10 +275,69 @@ if "--mode" in args and "rpc" in args:
             if agent_dir and os.path.exists(os.path.join(agent_dir, "crash_mid_turn")):
                 sys.exit(2)
 
+            if "TRIGGER_SLOW_FIRST_TOKEN" in msg:
+                time.sleep(0.22)
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "deep-thought"}})
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "SLOW_OK"}})
+                emit({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "stop",
+                    "usage": {"input": 40, "output": 10, "cacheRead": 20, "cacheWrite": 0, "reasoning": 5, "totalTokens": 75},
+                    "content": [{"type": "thinking", "thinking": "deep-thought"}, {"type": "text", "text": "SLOW_OK"}]
+                }})
+                emit({"type": "agent_settled", "aborted": False})
+                continue
+
+            if "TRIGGER_SLOW_PRE_START_ERROR" in msg:
+                time.sleep(0.18)
+                emit({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "error",
+                    "errorMessage": "503 slow upstream demand spike",
+                    "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 0},
+                    "content": []
+                }})
+                emit({"type": "agent_settled", "aborted": False})
+                continue
+
+            if "TRIGGER_HANG_AFTER_ABORT" in msg:
+                # Return to stdin loop without emitting agent_settled so the abort command
+                # succeeds immediately while the turn never settles (exercises watchdog).
+                continue
+
+            if "TRIGGER_SLOW_CANCEL" in msg:
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
+                time.sleep(2.0)
+                emit({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "aborted",
+                    "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 0},
+                    "content": []
+                }})
+                emit({"type": "agent_settled", "aborted": True})
+                continue
+
+            if "TRIGGER_MIDSTREAM_SPLICE" in msg:
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}})
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "PART1"}})
+                emit({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "error",
+                    "errorMessage": "503 midstream upstream reset",
+                    "usage": {"input": 50, "output": 5, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 55},
+                    "content": [{"type": "text", "text": "PART1"}]
+                }})
+                emit({"type": "auto_retry_start", "attempt": 1, "maxAttempts": 3, "delayMs": 2000, "errorMessage": "503 midstream upstream reset"})
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "SPLICED_BAD"}})
+                emit({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "stop",
+                    "usage": {"input": 50, "output": 10, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 60},
+                    "content": [{"type": "text", "text": "SPLICED_BAD"}]
+                }})
+                emit({"type": "agent_settled", "aborted": False})
+                continue
+
             if "TRIGGER_TOOL" in msg and len(tools) > 0:
                 tname = tools[0]["name"]
                 tcid = "call_fake_park_1"
                 tcargs = {"key": "alpha"}
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
                 emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "need tool"}})
                 emit({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_start", "contentIndex": 1, "id": tcid, "toolName": tname}})
                 emit({"type": "message_update", "assistantMessageEvent": {"type": "toolcall_delta", "contentIndex": 1, "delta": json.dumps(tcargs)}})
@@ -276,10 +350,20 @@ if "--mode" in args and "rpc" in args:
                 if "TRIGGER_TOOL_DELAYED_PARK" in msg:
                     time.sleep(0.15)
                 parked_res = post_bridge("/tool-park", {"toolCallId": tcid, "toolName": tname, "args": tcargs})
+                if agent_dir and os.path.exists(os.path.join(agent_dir, "fail_parked_429")):
+                    emit({"type": "message_end", "message": {
+                        "role": "assistant", "stopReason": "error",
+                        "errorMessage": "429 You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key or wait for it to reset.",
+                        "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "reasoning": 0, "totalTokens": 0},
+                        "content": []
+                    }})
+                    emit({"type": "agent_settled", "aborted": False})
+                    continue
                 res_txt = parked_res.get("text", "")
                 if not res_txt and parked_res.get("content"):
                     res_txt = " ".join(c.get("text", "") for c in parked_res["content"] if c.get("type") == "text")
                 final_txt = "RESUMED:" + res_txt
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 0}})
                 emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": final_txt}})
                 emit({"type": "message_end", "message": {
                     "role": "assistant", "stopReason": "stop",
@@ -290,7 +374,9 @@ if "--mode" in args and "rpc" in args:
                 continue
 
             reply = f"ECHO|m={model}|th={thinking}|sys={sys_p}|msg={msg}|inj={len(inject)}|imgs={len(imgs)}|tools={len(tools)}|rst={1 if cfg.get('resetSession') else 0}"
+            emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
             emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_delta", "contentIndex": 0, "delta": "step1"}})
+            emit({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 1}})
             emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": reply}})
             emit({"type": "message_end", "message": {
                 "role": "assistant", "stopReason": "stop",
@@ -3105,14 +3191,15 @@ func TestPiUltraV2810Overloaded503AndClientCancelHardening(t *testing.T) {
 		t.Fatalf("expected transient 503 overloaded_error to remain retryable")
 	}
 
-	// 3. Client disconnect (context.Canceled) during worker startup MUST NOT pollute acc.LastError or record fake 502 turn error.
+	// 3. Client disconnect (context.Canceled/DeadlineExceeded) during worker startup MUST NOT pollute acc.LastError
+	//    or record a fake 502 upstream error; instead it records a dedicated 499 client_canceled telemetry turn (P0-2).
 	if err := os.WriteFile(filepath.Join(cancelDir, "slow_startup"), []byte("1"), 0600); err != nil {
 		t.Fatalf("write slow_startup: %v", err)
 	}
 	if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "acc-cancel", Enabled: &tr}); err != nil {
 		t.Fatalf("enable acc-cancel: %v", err)
 	}
-	getTurnCount := func() int {
+	getRecentTurns := func() []PiUltraTurnRecord {
 		rec := httptest.NewRecorder()
 		dashHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18891/api/pi-ultra/dashboard", nil))
 		var d struct {
@@ -3121,9 +3208,9 @@ func TestPiUltraV2810Overloaded503AndClientCancelHardening(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil {
 			t.Fatalf("decode dash: %v", err)
 		}
-		return len(d.RecentTurns)
+		return d.RecentTurns
 	}
-	turnsBefore := getTurnCount()
+	turnsBefore := len(getRecentTurns())
 	ctxCancel, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	rec3 := httptest.NewRecorder()
@@ -3140,8 +3227,9 @@ func TestPiUltraV2810Overloaded503AndClientCancelHardening(t *testing.T) {
 	if cancelErr != "" {
 		t.Fatalf("client cancel during startup polluted acc.LastError: %q", cancelErr)
 	}
-	if turnsAfter := getTurnCount(); turnsAfter != turnsBefore {
-		t.Fatalf("client cancel during startup recorded fake error turn: before=%d after=%d", turnsBefore, turnsAfter)
+	turnsAfter := getRecentTurns()
+	if len(turnsAfter) != turnsBefore+1 || turnsAfter[0].HTTPStatus != 499 || turnsAfter[0].StopReason != "client_canceled" {
+		t.Fatalf("expected dedicated 499 client_canceled telemetry record (not fake 502): before=%d after=%d latest=%+v", turnsBefore, len(turnsAfter), turnsAfter)
 	}
 
 	// 4. Abrupt worker crash before any stream output on streaming /v1/messages MUST return HTTP 502 JSON error (never empty 200).
@@ -3518,8 +3606,11 @@ func TestPiUltraV282OfficialPricingReloadSwapIsolationAndCooldownSnapshot(t *tes
 
 func TestPiInteractionContinuationConfigToggle(t *testing.T) {
 	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "")
-	if snap := gwcfg.LoadFromEnv(); !snap.PiInteractionContinuation {
-		t.Fatalf("expected PiInteractionContinuation default true, got false")
+	t.Setenv("AGY_PI_MAX_WORKERS", "")
+	if snap := gwcfg.LoadFromEnv(); snap.PiInteractionContinuation {
+		t.Fatalf("expected PiInteractionContinuation default false, got true")
+	} else if snap.PiMaxWorkers != 24 {
+		t.Fatalf("expected PiMaxWorkers default 24, got %d", snap.PiMaxWorkers)
 	}
 	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "0")
 	if snap := gwcfg.LoadFromEnv(); snap.PiInteractionContinuation {
@@ -3532,6 +3623,10 @@ func TestPiInteractionContinuationConfigToggle(t *testing.T) {
 	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "true")
 	if snap := gwcfg.LoadFromEnv(); !snap.PiInteractionContinuation {
 		t.Fatalf("expected PiInteractionContinuation=true when env=true, got false")
+	}
+	t.Setenv("AGY_PI_INTERACTION_CONTINUATION", "1")
+	if snap := gwcfg.LoadFromEnv(); !snap.PiInteractionContinuation {
+		t.Fatalf("expected PiInteractionContinuation=true when env=1, got false")
 	}
 }
 
@@ -3551,8 +3646,9 @@ func TestPiUltraAutoIdentityOAuthSwapQuotaAndCheck(t *testing.T) {
 		!shouldAutoFillPiAccountLabel("Ultra #3", "ultra-3", "") ||
 		!shouldAutoFillPiAccountLabel("本机默认 Pi (~/.pi/agent)", "default", "") ||
 		!shouldAutoFillPiAccountLabel("alice@example.com", "ultra-2", "alice@example.com") ||
+		!shouldAutoFillPiAccountLabel("stale-prev@example.com", "ultra-2", "") ||
 		!shouldAutoFillPiAccountLabel("alice", "ultra-2", "alice@example.com") {
-		t.Fatal("expected generic/default/swapped labels to be eligible for auto-fill")
+		t.Fatal("expected generic/default/email/swapped labels to be eligible for auto-fill")
 	}
 	if shouldAutoFillPiAccountLabel("主力号A", "ultra-2", "alice@example.com") {
 		t.Fatal("explicit custom label must NOT be overwritten by auto-fill")
@@ -3734,12 +3830,12 @@ func TestPiUltraAutoIdentityOAuthSwapQuotaAndCheck(t *testing.T) {
 		t.Fatalf("expected in-place swap to update email+label to bob, got %+v", accBob)
 	}
 
-	// 4. In-place OAuth swap during transient UserInfo 500 MUST still succeed and clear stale bob@example.com!
+	// 4. In-place OAuth swap during transient UserInfo 500 MUST still succeed and clear stale bob@example.com (email AND label)!
 	userInfoMode.Store(2) // HTTP 500
 	resOutage := runOAuth("ultra-2")
 	accOutage := findAccountInSnap(resOutage["snapshot"].(map[string]any), "ultra-2")
-	if accOutage["email"] != "" || accOutage["accountName"] != "" {
-		t.Fatalf("expected stale email cleared on swap when UserInfo fails, got %+v", accOutage)
+	if accOutage["email"] != "" || accOutage["accountName"] != "" || accOutage["label"] != "ultra-2" {
+		t.Fatalf("expected stale email+label cleared on swap when UserInfo fails, got %+v", accOutage)
 	}
 	if accOutage["lastError"] != "" {
 		t.Fatalf("UserInfo outage must not pollute lastError, got %q", accOutage["lastError"])
@@ -3754,6 +3850,10 @@ func TestPiUltraAutoIdentityOAuthSwapQuotaAndCheck(t *testing.T) {
 	}
 	if gotEmail, gotName := mgr.GetAccountIdentity("ultra-2"); gotEmail != "carol@example.com" || gotName != "Carol Wu" {
 		t.Fatalf("expected quota refresh to backfill carol identity, got email=%q name=%q", gotEmail, gotName)
+	}
+	accCarol := findAccountInSnap(mgr.StatusSnapshot(), "ultra-2")
+	if accCarol["label"] != "carol@example.com" {
+		t.Fatalf("expected quota backfill after outage to sync label to carol@example.com, got %+v", accCarol)
 	}
 	hitsAfterBackfill := userInfoHits.Load()
 	if hitsAfterBackfill != hitsBeforeQuota+1 {
@@ -3794,7 +3894,30 @@ func TestPiUltraAutoIdentityOAuthSwapQuotaAndCheck(t *testing.T) {
 	if accCust["label"] != "主力号A" || accCust["email"] != "custom@example.com" {
 		t.Fatalf("expected custom label preserved alongside detected email, got %+v", accCust)
 	}
-	// Removing credentials sets not_ready and clears cached email.
+	// 6b. Partial JSON edit omitting "label" MUST preserve custom label "主力号A".
+	recPartial := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts", map[string]any{
+		"id":   "ultra-custom",
+		"role": "standby",
+	})
+	if recPartial.Code != http.StatusOK {
+		t.Fatalf("partial edit ultra-custom failed: %d %s", recPartial.Code, recPartial.Body.String())
+	}
+	if got := findAccountInSnap(mgr.StatusSnapshot(), "ultra-custom"); got["label"] != "主力号A" || got["role"] != "standby" {
+		t.Fatalf("partial edit without label must preserve custom label, got %+v", got)
+	}
+	// 6c. Explicitly clearing "label": "" MUST revert custom nickname back to detected email.
+	recClear := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts", map[string]any{
+		"id":    "ultra-custom",
+		"label": "",
+	})
+	if recClear.Code != http.StatusOK {
+		t.Fatalf("clear label ultra-custom failed: %d %s", recClear.Code, recClear.Body.String())
+	}
+	if got := findAccountInSnap(mgr.StatusSnapshot(), "ultra-custom"); got["label"] != "custom@example.com" {
+		t.Fatalf("expected clearing label on logged-in account to revert to email, got %+v", got)
+	}
+	// 6d. Re-set custom nickname, remove creds (not_ready clears email), then clearLabel -> reverts to account ID.
+	_ = postDashJSON(t, dashHandler, "/api/pi-ultra/accounts", map[string]any{"id": "ultra-custom", "label": "临时别名"})
 	_ = os.Remove(filepath.Join(custDir, "auth.ready"))
 	recChkNotReady := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts/ultra-custom/check", map[string]any{})
 	if recChkNotReady.Code != http.StatusOK {
@@ -3802,6 +3925,17 @@ func TestPiUltraAutoIdentityOAuthSwapQuotaAndCheck(t *testing.T) {
 	}
 	if gotEmail, _ := mgr.GetAccountIdentity("ultra-custom"); gotEmail != "" {
 		t.Fatalf("expected not_ready check to clear stale email, got %q", gotEmail)
+	}
+	recClearNoEmail := postDashJSON(t, dashHandler, "/api/pi-ultra/accounts", map[string]any{
+		"id":         "ultra-custom",
+		"label":      "",
+		"clearLabel": true,
+	})
+	if recClearNoEmail.Code != http.StatusOK {
+		t.Fatalf("clear label without email failed: %d %s", recClearNoEmail.Code, recClearNoEmail.Body.String())
+	}
+	if got := findAccountInSnap(mgr.StatusSnapshot(), "ultra-custom"); got["label"] != "ultra-custom" {
+		t.Fatalf("expected clearing label without detected email to revert to id, got %+v", got)
 	}
 
 	// 7. Redirect refusal: 302 on UserInfo MUST NOT follow redirect or leak bearer token.
@@ -3813,5 +3947,1340 @@ func TestPiUltraAutoIdentityOAuthSwapQuotaAndCheck(t *testing.T) {
 	}
 	if redirectHit.Load() {
 		t.Fatal("SECURITY VIOLATION: UserInfo client followed HTTP 302 redirect!")
+	}
+
+	// 8. Disk reload self-heal: stale email label != detected email auto-heals on loadAccountsLocked,
+	// while explicit non-email custom nicknames stay preserved.
+	mgr.mu.Lock()
+	mgr.accounts["ultra-2"].Label = "stale-old@example.com"
+	mgr.accounts["ultra-2"].Email = "fresh-new@example.com"
+	mgr.accounts["ultra-custom"].Label = "保留昵称"
+	mgr.accounts["ultra-custom"].Email = "custom2@example.com"
+	if err := mgr.saveAccountsLocked(); err != nil {
+		mgr.mu.Unlock()
+		t.Fatalf("saveAccountsLocked failed: %v", err)
+	}
+	mgr.loadAccountsLocked()
+	gotHealed := mgr.accounts["ultra-2"].Label
+	gotPreserved := mgr.accounts["ultra-custom"].Label
+	mgr.mu.Unlock()
+	if gotHealed != "fresh-new@example.com" {
+		t.Fatalf("expected loadAccountsLocked to self-heal stale email label, got %q", gotHealed)
+	}
+	if gotPreserved != "保留昵称" {
+		t.Fatalf("expected loadAccountsLocked to preserve custom non-email label, got %q", gotPreserved)
+	}
+}
+
+func TestPiUltraParkedResume429FailoverAndExhaustionHardening(t *testing.T) {
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	gwHandler := gs.GatewayOnlyHandler()
+
+	// Disable implicit default and create two isolated accounts: acc-a (will hit monthly 429 on parked_resume) and acc-b (healthy).
+	falseVal := false
+	trueVal := true
+	if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "default", Enabled: &falseVal}); err != nil {
+		t.Fatalf("disable default: %v", err)
+	}
+	for _, id := range []string{"acc-a", "acc-b"} {
+		if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: id, Label: id, Enabled: &trueVal}); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+		dir := filepath.Join(mgr.accountsDir, id)
+		_ = os.MkdirAll(dir, 0700)
+		_ = os.WriteFile(filepath.Join(dir, "auth.ready"), []byte("ok\n"), 0600)
+		if _, err := mgr.CheckAccountAuth(id); err != nil {
+			t.Fatalf("check auth %s: %v", id, err)
+		}
+	}
+
+	// Seed acc-a with higher remaining quota (90%) and a future ResetTime (10 days out) so quota-balanced picks acc-a first.
+	futureReset := time.Now().Add(10 * 24 * time.Hour).UTC().Truncate(time.Second)
+	rem90, rem50 := 90.0, 50.0
+	mgr.mu.Lock()
+	mgr.accounts["acc-a"].LastQuota = &PiUltraQuotaSnapshot{
+		Status:              PiQuotaStateKnown,
+		RemainingPercentage: &rem90,
+		ResetTime:           futureReset.Format(time.RFC3339),
+		FetchedAt:           time.Now().Unix(),
+		CheckedAt:           time.Now().Unix(),
+	}
+	mgr.accounts["acc-b"].LastQuota = &PiUltraQuotaSnapshot{
+		Status:              PiQuotaStateKnown,
+		RemainingPercentage: &rem50,
+		ResetTime:           futureReset.Format(time.RFC3339),
+		FetchedAt:           time.Now().Unix(),
+		CheckedAt:           time.Now().Unix(),
+	}
+	mgr.mu.Unlock()
+	strat := PiRouteStrategyQuotaBalanced
+	if _, err := mgr.UpdateRoutingConfig(PiUltraRoutingUpdateInput{Strategy: &strat}); err != nil {
+		t.Fatalf("set quota-balanced: %v", err)
+	}
+
+	tools := []map[string]any{{
+		"name":        "lookup_code",
+		"description": "Lookup",
+		"input_schema": map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"key": map[string]any{"type": "string"}},
+		},
+	}}
+	// Turn 1: parks tool call on acc-a.
+	raw1, _ := json.Marshal(map[string]any{
+		"model":    "pi-ultra/gemini-4-neon",
+		"stream":   true,
+		"tools":    tools,
+		"messages": []map[string]any{{"role": "user", "content": "TRIGGER_TOOL please"}},
+	})
+	rec1 := httptest.NewRecorder()
+	req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw1))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("X-Session-Id", "sess-parked-429")
+	gwHandler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || rec1.Header().Get("X-Agy-Pi-Account") != "acc-a" {
+		t.Fatalf("expected turn1 200 on acc-a, got code=%d acc=%q body=%s", rec1.Code, rec1.Header().Get("X-Agy-Pi-Account"), rec1.Body.String())
+	}
+
+	// Arm acc-a to return Google's monthly allowance 429 (without "resets in" text) on parked_resume!
+	_ = os.WriteFile(filepath.Join(mgr.accountsDir, "acc-a", "fail_parked_429"), []byte("1\n"), 0600)
+
+	// Turn 2: submits tool_result; parked_resume hits 429 pre-stream on acc-a and MUST transparently failover to acc-b via inject_history!
+	raw2, _ := json.Marshal(map[string]any{
+		"model":  "pi-ultra/gemini-4-neon",
+		"stream": true,
+		"tools":  tools,
+		"messages": []map[string]any{
+			{"role": "user", "content": "TRIGGER_TOOL please"},
+			{"role": "assistant", "content": []map[string]any{
+				{"type": "tool_use", "id": "call_fake_park_1", "name": "lookup_code", "input": map[string]any{"key": "alpha"}},
+			}},
+			{"role": "user", "content": []map[string]any{
+				{"type": "tool_result", "tool_use_id": "call_fake_park_1", "content": "VAL42"},
+			}},
+		},
+	})
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw2))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("X-Session-Id", "sess-parked-429")
+	gwHandler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected parked_resume 429 to failover seamlessly to HTTP 200 on acc-b, got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if gotAcc := rec2.Header().Get("X-Agy-Pi-Account"); gotAcc != "acc-b" {
+		t.Fatalf("expected failover to acc-b, got X-Agy-Pi-Account=%q", gotAcc)
+	}
+	if !strings.Contains(rec2.Body.String(), "inj=3") {
+		t.Fatalf("expected failover fallback to inject full history (inj=3), got body=%s", rec2.Body.String())
+	}
+
+	// Verify acc-a exhaustion hardening: CooldownUntil == futureReset (not 6h), IsAccountResumable==false, sticky cleared, workers stopped!
+	mgr.mu.RLock()
+	accA := mgr.accounts["acc-a"]
+	cdUntil := accA.CooldownUntil
+	cdReason := accA.CooldownReason
+	mgr.mu.RUnlock()
+	if cdReason != "monthly_allowance_reached" {
+		t.Fatalf("expected acc-a cooldownReason=monthly_allowance_reached, got %q", cdReason)
+	}
+	if cdUntil != futureReset.Unix() {
+		t.Fatalf("expected acc-a CooldownUntil=%d (LastQuota.ResetTime), got %d", futureReset.Unix(), cdUntil)
+	}
+	if mgr.IsAccountResumable("acc-a") {
+		t.Fatal("expected IsAccountResumable(acc-a) == false while exhausted/cooling")
+	}
+	// Verify sticky/eligibility also blocks a 0%-exhausted account even if CooldownUntil is manually expired.
+	mgr.mu.Lock()
+	mgr.accounts["acc-a"].CooldownUntil = 0
+	mgr.mu.Unlock()
+	if mgr.IsAccountResumable("acc-a") {
+		t.Fatal("expected IsAccountResumable(acc-a) == false when piQuotaIsExhausted is true")
+	}
+
+	// Verify P1 #3: stale past ResetTime is discarded (not copied to break piQuotaIsExhausted),
+	// and imminent <10m ResetTime is honored instead of inflating to 6h lockout.
+	pastReset := time.Now().Add(-30 * time.Minute).UTC().Format(time.RFC3339)
+	mgr.mu.Lock()
+	mgr.accounts["acc-a"].LastQuota = &PiUltraQuotaSnapshot{
+		Status:              PiQuotaStateKnown,
+		RemainingPercentage: &rem90,
+		ResetTime:           pastReset,
+	}
+	mgr.mu.Unlock()
+	mgr.RecordFailure("acc-a", "", "429 You've reached your monthly Google AI Ultra allowance in third-party apps.")
+	mgr.mu.RLock()
+	if mgr.accounts["acc-a"].LastQuota.ResetTime != "" {
+		t.Fatalf("expected stale past ResetTime to be cleared, got %q", mgr.accounts["acc-a"].LastQuota.ResetTime)
+	}
+	if !piQuotaIsExhausted(mgr.accounts["acc-a"].LastQuota, time.Now()) {
+		t.Fatal("expected piQuotaIsExhausted==true after discarding stale past ResetTime")
+	}
+	mgr.mu.RUnlock()
+
+	imminentReset := time.Now().Add(4 * time.Minute).UTC().Truncate(time.Second)
+	mgr.mu.Lock()
+	mgr.accounts["acc-a"].LastQuota = &PiUltraQuotaSnapshot{
+		Status:              PiQuotaStateKnown,
+		RemainingPercentage: &rem90,
+		ResetTime:           imminentReset.Format(time.RFC3339Nano),
+	}
+	mgr.mu.Unlock()
+	mgr.RecordFailure("acc-a", "", "429 You've reached your monthly Google AI Ultra allowance in third-party apps.")
+	mgr.mu.RLock()
+	if gotUntil := mgr.accounts["acc-a"].CooldownUntil; gotUntil != imminentReset.Unix() {
+		t.Fatalf("expected imminent 4m ResetTime honored (%d), got %d", imminentReset.Unix(), gotUntil)
+	}
+	mgr.mu.RUnlock()
+}
+
+func TestPiUltraClientCanceledTelemetry499(t *testing.T) {
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	gwHandler := gs.GatewayOnlyHandler()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	raw, _ := json.Marshal(map[string]any{
+		"model":    "pi-ultra/gemini-4-neon",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "TRIGGER_SLOW_CANCEL"}},
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Session-Id", "sess-cancel-499")
+
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		cancel()
+	}()
+	gwHandler.ServeHTTP(rec, req)
+
+	payload := mgr.BuildDashboardPayload(false)
+	recent, _ := payload["recentTurns"].([]PiUltraTurnRecord)
+	var found *PiUltraTurnRecord
+	for i := range recent {
+		if recent[i].SessionKey == "sess-cancel-499" {
+			found = &recent[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected client_canceled telemetry record for sess-cancel-499, got recentTurns=%+v", recent)
+	}
+	if found.HTTPStatus != 499 || found.StopReason != "client_canceled" || !found.IsError {
+		t.Fatalf("expected HTTPStatus=499 StopReason=client_canceled IsError=true, got %+v", found)
+	}
+	if found.TTFTMs != 0 || found.DurationMs <= 0 {
+		t.Fatalf("expected pre-first-token cancel TTFTMs=0 DurationMs>0, got ttft=%d dur=%d", found.TTFTMs, found.DurationMs)
+	}
+}
+
+func TestPiUltraUnconditionalAutoRetryDisableAndSpliceBlock(t *testing.T) {
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	gwHandler := gs.GatewayOnlyHandler()
+
+	// Create a single isolated account to verify set_auto_retry=false is sent UNCONDITIONALLY (even with 1 account).
+	falseVal := false
+	trueVal := true
+	_, _ = mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "default", Enabled: &falseVal})
+	_, _ = mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "solo", Label: "solo", Enabled: &trueVal})
+	soloDir := filepath.Join(mgr.accountsDir, "solo")
+	_ = os.MkdirAll(soloDir, 0700)
+	_ = os.WriteFile(filepath.Join(soloDir, "auth.ready"), []byte("ok\n"), 0600)
+	_, _ = mgr.CheckAccountAuth("solo")
+
+	raw, _ := json.Marshal(map[string]any{
+		"model":    "pi-ultra/gemini-4-neon",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "TRIGGER_MIDSTREAM_SPLICE"}},
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	gwHandler.ServeHTTP(rec, req)
+
+	// 1. Verify spawnWorker unconditionally sent set_auto_retry=false on startup handshake.
+	settingBytes, err := os.ReadFile(filepath.Join(soloDir, "auto_retry_setting.txt"))
+	if err != nil || strings.TrimSpace(string(settingBytes)) != "false" {
+		t.Fatalf("expected unconditional set_auto_retry=false on worker startup, got err=%v content=%q", err, string(settingBytes))
+	}
+	// 2. Verify mid-stream error terminates turn immediately and blocks SPLICED_BAD retry output.
+	body := rec.Body.String()
+	if !strings.Contains(body, "PART1") {
+		t.Fatalf("expected partial output PART1 before error, got body=%s", body)
+	}
+	if strings.Contains(body, "SPLICED_BAD") {
+		t.Fatalf("SECURITY/DATA CORRUPTION: retry stream SPLICED_BAD leaked into active SSE response: %s", body)
+	}
+	if !strings.Contains(body, "event: error") {
+		t.Fatalf("expected SSE error event after mid-stream failure, got body=%s", body)
+	}
+}
+
+func TestPiUltraHistoryAnchorWarmReuseWithThinking(t *testing.T) {
+	gs, _, _ := setupIsolatedPiUltraTestEnv(t)
+	gwHandler := gs.GatewayOnlyHandler()
+
+	doAnthropic := func(msgs []map[string]any) (string, string) {
+		raw, _ := json.Marshal(map[string]any{
+			"model":    "pi-ultra/gemini-4-neon",
+			"stream":   false,
+			"system":   "SYS_PI",
+			"messages": msgs,
+		})
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Session-Id", "sess-pi-thinking-anchor")
+		gwHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("anthropic status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Content []struct {
+				Type     string `json:"type"`
+				Text     string `json:"text"`
+				Thinking string `json:"thinking"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode anthropic resp: %v", err)
+		}
+		var th, txt string
+		for _, blk := range resp.Content {
+			if blk.Type == "thinking" {
+				th += blk.Thinking
+			} else if blk.Type == "text" {
+				txt += blk.Text
+			}
+		}
+		return th, txt
+	}
+
+	th1, txt1 := doAnthropic([]map[string]any{
+		{"role": "user", "content": "turn1"},
+	})
+	if th1 != "step1" || !strings.Contains(txt1, "msg=turn1|inj=0") {
+		t.Fatalf("unexpected turn1 th=%q txt=%q", th1, txt1)
+	}
+
+	// Simulate @earendil-works/pi-ai Anthropic client converting unsigned thinking block into a leading text block!
+	_, txt2 := doAnthropic([]map[string]any{
+		{"role": "user", "content": "turn1"},
+		{"role": "assistant", "content": []map[string]any{
+			{"type": "text", "text": th1},
+			{"type": "text", "text": txt1},
+		}},
+		{"role": "user", "content": "turn2"},
+	})
+	if !strings.Contains(txt2, "msg=turn2|inj=0") || !strings.Contains(txt2, "|rst=0") {
+		t.Fatalf("expected warm_reuse (inj=0, rst=0) when client echoes unsigned thinking as text block, got: %s", txt2)
+	}
+
+	// Turn 3 with same opening user turn (same ConvRootHash -> reuses same worker) but edited assistant history
+	// MUST detect divergence and trigger new_session (rst=1) + inject_history (inj=3).
+	_, txt3 := doAnthropic([]map[string]any{
+		{"role": "user", "content": "turn1"},
+		{"role": "assistant", "content": []map[string]any{{"type": "text", "text": "EDITED_ASSISTANT_REPLY"}}},
+		{"role": "user", "content": "turn3"},
+	})
+	if !strings.Contains(txt3, "msg=turn3|inj=3") || !strings.Contains(txt3, "|rst=1") {
+		t.Fatalf("expected divergence reset (inj=3, rst=1) on edited history, got: %s", txt3)
+	}
+}
+
+func TestPiUltraDecodeTpsAndTimingBreakdown(t *testing.T) {
+	// 1. With firstStepStartMs present: ALL outputTokens (including reasoningTokens) belong to [firstStepStartMs, durMs].
+	// 600 tokens generated across [2000ms, 9000ms] (7s) => 85.7 tok/s (not inflated 600 / 3s = 200 tok/s).
+	if got := computePiDecodeTps(600, 400, 9000, 6000, 2000); got != 85.7 {
+		t.Fatalf("expected firstStepStartMs decodeTps=85.7, got %.1f", got)
+	}
+	// 2. Legacy record without firstStepStartMs: reasoningTokens generated before TTFTMs MUST NOT inflate decodeTps.
+	// outTok=450, reasonTok=350 (visible=100), durMs=5700, ttftMs=4400 (tail=1300ms) => 100 / 1.3s = 76.9 tok/s (not 346.2).
+	if got := computePiDecodeTps(450, 350, 5700, 4400, 0); got != 76.9 {
+		t.Fatalf("expected legacy visible decodeTps=76.9, got %.1f", got)
+	}
+	// 3. No reasoningTokens: outTok / (durMs - ttftMs).
+	if got := computePiDecodeTps(200, 0, 5000, 3000, 0); got != 100.0 {
+		t.Fatalf("expected non-thinking decodeTps=100.0, got %.1f", got)
+	}
+	// 3b. P2 #4: aggregatePiWindow MUST exclude <350ms post-prefill micro-turns instead of dragging down avgDecodeTps with durMs fallback.
+	agg := aggregatePiWindow([]PiUltraTurnRecord{
+		{TsMs: time.Now().UnixMilli(), AccountID: "a1", ModelID: "pi-ultra/gemini-4-neon", UpstreamModel: "gemini-4-neon", OutputTokens: 600, ReasoningTokens: 400, FirstStepStartMs: 2000, TTFTMs: 6000, DurationMs: 9000},
+		{TsMs: time.Now().UnixMilli(), AccountID: "a1", ModelID: "pi-ultra/gemini-4-neon", UpstreamModel: "gemini-4-neon", OutputTokens: 30, ReasoningTokens: 0, FirstStepStartMs: 4000, TTFTMs: 4100, DurationMs: 4200},
+	}, "", 0, 0)
+	if got := agg["avgDecodeTps"].(float64); got != 85.7 {
+		t.Fatalf("expected aggregatePiWindow avgDecodeTps=85.7 (micro-turn excluded), got %.1f", got)
+	}
+	// 4. Verify live turn populates SpawnMs (>=0) and FirstStepStartMs (>0 or <=TTFTMs) in telemetry.
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	gwHandler := gs.GatewayOnlyHandler()
+	raw, _ := json.Marshal(map[string]any{
+		"model":    "pi-ultra/gemini-4-neon",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "timing-check"}},
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Session-Id", "sess-timing-1")
+	gwHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("timing-check failed: %d %s", rec.Code, rec.Body.String())
+	}
+	payload := mgr.BuildDashboardPayload(false)
+	recent, _ := payload["recentTurns"].([]PiUltraTurnRecord)
+	if len(recent) == 0 || recent[0].SessionKey != "sess-timing-1" {
+		t.Fatalf("missing recent turn for sess-timing-1: %+v", recent)
+	}
+	if recent[0].SpawnMs <= 0 {
+		t.Fatalf("expected cold worker SpawnMs > 0, got %d", recent[0].SpawnMs)
+	}
+	if recent[0].FirstStepStartMs > recent[0].TTFTMs {
+		t.Fatalf("expected FirstStepStartMs (%d) <= TTFTMs (%d)", recent[0].FirstStepStartMs, recent[0].TTFTMs)
+	}
+}
+
+func TestPiUltraBearerTokenMinExpiryAndLegacyFallback(t *testing.T) {
+	_, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	tr := true
+	for _, id := range []string{"short-ttl", "legacy-cli"} {
+		if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: id, Label: id, Enabled: &tr}); err != nil {
+			t.Fatalf("create %s: %v", id, err)
+		}
+		dir := filepath.Join(mgr.accountsDir, id)
+		_ = os.MkdirAll(dir, 0700)
+		_ = os.WriteFile(filepath.Join(dir, "auth.ready"), []byte("ok\n"), 0600)
+	}
+	_ = os.WriteFile(filepath.Join(mgr.accountsDir, "short-ttl", "short_ttl_oauth"), []byte("1\n"), 0600)
+	_ = os.WriteFile(filepath.Join(mgr.accountsDir, "legacy-cli", "reject_min_expiry_flag"), []byte("1\n"), 0600)
+
+	mgr.mu.RLock()
+	piBin := mgr.piBinPath
+	shortAcc := clonePiAccount(mgr.accounts["short-ttl"])
+	legacyAcc := clonePiAccount(mgr.accounts["legacy-cli"])
+	mgr.mu.RUnlock()
+
+	// 1. Short-TTL OAuth account succeeds because obtainPiBearerToken passes --min-expiry 1m.
+	if tok, err := mgr.obtainPiBearerToken(t.Context(), piBin, shortAcc.AgentDir, &shortAcc, ""); err != nil || tok != "ya29.fake-secret-short-ttl" {
+		t.Fatalf("short-ttl account should succeed with --min-expiry 1m, got tok=%q err=%v", tok, err)
+	}
+	// 2. Older pi CLI rejecting --min-expiry automatically retries once without the flag.
+	if tok, err := mgr.obtainPiBearerToken(t.Context(), piBin, legacyAcc.AgentDir, &legacyAcc, ""); err != nil || tok != "ya29.fake-secret-legacy-cli" {
+		t.Fatalf("legacy CLI fallback without --min-expiry failed, got tok=%q err=%v", tok, err)
+	}
+}
+
+func TestPiUltraAnthropicTrailingSystemMessagesAndWarmReuse(t *testing.T) {
+	gs, _, _ := setupIsolatedPiUltraTestEnv(t)
+	_, _ = GlobalPiUltraManager.CheckAccountAuth("default")
+
+	postAnthro := func(hdrs map[string]string, payload map[string]any) (string, string) {
+		t.Helper()
+		b, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		gs.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/messages failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			StopReason string `json:"stop_reason"`
+			Content    []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode anthropic response: %v body=%s", err, rec.Body.String())
+		}
+		for _, c := range resp.Content {
+			if c.Type == "text" {
+				return c.Text, resp.StopReason
+			}
+		}
+		return "", resp.StopReason
+	}
+
+	dashHandler := gs.DashboardOnlyHandler()
+	getLatestTurn := func() PiUltraTurnRecord {
+		rec := httptest.NewRecorder()
+		dashHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18891/api/pi-ultra/dashboard", nil))
+		var d struct {
+			RecentTurns []PiUltraTurnRecord `json:"recentTurns"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &d); err != nil || len(d.RecentTurns) == 0 {
+			t.Fatalf("decode dash: %v len=%d", err, len(d.RecentTurns))
+		}
+		return d.RecentTurns[0]
+	}
+
+	// 1. Unit parse checks: Claude Code 2.1.347 trailing role:"system" (string & block array),
+	// leading role:"system", post-tool_result role:"system", and post-assistant role:"system".
+	sel, ok := ResolvePiUltraModel("pi-ultra/gemini-4-hydrogen")
+	if !ok {
+		t.Fatal("failed to resolve pi-ultra/gemini-4-hydrogen")
+	}
+	req1 := &piNormalizedRequest{Selection: sel}
+	parseAnthropicForPi(map[string]any{
+		"system": "Top system prompt",
+		"messages": []any{
+			map[string]any{"role": "system", "content": "Leading system preamble"},
+			map[string]any{"role": "user", "content": "What is my question?"},
+			map[string]any{"role": "system", "content": "# Environment\nos=linux"},
+			map[string]any{"role": "system", "content": []any{map[string]any{"type": "text", "text": "Hook additionalContext"}}},
+		},
+	}, req1)
+	if !strings.Contains(req1.SystemPrompt, "Top system prompt") || !strings.Contains(req1.SystemPrompt, "Leading system preamble") {
+		t.Fatalf("expected leading role:system folded into SystemPrompt, got %q", req1.SystemPrompt)
+	}
+	if len(req1.PiMessages) != 1 {
+		t.Fatalf("expected 1 folded user message in PiMessages, got %d: %+v", len(req1.PiMessages), req1.PiMessages)
+	}
+	wantLast1 := "What is my question?\n# Environment\nos=linux\nHook additionalContext"
+	if req1.LastUserText != wantLast1 {
+		t.Fatalf("expected LastUserText=%q, got %q", wantLast1, req1.LastUserText)
+	}
+
+	// 1b. Post-assistant trailing role:"system" flushes as a user turn so LastUserText is never empty.
+	reqPostAsst := &piNormalizedRequest{Selection: sel}
+	parseAnthropicForPi(map[string]any{
+		"messages": []any{
+			map[string]any{"role": "user", "content": "hello"},
+			map[string]any{"role": "assistant", "content": "hi"},
+			map[string]any{"role": "system", "content": "Follow-up hook notice"},
+		},
+	}, reqPostAsst)
+	if len(reqPostAsst.PiMessages) != 3 || reqPostAsst.LastUserText != "Follow-up hook notice" {
+		t.Fatalf("expected trailing post-assistant system flushed as user turn, got len=%d last=%q", len(reqPostAsst.PiMessages), reqPostAsst.LastUserText)
+	}
+
+	// 1c. OpenAI Chat & OpenAI Responses trailing system/developer/reasoning MUST NOT blank out LastUserText.
+	reqOai := &piNormalizedRequest{Selection: sel}
+	parseOpenAIChatForPi(map[string]any{
+		"messages": []any{
+			map[string]any{"role": "user", "content": "check api"},
+			map[string]any{"role": "system", "content": "trailing sys"},
+		},
+	}, reqOai)
+	if reqOai.LastUserText != "check api" {
+		t.Fatalf("expected OpenAI Chat LastUserText preserved before trailing system, got %q", reqOai.LastUserText)
+	}
+	reqResp := &piNormalizedRequest{Selection: sel}
+	parseOpenAIResponsesForPi(map[string]any{
+		"input": []any{
+			map[string]any{"role": "user", "content": "check responses"},
+			map[string]any{"role": "developer", "content": "trailing dev"},
+		},
+	}, reqResp)
+	if reqResp.LastUserText != "check responses" {
+		t.Fatalf("expected OpenAI Responses LastUserText preserved before trailing developer, got %q", reqResp.LastUserText)
+	}
+
+	// 2. End-to-end Claude Code 2.1.347 multi-turn flow:
+	// Turn 1: [user, system(# Environment)] -> model receives BOTH user prompt & # Environment!
+	hdrs := map[string]string{"X-Claude-Code-Session-Id": "cc-21347-trailing-sys"}
+	r1, stop1 := postAnthro(hdrs, map[string]any{
+		"model":      "pi-ultra/gemini-4-hydrogen",
+		"max_tokens": 2048,
+		"system":     "You are Claude Code.",
+		"messages": []map[string]any{
+			{"role": "user", "content": "USER_QUESTION_ALPHA"},
+			{"role": "system", "content": "# Environment\nCWD=/srv/app"},
+		},
+	})
+	if stop1 != "end_turn" || !strings.Contains(r1, "USER_QUESTION_ALPHA") || !strings.Contains(r1, "# Environment") {
+		t.Fatalf("Turn 1 lost user prompt or trailing system context: stop=%q reply=%s", stop1, r1)
+	}
+	w1 := getLatestTurn().WorkerID
+
+	// Turn 2: [user1, sys1, assistant1, user2, sys2(Hook)] -> MUST hit warm_reuse (inj=0, rst=0) on SAME worker
+	// AND deliver BOTH user2 & Hook additionalContext!
+	r2, stop2 := postAnthro(hdrs, map[string]any{
+		"model":      "pi-ultra/gemini-4-hydrogen",
+		"max_tokens": 2048,
+		"system":     "You are Claude Code.",
+		"messages": []map[string]any{
+			{"role": "user", "content": "USER_QUESTION_ALPHA"},
+			{"role": "system", "content": "# Environment\nCWD=/srv/app"},
+			{"role": "assistant", "content": r1},
+			{"role": "user", "content": "USER_FOLLOWUP_BETA"},
+			{"role": "system", "content": []map[string]any{{"type": "text", "text": "HOOK_ADDITIONAL_CONTEXT_99"}}},
+		},
+	})
+	if stop2 != "end_turn" || !strings.Contains(r2, "inj=0|") || !strings.Contains(r2, "|rst=0") {
+		t.Fatalf("Turn 2 expected warm_reuse (inj=0, rst=0) with folded trailing system, got stop=%q reply=%s", stop2, r2)
+	}
+	if !strings.Contains(r2, "USER_FOLLOWUP_BETA") || !strings.Contains(r2, "HOOK_ADDITIONAL_CONTEXT_99") {
+		t.Fatalf("Turn 2 lost user followup or Hook context: %s", r2)
+	}
+	if gotW := getLatestTurn().WorkerID; gotW != w1 {
+		t.Fatalf("Turn 2 lost warm worker: want %q got %q", w1, gotW)
+	}
+
+	// 3. End-to-end PostToolUse Hook: [..., assistant(tool_use), user(tool_result), system(PostToolUse hook)]
+	// MUST stay on parked_resume (same worker) AND deliver both tool output & PostToolUse hook context!
+	_, stopT1 := postAnthro(hdrs, map[string]any{
+		"model":      "pi-ultra/gemini-4-hydrogen",
+		"max_tokens": 2048,
+		"system":     "You are Claude Code.",
+		"tools":      []map[string]any{{"name": "read_file", "input_schema": map[string]any{"type": "object"}}},
+		"messages": []map[string]any{
+			{"role": "user", "content": "USER_QUESTION_ALPHA"},
+			{"role": "system", "content": "# Environment\nCWD=/srv/app"},
+			{"role": "assistant", "content": r1},
+			{"role": "user", "content": "USER_FOLLOWUP_BETA"},
+			{"role": "system", "content": []map[string]any{{"type": "text", "text": "HOOK_ADDITIONAL_CONTEXT_99"}}},
+			{"role": "assistant", "content": r2},
+			{"role": "user", "content": "TRIGGER_TOOL"},
+		},
+	})
+	if stopT1 != "tool_use" {
+		t.Fatalf("Turn 3 expected tool_use, got %q", stopT1)
+	}
+	rT2, stopT2 := postAnthro(hdrs, map[string]any{
+		"model":      "pi-ultra/gemini-4-hydrogen",
+		"max_tokens": 2048,
+		"system":     "You are Claude Code.",
+		"tools":      []map[string]any{{"name": "read_file", "input_schema": map[string]any{"type": "object"}}},
+		"messages": []map[string]any{
+			{"role": "user", "content": "USER_QUESTION_ALPHA"},
+			{"role": "system", "content": "# Environment\nCWD=/srv/app"},
+			{"role": "assistant", "content": r1},
+			{"role": "user", "content": "USER_FOLLOWUP_BETA"},
+			{"role": "system", "content": []map[string]any{{"type": "text", "text": "HOOK_ADDITIONAL_CONTEXT_99"}}},
+			{"role": "assistant", "content": r2},
+			{"role": "user", "content": "TRIGGER_TOOL"},
+			{"role": "assistant", "content": []map[string]any{{"type": "tool_use", "id": "call_fake_park_1", "name": "read_file", "input": map[string]any{"key": "alpha"}}}},
+			{"role": "user", "content": []map[string]any{{"type": "tool_result", "tool_use_id": "call_fake_park_1", "content": "TOOL_DATA_OK"}}},
+			{"role": "system", "content": "POST_TOOL_HOOK_NOTE"},
+		},
+	})
+	if stopT2 != "end_turn" || !strings.Contains(rT2, "RESUMED:") || !strings.Contains(rT2, "TOOL_DATA_OK") || !strings.Contains(rT2, "POST_TOOL_HOOK_NOTE") {
+		t.Fatalf("Turn 3b expected hot parked_resume with PostToolUse hook context, got stop=%q reply=%s", stopT2, rT2)
+	}
+	if gotW := getLatestTurn().WorkerID; gotW != w1 {
+		t.Fatalf("Turn 3b lost warm parked worker: want %q got %q", w1, gotW)
+	}
+}
+
+func TestPiUltraV293CacheAwareQuotaBalancedAndSwapReset(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := NewPiUltraManager()
+	mgr.mu.Lock()
+	mgr.initialized = true
+	mgr.piBinPath = "/bin/true"
+	mgr.accountsDir = tmp
+	mgr.accountsFile = filepath.Join(tmp, "accounts.json")
+	mgr.telemetry = newPiUltraTelemetryStore(filepath.Join(tmp, "telemetry.jsonl"))
+	strat := PiRouteStrategyQuotaBalanced
+	stickyOff := false
+	mgr.routing = (PiUltraRoutingConfig{
+		Strategy:      strat,
+		StickySession: &stickyOff,
+	}).Normalized()
+	now := time.Now()
+	nowUnix := now.Unix()
+	makeAcc := func(id, email string, rem float64) *PiUltraAccount {
+		r := rem
+		u := 100.0 - rem
+		return &PiUltraAccount{
+			ID:         id,
+			Label:      email,
+			Email:      email,
+			AgentDir:   filepath.Join(tmp, id),
+			Enabled:    true,
+			Role:       AccountRolePrimary,
+			SchedState: SchedStateActive,
+			AuthStatus: "ready",
+			LastQuota: &PiUltraQuotaSnapshot{
+				Status:              PiQuotaStateKnown,
+				RemainingPercentage: &r,
+				UsedPercentage:      &u,
+				FetchedAt:           nowUnix,
+				CheckedAt:           nowUnix,
+			},
+		}
+	}
+	mgr.accounts["low-cache"] = makeAcc("low-cache", "low@example.com", 80.8)
+	mgr.accounts["high-cache"] = makeAcc("high-cache", "high@example.com", 52.2)
+	mgr.accounts["fresh-probe"] = makeAcc("fresh-probe", "fresh@example.com", 48.0)
+	mgr.order = []string{"low-cache", "high-cache", "fresh-probe"}
+	mgr.mu.Unlock()
+
+	// Seed 12 warm turns for low-cache (~25% hit) and 12 warm turns for high-cache (~91% hit).
+	// Also add cold starts (TurnIndex=1 / cacheMiss=cold_start) with 0% hit on high-cache to prove cold starts are excluded.
+	for i := 0; i < 12; i++ {
+		tsMs := now.Add(-time.Duration(20-i) * time.Minute).UnixMilli()
+		mgr.telemetry.Append(PiUltraTurnRecord{
+			ID:              fmt.Sprintf("lc-%d", i),
+			TsMs:            tsMs,
+			AccountID:       "low-cache",
+			TurnIndex:       i + 2,
+			InputTokens:     75000,
+			CacheReadTokens: 25000,
+			OutputTokens:    500,
+		})
+		mgr.telemetry.Append(PiUltraTurnRecord{
+			ID:              fmt.Sprintf("hc-%d", i),
+			TsMs:            tsMs,
+			AccountID:       "high-cache",
+			TurnIndex:       i + 2,
+			InputTokens:     9000,
+			CacheReadTokens: 91000,
+			OutputTokens:    500,
+		})
+	}
+	for i := 0; i < 10; i++ {
+		mgr.telemetry.Append(PiUltraTurnRecord{
+			ID:              fmt.Sprintf("hc-cold-%d", i),
+			TsMs:            now.Add(-time.Duration(5) * time.Minute).UnixMilli(),
+			AccountID:       "high-cache",
+			TurnIndex:       1,
+			CacheMiss:       "cold_start",
+			InputTokens:     100000,
+			CacheReadTokens: 0,
+			OutputTokens:    500,
+		})
+	}
+	// Seed only 3 warm turns on fresh-probe (< piCacheEffMinSamples=8) so it remains neutral (eff=1.0).
+	for i := 0; i < 3; i++ {
+		mgr.telemetry.Append(PiUltraTurnRecord{
+			ID:              fmt.Sprintf("fp-%d", i),
+			TsMs:            now.Add(-time.Duration(10-i) * time.Minute).UnixMilli(),
+			AccountID:       "fresh-probe",
+			TurnIndex:       2,
+			InputTokens:     90000,
+			CacheReadTokens: 10000,
+			OutputTokens:    200,
+		})
+	}
+
+	// 1. high-cache (52.2 * 1.0 = 52.2) MUST beat low-cache (80.8 * ~0.506 = ~40.9) and fresh-probe (48.0 * 1.0 = 48.0).
+	a1, _, rel1, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a1.ID != "high-cache" {
+		t.Fatalf("expected cache-aware quota-balanced to pick high-cache, got acc=%+v err=%v", a1, err)
+	}
+	// With 1 inflight on high-cache (52.2 - 5 = 47.2), fresh-probe (48.0 * 1.0 = 48.0) beats both high-cache (47.2) and low-cache (~40.9).
+	a2, _, rel2, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a2.ID != "fresh-probe" {
+		t.Fatalf("expected neutral unmeasured fresh-probe (48.0) to take 2nd slot over penalized low-cache (~40.9), got acc=%+v err=%v", a2, err)
+	}
+	rel2()
+	rel1()
+
+	// 2. StatusSnapshot must expose warmCacheHitRate, warmCacheSamples, and cacheEfficiency.
+	snap := mgr.StatusSnapshot()
+	accs, _ := snap["accounts"].([]map[string]any)
+	byID := map[string]map[string]any{}
+	for _, a := range accs {
+		byID[a["id"].(string)] = a
+	}
+	if eff, _ := byID["high-cache"]["cacheEfficiency"].(float64); eff < 0.99 {
+		t.Fatalf("expected high-cache efficiency ~1.0, got %v", eff)
+	}
+	if eff, _ := byID["low-cache"]["cacheEfficiency"].(float64); eff > 0.55 || eff < 0.45 {
+		t.Fatalf("expected low-cache efficiency ~0.506, got %v", eff)
+	}
+	if eff, _ := byID["fresh-probe"]["cacheEfficiency"].(float64); eff != 1.0 {
+		t.Fatalf("expected unmeasured fresh-probe efficiency 1.0, got %v", eff)
+	}
+
+	// 3. Re-login with SAME email must NOT reset CacheStatsResetAt, whereas swapping to a DIFFERENT email MUST reset it.
+	mgr.mu.Lock()
+	_ = applyPiAccountIdentityLocked(mgr.accounts["high-cache"], "high@example.com", "High", "high@example.com")
+	sameReset := mgr.accounts["high-cache"].CacheStatsResetAt
+	_ = applyPiAccountIdentityLocked(mgr.accounts["low-cache"], "brandnew@example.com", "New", "low@example.com")
+	swapReset := mgr.accounts["low-cache"].CacheStatsResetAt
+	// Push CacheStatsResetAt 1s into the future relative to older seeded telemetry so older turns are excluded.
+	mgr.accounts["low-cache"].CacheStatsResetAt = now.Add(1 * time.Second).Unix()
+	mgr.mu.Unlock()
+	if sameReset != 0 {
+		t.Fatalf("same-email re-login must not stamp CacheStatsResetAt, got %d", sameReset)
+	}
+	if swapReset == 0 {
+		t.Fatalf("swapping to a different email must stamp CacheStatsResetAt")
+	}
+	// Now low-cache has 0 warm samples after swap -> neutral 1.0 -> 80.8 beats high-cache 52.2 for fresh probe window!
+	a3, _, rel3, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a3.ID != "low-cache" {
+		t.Fatalf("expected swapped account with reset cache stats to get unbiased probe window (80.8), got acc=%+v err=%v", a3, err)
+	}
+	rel3()
+}
+
+func TestPiUltraV293MalformedWorkerEvictAndSessionRotate(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := NewPiUltraManager()
+	mgr.mu.Lock()
+	mgr.initialized = true
+	mgr.piBinPath = "/bin/true"
+	mgr.accountsDir = tmp
+	mgr.accountsFile = filepath.Join(tmp, "accounts.json")
+	stickyOn := true
+	strat := PiRouteStrategyQuotaBalanced
+	mgr.routing = (PiUltraRoutingConfig{
+		Strategy:      strat,
+		StickySession: &stickyOn,
+	}).Normalized()
+	nowUnix := time.Now().Unix()
+	remA, remB := 90.0, 50.0
+	usedA, usedB := 10.0, 50.0
+	mgr.accounts["acc-a"] = &PiUltraAccount{
+		ID: "acc-a", AgentDir: filepath.Join(tmp, "acc-a"), Enabled: true, Role: AccountRolePrimary,
+		SchedState: SchedStateActive, AuthStatus: "ready",
+		LastQuota: &PiUltraQuotaSnapshot{Status: PiQuotaStateKnown, RemainingPercentage: &remA, UsedPercentage: &usedA, FetchedAt: nowUnix, CheckedAt: nowUnix},
+	}
+	mgr.accounts["acc-b"] = &PiUltraAccount{
+		ID: "acc-b", AgentDir: filepath.Join(tmp, "acc-b"), Enabled: true, Role: AccountRolePrimary,
+		SchedState: SchedStateActive, AuthStatus: "ready",
+		LastQuota: &PiUltraQuotaSnapshot{Status: PiQuotaStateKnown, RemainingPercentage: &remB, UsedPercentage: &usedB, FetchedAt: nowUnix, CheckedAt: nowUnix},
+	}
+	mgr.order = []string{"acc-a", "acc-b"}
+	mgr.mu.Unlock()
+
+	// Seed a dummy worker in pool to verify EvictWorker removes it cleanly.
+	pool := NewPiUltraWorkerPool(mgr, "/bin/true", tmp, 4, time.Minute)
+	defer pool.StopAll()
+	dummyW := &PiUltraWorker{
+		id:             "piw_test_malformed_1",
+		accountID:      "acc-a",
+		sessionKey:     "sess-rot",
+		sessionSlotKey: "scope1\x00sess-rot",
+		parked:         make(map[string]*piParkedToolCall),
+	}
+	pool.mu.Lock()
+	pool.workers[dummyW.id] = dummyW
+	pool.bySession[dummyW.sessionSlotKey] = dummyW
+	pool.mu.Unlock()
+
+	// 1. Initial pick lands on acc-a (90%) and writes sticky key.
+	a1, _, rel1, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{CallerScope: "scope1", SessionKey: "sess-rot", ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a1.ID != "acc-a" {
+		t.Fatalf("expected initial pick acc-a, got %+v err=%v", a1, err)
+	}
+	rel1()
+
+	// 2. 1st malformed failure evicts worker, does NOT rotate yet (streak=1), and does NOT cooldown acc-a.
+	req := &piNormalizedRequest{CallerScope: "scope1", SessionKey: "sess-rot", Selection: PiUltraModelSelection{Spec: PiUltraModels[0]}}
+	handlePiUltraTurnError(mgr, pool, req, dummyW, "acc-a", http.StatusServiceUnavailable, "transient_upstream_error")
+	if pool.LiveWorkerCount() != 0 {
+		t.Fatalf("expected worker evicted on 1st malformed error, got live=%d", pool.LiveWorkerCount())
+	}
+	a2, _, rel2, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{CallerScope: "scope1", SessionKey: "sess-rot", ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a2.ID != "acc-a" {
+		t.Fatalf("expected 1st malformed to keep sticky acc-a for 1 fresh-worker retry, got %+v err=%v", a2, err)
+	}
+	rel2()
+
+	// 3. 2nd consecutive malformed failure clears sticky & sets session-scoped avoidance -> next retry rotates to acc-b!
+	handlePiUltraTurnError(mgr, pool, req, nil, "acc-a", http.StatusServiceUnavailable, "transient_upstream_error")
+	a3, _, rel3, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{CallerScope: "scope1", SessionKey: "sess-rot", ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || a3.ID != "acc-b" {
+		t.Fatalf("expected 2nd malformed to rotate sess-rot onto acc-b, got %+v err=%v", a3, err)
+	}
+	rel3()
+
+	// Unrelated session is unaffected and still picks acc-a (no global cooldown on acc-a).
+	aOther, _, relOther, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{CallerScope: "scope1", SessionKey: "sess-other", ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || aOther.ID != "acc-a" {
+		t.Fatalf("expected unrelated session to still pick acc-a, got %+v err=%v", aOther, err)
+	}
+	relOther()
+
+	// 4. Single-account fallback: disable acc-b while sess-rot avoids acc-a -> MUST still fall back to acc-a instead of erroring.
+	mgr.mu.Lock()
+	mgr.accounts["acc-b"].Enabled = false
+	mgr.mu.Unlock()
+	mgr.ClearStickyKey("scope1", "sess-rot")
+	aFallback, _, relFB, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{CallerScope: "scope1", SessionKey: "sess-rot", ModelID: "pi-ultra/gemini-4-neon"})
+	if err != nil || aFallback.ID != "acc-a" {
+		t.Fatalf("expected single-account fallback to still use acc-a, got %+v err=%v", aFallback, err)
+	}
+	relFB()
+
+	// 5. ClearSessionMalformed resets tracking cleanly.
+	mgr.ClearSessionMalformed("scope1", "sess-rot")
+	mgr.stickyMu.Lock()
+	remaining := len(mgr.malformedStreaks)
+	mgr.stickyMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected ClearSessionMalformed to clear streak entry, got %d", remaining)
+	}
+}
+
+func TestPiUltraV293ProxyEnvAndBearerTokenRetry(t *testing.T) {
+	mgr := NewPiUltraManager()
+	accProxy := &PiUltraAccount{ID: "tw", ProxyPreset: "agy-mix-tw"}
+	envProxy := mgr.buildPiSubprocessEnv(accProxy, "http://user:pass@127.0.0.1:2260", nil)
+	hasKV := func(env []string, want string) bool {
+		for _, kv := range env {
+			if kv == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasKV(envProxy, "NODE_USE_ENV_PROXY=1") || !hasKV(envProxy, "NODE_NO_WARNINGS=1") || !hasKV(envProxy, "NO_PROXY=127.0.0.1,localhost,::1") {
+		t.Fatalf("expected proxy subprocess env to set NODE_USE_ENV_PROXY=1, NODE_NO_WARNINGS=1, and NO_PROXY; got %v", envProxy)
+	}
+	accDirect := &PiUltraAccount{ID: "direct-acc", ProxyPreset: "direct"}
+	envDirect := mgr.buildPiSubprocessEnv(accDirect, "", nil)
+	if !hasKV(envDirect, "NODE_USE_ENV_PROXY=0") {
+		t.Fatalf("expected direct subprocess env to disable NODE_USE_ENV_PROXY=0; got %v", envDirect)
+	}
+
+	// Verify transient opaque "Failed to resolve credential" with [UNDICI-EHPA] banner retries once and succeeds.
+	tmp := t.TempDir()
+	counterFile := filepath.Join(tmp, "attempts.txt")
+	flakyBin := filepath.Join(tmp, "fake-pi-flaky.sh")
+	flakyScript := fmt.Sprintf(`#!/bin/sh
+count=0
+if [ -f %q ]; then count=$(cat %q); fi
+count=$((count + 1))
+echo "$count" > %q
+if [ "$count" -eq 1 ]; then
+  echo "(node:1234) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental, expect them to change at any time." >&2
+  echo "(Use 'node --trace-warnings ...' to show where the warning was created)" >&2
+  echo "Error: Failed to resolve credential" >&2
+  exit 1
+fi
+echo "fake_retry_recovered_token"
+`, counterFile, counterFile, counterFile)
+	if err := os.WriteFile(flakyBin, []byte(flakyScript), 0700); err != nil {
+		t.Fatalf("write flaky script: %v", err)
+	}
+	tok, err := mgr.obtainPiBearerToken(t.Context(), flakyBin, tmp, accProxy, "http://127.0.0.1:2260")
+	if err != nil || tok != "fake_retry_recovered_token" {
+		t.Fatalf("expected obtainPiBearerToken retry to recover token, got tok=%q err=%v", tok, err)
+	}
+	bAttempts, _ := os.ReadFile(counterFile)
+	if strings.TrimSpace(string(bAttempts)) != "2" {
+		t.Fatalf("expected exactly 2 attempts on transient failure, got %q", strings.TrimSpace(string(bAttempts)))
+	}
+
+	// Verify permanent "not configured" error does NOT retry and strips [UNDICI-EHPA] noise.
+	permCounter := filepath.Join(tmp, "perm_attempts.txt")
+	permBin := filepath.Join(tmp, "fake-pi-perm.sh")
+	permScript := fmt.Sprintf(`#!/bin/sh
+count=0
+if [ -f %q ]; then count=$(cat %q); fi
+count=$((count + 1))
+echo "$count" > %q
+echo "(node:999) [UNDICI-EHPA] Warning: EnvHttpProxyAgent is experimental" >&2
+echo "Error: Provider \"google-ai-ultra\" is not configured with an OAuth bearer token" >&2
+exit 1
+`, permCounter, permCounter, permCounter)
+	if err := os.WriteFile(permBin, []byte(permScript), 0700); err != nil {
+		t.Fatalf("write perm script: %v", err)
+	}
+	_, permErr := mgr.obtainPiBearerToken(t.Context(), permBin, tmp, accProxy, "")
+	if permErr == nil || strings.Contains(permErr.Error(), "UNDICI-EHPA") || !strings.Contains(permErr.Error(), "not configured") {
+		t.Fatalf("expected clean permanent error without UNDICI-EHPA noise, got %v", permErr)
+	}
+	bPerm, _ := os.ReadFile(permCounter)
+	if strings.TrimSpace(string(bPerm)) != "1" {
+		t.Fatalf("permanent auth error must not retry (expected 1 attempt), got %q", strings.TrimSpace(string(bPerm)))
+	}
+}
+
+func TestPiUltraV294PreStreamAuth401Failover(t *testing.T) {
+	gs, _, _ := setupIsolatedPiUltraTestEnv(t)
+	mgr := GlobalPiUltraManager
+
+	// Disable default account and add acc-a (returns 401) + acc-b (healthy).
+	mgr.mu.Lock()
+	if def, ok := mgr.accounts["default"]; ok {
+		def.Enabled = false
+	}
+	mgr.mu.Unlock()
+
+	for _, tc := range []struct {
+		id       string
+		priority int
+		fail401  bool
+	}{
+		{"acc-a", 10, true},
+		{"acc-b", 20, false},
+	} {
+		pri := tc.priority
+		en := true
+		if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{
+			ID:       tc.id,
+			Label:    tc.id,
+			Enabled:  &en,
+			Priority: &pri,
+		}); err != nil {
+			t.Fatalf("upsert %s: %v", tc.id, err)
+		}
+		dir := filepath.Join(mgr.accountsDir, tc.id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatalf("mkdir %s: %v", tc.id, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "auth.ready"), []byte("ok\n"), 0600); err != nil {
+			t.Fatalf("write auth.ready: %v", err)
+		}
+		if tc.fail401 {
+			if err := os.WriteFile(filepath.Join(dir, "fail_401"), []byte("1\n"), 0600); err != nil {
+				t.Fatalf("write fail_401: %v", err)
+			}
+		}
+		if _, err := mgr.CheckAccountAuth(tc.id); err != nil {
+			t.Fatalf("check auth %s: %v", tc.id, err)
+		}
+	}
+
+	// 1. Multi-account pool: pre-stream 401 on acc-a MUST transparently fail over to acc-b.
+	raw, _ := json.Marshal(map[string]any{
+		"model":    "pi-ultra/gemini-4-neon",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "hello failover 401"}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	if _, handled := gs.tryHandlePiUltraAPIRequest(rec, req, 29401); !handled {
+		t.Fatalf("expected pi-ultra to handle /v1/messages")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 after 401 failover, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotAcc := rec.Header().Get("X-Agy-Pi-Account"); gotAcc != "acc-b" {
+		t.Fatalf("expected failover to acc-b, got X-Agy-Pi-Account=%q", gotAcc)
+	}
+	mgr.mu.RLock()
+	aStatus := mgr.accounts["acc-a"].AuthStatus
+	mgr.mu.RUnlock()
+	if aStatus != "invalid" {
+		t.Fatalf("expected acc-a authStatus=invalid after 401, got %q", aStatus)
+	}
+
+	// 2. Single-account pool hitting 401 MUST still return HTTP 401 with x-should-retry: false.
+	mgr.mu.Lock()
+	mgr.accounts["acc-b"].Enabled = false
+	mgr.accounts["acc-a"].AuthStatus = "ready"
+	mgr.mu.Unlock()
+
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw))
+	req2.Header.Set("Content-Type", "application/json")
+	rec2 := httptest.NewRecorder()
+	if _, handled := gs.tryHandlePiUltraAPIRequest(rec2, req2, 29402); !handled {
+		t.Fatalf("expected pi-ultra to handle single-account /v1/messages")
+	}
+	if rec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected HTTP 401 for single-account invalid_grant, got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if rec2.Header().Get("x-should-retry") != "false" {
+		t.Fatalf("expected x-should-retry=false on 401, got %q", rec2.Header().Get("x-should-retry"))
+	}
+}
+
+func TestPiUltraV294StreamingSSEKeepalivePreTTFTAndPostPingError(t *testing.T) {
+	origPeek := piPreStreamPeekMaxWait
+	origHB := piSSEHeartbeatInterval
+	piPreStreamPeekMaxWait = 70 * time.Millisecond
+	piSSEHeartbeatInterval = 50 * time.Millisecond
+	t.Cleanup(func() {
+		piPreStreamPeekMaxWait = origPeek
+		piSSEHeartbeatInterval = origHB
+	})
+
+	gs, _, _ := setupIsolatedPiUltraTestEnv(t)
+	_, _ = GlobalPiUltraManager.CheckAccountAuth("default")
+
+	// 1. Slow stream=true turns across Anthropic, OpenAI Chat, and Gemini emit `: ping\n\n`
+	// before first real token, complete cleanly with HTTP 200, and record real TTFT (>= 150ms).
+	slowCases := []struct {
+		name     string
+		path     string
+		body     map[string]any
+		wantText string
+	}{
+		{
+			name: "anthropic",
+			path: "/v1/messages",
+			body: map[string]any{
+				"model":    "pi-ultra/gemini-4-carbon",
+				"stream":   true,
+				"messages": []map[string]any{{"role": "user", "content": "TRIGGER_SLOW_FIRST_TOKEN"}},
+			},
+			wantText: "SLOW_OK",
+		},
+		{
+			name: "openai_chat",
+			path: "/v1/chat/completions",
+			body: map[string]any{
+				"model":    "pi-ultra/gemini-4-carbon",
+				"stream":   true,
+				"messages": []map[string]any{{"role": "user", "content": "TRIGGER_SLOW_FIRST_TOKEN"}},
+			},
+			wantText: "SLOW_OK",
+		},
+		{
+			name: "openai_responses",
+			path: "/v1/responses",
+			body: map[string]any{
+				"model":  "pi-ultra/gemini-4-carbon",
+				"stream": true,
+				"input":  "TRIGGER_SLOW_FIRST_TOKEN",
+			},
+			wantText: "SLOW_OK",
+		},
+		{
+			name: "gemini",
+			path: "/v1beta/models/pi-ultra/gemini-4-carbon:streamGenerateContent?alt=sse",
+			body: map[string]any{
+				"contents": []map[string]any{{"role": "user", "parts": []map[string]any{{"text": "TRIGGER_SLOW_FIRST_TOKEN"}}}},
+			},
+			wantText: "SLOW_OK",
+		},
+	}
+
+	for i, tc := range slowCases {
+		raw, _ := json.Marshal(tc.body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890"+tc.path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		if _, handled := gs.tryHandlePiUltraAPIRequest(rec, req, int64(29410+i)); !handled {
+			t.Fatalf("%s: expected pi-ultra to handle %s", tc.name, tc.path)
+		}
+		bodyStr := rec.Body.String()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected HTTP 200, got %d body=%s", tc.name, rec.Code, bodyStr)
+		}
+		if !strings.HasPrefix(bodyStr, ": ping\n\n") {
+			t.Fatalf("%s: expected SSE keepalive comment prefix ': ping\\n\\n', got %q", tc.name, truncateRunes(bodyStr, 120))
+		}
+		if !strings.Contains(bodyStr, tc.wantText) {
+			t.Fatalf("%s: expected body to contain %q, got %q", tc.name, tc.wantText, bodyStr)
+		}
+		GlobalPiUltraManager.telemetry.mu.RLock()
+		nRecs := len(GlobalPiUltraManager.telemetry.records)
+		var lastRec PiUltraTurnRecord
+		if nRecs > 0 {
+			lastRec = GlobalPiUltraManager.telemetry.records[nRecs-1]
+		}
+		GlobalPiUltraManager.telemetry.mu.RUnlock()
+		if nRecs == 0 || lastRec.TTFTMs < 150 {
+			t.Fatalf("%s: expected real TTFT >= 150ms (not skewed by 70ms ping), got %+v", tc.name, lastRec)
+		}
+	}
+
+	// 2. Error arriving AFTER `: ping\n\n` committed HTTP 200 headers (while started==false) MUST
+	// emit a valid SSE error frame across all 4 protocols rather than writing duplicate HTTP headers.
+	errCases := []struct {
+		name      string
+		path      string
+		body      map[string]any
+		wantFrame string
+	}{
+		{
+			name: "anthropic",
+			path: "/v1/messages",
+			body: map[string]any{
+				"model":    "pi-ultra/gemini-4-carbon",
+				"stream":   true,
+				"messages": []map[string]any{{"role": "user", "content": "TRIGGER_SLOW_PRE_START_ERROR"}},
+			},
+			wantFrame: "event: error\n",
+		},
+		{
+			name: "openai_chat",
+			path: "/v1/chat/completions",
+			body: map[string]any{
+				"model":    "pi-ultra/gemini-4-carbon",
+				"stream":   true,
+				"messages": []map[string]any{{"role": "user", "content": "TRIGGER_SLOW_PRE_START_ERROR"}},
+			},
+			wantFrame: "data: [DONE]\n\n",
+		},
+		{
+			name: "openai_responses",
+			path: "/v1/responses",
+			body: map[string]any{
+				"model":  "pi-ultra/gemini-4-carbon",
+				"stream": true,
+				"input":  "TRIGGER_SLOW_PRE_START_ERROR",
+			},
+			wantFrame: "event: response.failed\n",
+		},
+		{
+			name: "gemini",
+			path: "/v1beta/models/pi-ultra/gemini-4-carbon:streamGenerateContent?alt=sse",
+			body: map[string]any{
+				"contents": []map[string]any{{"role": "user", "parts": []map[string]any{{"text": "TRIGGER_SLOW_PRE_START_ERROR"}}}},
+			},
+			wantFrame: `"error"`,
+		},
+	}
+
+	for i, tc := range errCases {
+		GlobalPiUltraManager.mu.Lock()
+		if def := GlobalPiUltraManager.accounts["default"]; def != nil {
+			def.CooldownUntil = 0
+			def.CooldownReason = ""
+		}
+		GlobalPiUltraManager.mu.Unlock()
+		raw, _ := json.Marshal(tc.body)
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890"+tc.path, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		if _, handled := gs.tryHandlePiUltraAPIRequest(rec, req, int64(29420+i)); !handled {
+			t.Fatalf("%s: expected pi-ultra to handle %s", tc.name, tc.path)
+		}
+		bodyStr := rec.Body.String()
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: expected HTTP 200 after ping committed headers, got %d body=%s", tc.name, rec.Code, bodyStr)
+		}
+		if !strings.HasPrefix(bodyStr, ": ping\n\n") {
+			t.Fatalf("%s: expected leading ': ping\\n\\n', got %q", tc.name, truncateRunes(bodyStr, 120))
+		}
+		if !strings.Contains(bodyStr, tc.wantFrame) || !strings.Contains(bodyStr, "slow upstream demand spike") {
+			t.Fatalf("%s: expected valid SSE error frame %q containing upstream message, got %q", tc.name, tc.wantFrame, bodyStr)
+		}
+		if tc.name == "openai_responses" {
+			idxCreated := strings.Index(bodyStr, "event: response.created\n")
+			idxInProg := strings.Index(bodyStr, "event: response.in_progress\n")
+			idxFailed := strings.Index(bodyStr, "event: response.failed\n")
+			if idxCreated < 0 || idxInProg <= idxCreated || idxFailed <= idxInProg {
+				t.Fatalf("openai_responses post-ping error must emit response.created -> response.in_progress -> response.failed in order, got %q", bodyStr)
+			}
+		}
+	}
+}
+
+func TestPiUltraV294AbortSettlementWatchdog(t *testing.T) {
+	origSettle := piAbortSettleTimeout
+	piAbortSettleTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { piAbortSettleTimeout = origSettle })
+
+	gs, _, _ := setupIsolatedPiUltraTestEnv(t)
+	_, _ = GlobalPiUltraManager.CheckAccountAuth("default")
+
+	// Start a turn that ignores abort (never emits agent_settled), then cancel caller ctx.
+	ctx, cancel := context.WithCancel(t.Context())
+	raw, _ := json.Marshal(map[string]any{
+		"model":    "pi-ultra/gemini-4-neon",
+		"stream":   true,
+		"messages": []map[string]any{{"role": "user", "content": "TRIGGER_HANG_AFTER_ABORT"}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/messages", bytes.NewReader(raw)).WithContext(ctx)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = gs.tryHandlePiUltraAPIRequest(rec, req, 29430)
+	}()
+
+	// Wait until worker has an active in-flight turn (activeTurn != nil && settledCh != nil)
+	// so cancel() exercises AbortBestEffort()'s settlement watchdog rather than StartTurn's cancel path.
+	deadline := time.Now().Add(4 * time.Second)
+	turnActive := false
+	for time.Now().Before(deadline) {
+		GlobalPiUltraManager.mu.RLock()
+		pool := GlobalPiUltraManager.pool
+		GlobalPiUltraManager.mu.RUnlock()
+		if pool != nil {
+			pool.mu.Lock()
+			for _, w := range pool.workers {
+				w.mu.Lock()
+				if w.activeTurn != nil && w.settledCh != nil {
+					turnActive = true
+				}
+				w.mu.Unlock()
+			}
+			pool.mu.Unlock()
+			if turnActive {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !turnActive {
+		t.Fatalf("timed out waiting for activeTurn + settledCh before cancel")
+	}
+	cancel()
+	<-done
+
+	// Settlement watchdog MUST force-close the wedged worker within ~150ms + process teardown.
+	evictDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(evictDeadline) {
+		GlobalPiUltraManager.mu.RLock()
+		pool := GlobalPiUltraManager.pool
+		GlobalPiUltraManager.mu.RUnlock()
+		pool.mu.Lock()
+		n := len(pool.workers)
+		pool.mu.Unlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatalf("expected AbortBestEffort settlement watchdog to close and reap wedged worker")
+}
+
+func TestPiUltraV294ProxyNodeOptionsAndThreeAttemptBearerRetry(t *testing.T) {
+	origBase := piBearerTokenRetryBase
+	piBearerTokenRetryBase = 30 * time.Millisecond
+	t.Cleanup(func() { piBearerTokenRetryBase = origBase })
+
+	t.Setenv("NODE_OPTIONS", "--max-old-space-size=2048")
+	mgr := NewPiUltraManager()
+	accProxy := &PiUltraAccount{ID: "tw", ProxyPreset: "agy-mix-tw"}
+	envProxy := mgr.buildPiSubprocessEnv(accProxy, "http://user:pass@127.0.0.1:2260", nil)
+	foundNodeOpts := ""
+	nodeOptsCount := 0
+	for _, kv := range envProxy {
+		if strings.HasPrefix(kv, "NODE_OPTIONS=") {
+			foundNodeOpts = strings.TrimPrefix(kv, "NODE_OPTIONS=")
+			nodeOptsCount++
+		}
+	}
+	if nodeOptsCount != 1 || !strings.Contains(foundNodeOpts, "--max-old-space-size=2048") || !strings.Contains(foundNodeOpts, piNodeAutoSelectFamilyFlag) {
+		t.Fatalf("expected merged single NODE_OPTIONS with %q, count=%d val=%q", piNodeAutoSelectFamilyFlag, nodeOptsCount, foundNodeOpts)
+	}
+
+	// Verify 3-attempt retry recovers on attempt #3.
+	tmp := t.TempDir()
+	counter3 := filepath.Join(tmp, "attempts3.txt")
+	bin3 := filepath.Join(tmp, "fake-pi-retry3.sh")
+	script3 := fmt.Sprintf(`#!/bin/sh
+count=0
+if [ -f %q ]; then count=$(cat %q); fi
+count=$((count + 1))
+echo "$count" > %q
+if [ "$count" -lt 3 ]; then
+  echo "Error: Failed to resolve credential" >&2
+  exit 1
+fi
+echo "fake_third_attempt_token"
+`, counter3, counter3, counter3)
+	if err := os.WriteFile(bin3, []byte(script3), 0700); err != nil {
+		t.Fatalf("write script3: %v", err)
+	}
+	tok, err := mgr.obtainPiBearerToken(t.Context(), bin3, tmp, accProxy, "http://127.0.0.1:2260")
+	if err != nil || tok != "fake_third_attempt_token" {
+		t.Fatalf("expected 3rd attempt recovery, got tok=%q err=%v", tok, err)
+	}
+	b3, _ := os.ReadFile(counter3)
+	if strings.TrimSpace(string(b3)) != "3" {
+		t.Fatalf("expected 3 attempts, got %q", strings.TrimSpace(string(b3)))
+	}
+
+	// Verify exhausted opaque "Failed to resolve credential" includes actionable diagnostic hint.
+	failBin := filepath.Join(tmp, "fake-pi-always-fail.sh")
+	failScript := "#!/bin/sh\necho 'Error: Failed to resolve credential' >&2\nexit 1\n"
+	if err := os.WriteFile(failBin, []byte(failScript), 0700); err != nil {
+		t.Fatalf("write fail script: %v", err)
+	}
+	_, failErr := mgr.obtainPiBearerToken(t.Context(), failBin, tmp, accProxy, "http://127.0.0.1:2260")
+	if failErr == nil || !strings.Contains(failErr.Error(), "Failed to resolve credential") || !strings.Contains(failErr.Error(), "OAuth 令牌刷新失败") {
+		t.Fatalf("expected diagnostic hint on exhausted Failed to resolve credential, got %v", failErr)
 	}
 }

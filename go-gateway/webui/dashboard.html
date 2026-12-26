@@ -1278,35 +1278,52 @@
   background: var(--paper-hi); overflow-x: auto;
 }
 .piu-acc-table {
-  width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums;
+  width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums;
 }
+.piu-acc-table col.col-acc { width: auto; }
+.piu-acc-table col.col-quota { width: 19%; }
+.piu-acc-table col.col-share { width: 15%; }
+.piu-acc-table col.col-exit { width: 16%; }
+.piu-acc-table col.col-usage { width: 14%; }
+.piu-acc-table col.col-acts { width: 92px; }
 .piu-acc-table th {
   text-align: left; font-size: 11px; font-weight: 600; color: var(--ink-3);
-  padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--card); white-space: nowrap;
+  padding: 7px 9px; border-bottom: 1px solid var(--line); background: var(--card);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .piu-acc-table td {
-  padding: 7px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; color: var(--ink-2);
+  padding: 7px 9px; border-bottom: 1px solid var(--line); vertical-align: middle; color: var(--ink-2);
 }
 .piu-acc-table tr:last-child td { border-bottom: 0; }
 .piu-acc-table tbody tr { transition: background-color 0.14s var(--ease); }
 .piu-acc-table tbody tr:hover { background: var(--surface-pure); }
-.piu-tbl-name { display: flex; align-items: center; gap: 6px; min-width: 0; white-space: nowrap; }
-.piu-tbl-name .inst-qname { font-size: 13px; font-weight: 600; max-width: 220px; }
+.piu-tbl-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.piu-tbl-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.piu-tbl-head .inst-qname { font-size: 13px; font-weight: 600; min-width: 0; flex: 0 1 auto; max-width: 100%; }
+.piu-tbl-head .pool-badge { flex: none; }
 .piu-acc-email {
-  font-family: var(--mono); font-size: 11px; color: var(--ink-3);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 190px;
+  display: block; padding-left: 12.5px; font-family: var(--mono); font-size: 11px; color: var(--ink-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
 }
 .piu-card-subemail {
   font-family: var(--mono); font-size: 11px; color: var(--ink-3);
   margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.piu-tbl-q { display: grid; grid-template-columns: minmax(68px, 110px) 46px 42px; align-items: center; gap: 8px; }
+.piu-tbl-q { display: grid; grid-template-columns: minmax(34px, 1fr) 42px 42px; align-items: center; gap: 5px; }
 .piu-tbl-q .inst-qbar { height: 5px; }
-.piu-tbl-q b { font-family: var(--display); font-size: 13px; text-align: right; }
+.piu-tbl-q b { font-family: var(--display); font-size: 12.5px; text-align: right; white-space: nowrap; }
 .piu-tbl-q span { font-family: var(--mono); font-size: 11px; color: var(--ink-3); text-align: right; white-space: nowrap; }
-.piu-tbl-shares { display: inline-flex; align-items: center; gap: 4px; flex-wrap: nowrap; white-space: nowrap; }
+.piu-tbl-shares { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.piu-tbl-shares .piu-share-chip { padding: 1px 5px; font-size: 10.5px; white-space: nowrap; }
+.piu-tbl-exit { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; font-size: 11.5px; }
+.piu-tbl-exit-txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); }
+.piu-tbl-conc { font-family: var(--mono); font-size: 11px; color: var(--ink-3); flex: none; white-space: nowrap; }
+.piu-tbl-usage { display: flex; flex-direction: column; gap: 1px; min-width: 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.3; }
+.piu-tbl-usage-main { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.piu-tbl-usage-sub { font-size: 10.5px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.piu-tbl-usage-sub.warn { color: var(--warn); font-weight: 600; }
 .piu-tbl-meta { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
-.piu-tbl-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px; white-space: nowrap; }
+.piu-tbl-acts { display: inline-flex; align-items: center; justify-content: flex-end; gap: 2px; white-space: nowrap; }
 .piu-acc-kv-compact {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 14px;
   font-size: 12px; color: var(--ink-2);
@@ -1331,12 +1348,21 @@
 .lane.piu-filterable { cursor: pointer; transition: background 0.14s var(--ease); }
 .lane.piu-filterable:hover { background: var(--paper-hi); }
 .lane.piu-filterable.is-filtered { background: var(--accent-soft, rgba(180, 95, 45, 0.08)); }
+@media (max-width: 960px) {
+  .piu-acc-table .col-hide-md { display: none; }
+  .piu-acc-table col.col-quota { width: 23%; }
+  .piu-acc-table col.col-exit { width: 20%; }
+  .piu-acc-table col.col-usage { width: 15%; }
+}
 @media (max-width: 768px) {
   .pool-ctrl-bar { flex-direction: column; align-items: stretch; }
   .pool-ctrl-left, .pool-ctrl-right { width: 100%; justify-content: flex-start; }
   .piu-filter-bar { flex-direction: column; align-items: stretch; }
   .piu-search-wrap { max-width: none; width: 100%; }
   .piu-acc-table .col-hide-sm { display: none; }
+  .piu-acc-table col.col-quota { width: 27%; }
+  .piu-acc-table col.col-usage { width: 21%; }
+  .piu-acc-table col.col-acts { width: 92px; }
   .piu-acc-kv-compact { grid-template-columns: 1fr; }
   .mon-cap-tier { grid-template-columns: 1fr; }
   .acc-backdrop { padding: 8px; }
@@ -6482,15 +6508,59 @@ function computePiUltraPoolStats(snap) {
 function piuAccountEmailOf(a) {
   return String((a && a.email) || '').trim();
 }
+function piuLooksLikeEmail(s) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(s || '').trim());
+}
+function piuIsAutoManagedLabel(a) {
+  if (!a) return true;
+  const lbl = String(a.label || '').trim();
+  const email = piuAccountEmailOf(a);
+  const id = String(a.id || '').trim();
+  if (!lbl) return true;
+  if (id && lbl.toLowerCase() === id.toLowerCase()) return true;
+  if (lbl === '本机默认 Pi (~/.pi/agent)') return true;
+  if (email && lbl.toLowerCase() === email.toLowerCase()) return true;
+  if (email && piuLooksLikeEmail(lbl) && lbl.toLowerCase() !== email.toLowerCase()) return true;
+  return false;
+}
 function piuAccountPrimaryName(a) {
   if (!a) return '';
   const lbl = String(a.label || '').trim();
   const email = piuAccountEmailOf(a);
   const id = String(a.id || '').trim();
-  if (email && (!lbl || lbl.toLowerCase() === id.toLowerCase() || lbl === '本机默认 Pi (~/.pi/agent)')) {
+  if (email && piuIsAutoManagedLabel(a)) {
     return email;
   }
   return lbl || email || id;
+}
+function piuShortProxyLabel(a) {
+  if (!a) return '全局默认';
+  const rawPreset = String(a.proxyPreset || '').trim();
+  const effPreset = String(a.effectiveProxyPreset || '').trim();
+  const probe = (accState && accState.piuProbeMap && accState.piuProbeMap[a.id]) || a.lastProbe || null;
+  const probeCountry = (probe && probe.ok && probe.country) ? String(probe.country).trim().toUpperCase() : '';
+  const isInherited = a.inheritedProxy === true || (!rawPreset && !effPreset && a.hasCustomProxy === false);
+  if (isInherited) return probeCountry ? (probeCountry + ' · 全局默认') : '全局默认';
+  const key = effPreset || rawPreset;
+  if (!key) return probeCountry ? (probeCountry + ' · 全局默认') : '全局默认';
+  if (key === 'direct') return probeCountry ? (probeCountry + ' · 直连') : '直连';
+  if (key === 'custom') return probeCountry ? (probeCountry + ' · 自定义') : '自定义';
+  const found = getPiUltraProxyPresets().find(p => p && p.id === key);
+  const reg = probeCountry || (found && found.region ? String(found.region).trim().toUpperCase() : '');
+  if (found && found.label) {
+    const base = String(found.label).replace(/\s*[（(][^）)]*[）)]\s*$/, '').trim();
+    if (base) {
+      const hasCjk = /[\u4e00-\u9fff]/.test(base);
+      if (reg && !hasCjk && !base.toUpperCase().startsWith(reg)) {
+        return reg + ' · ' + base;
+      }
+      return base;
+    }
+  }
+  return (reg && !key.toUpperCase().startsWith(reg)) ? (reg + ' · ' + key) : key;
+}
+function piuModelChipName(id) {
+  return piuModelShortName(id).replace(/^Gemini\s+(?:4\s+|3\.5\s+)?/i, '').replace(/^3\.5\s+/i, '');
 }
 function piuAccountSubEmail(a) {
   const email = piuAccountEmailOf(a);
@@ -7007,16 +7077,21 @@ function openPiUltraEditForm(acc) {
   box.dataset.isEdit = isEdit ? '1' : '';
   box.dataset.editId = isEdit ? a.id : '';
   box.dataset.hadCustomProxy = (isEdit && hasCustomProxy) ? '1' : '';
-  const editEmailNote = (isEdit && piuAccountEmailOf(a))
-    ? '<div class="m-note" style="margin-bottom:8px">已识别 Google 账号: <b class="mono">' + esc(piuAccountEmailOf(a)) + '</b>' + (a.accountName ? (' (' + esc(a.accountName) + ')') : '') + '</div>'
+  const editEmail = piuAccountEmailOf(a);
+  const editEmailNote = (isEdit && editEmail)
+    ? '<div class="m-note" style="margin-bottom:8px">已识别 Google 账号: <b class="mono">' + esc(editEmail) + '</b>' + (a.accountName ? (' (' + esc(a.accountName) + ')') : '') + '</div>'
     : '';
+  const initLabelVal = (isEdit && piuIsAutoManagedLabel(a)) ? '' : String(a.label || '').trim();
+  const labelPlaceholder = editEmail
+    ? ('留空自动显示: ' + editEmail)
+    : '可选, 留空则登录后自动识别 Google 邮箱';
   box.innerHTML =
     '<h4><span>' + (isEdit ? ('编辑 Pi Ultra 账号 · ' + esc(piuAccountPrimaryName(a)) + ' (<code>' + esc(a.id) + '</code>)') : '新增 Pi Ultra 隔离账号') + '</span>' +
     '<button type="button" class="up-x" data-close-box="acc-piu-edit-box" aria-label="关闭">' + svg('x') + '</button></h4>' +
     editEmailNote +
     '<div class="acc-form-grid">' +
     '<label class="acc-field"><span>账号 ID</span><input id="piu-id" class="mono" type="text" value="' + esc(a.id || '') + '" ' + (isEdit ? 'readonly' : 'placeholder="ultra-2"') + '></label>' +
-    '<label class="acc-field"><span>显示名称</span><input id="piu-label" type="text" value="' + esc(a.label || '') + '" placeholder="可选, 留空则登录后自动识别 Google 邮箱"></label>' +
+    '<label class="acc-field"><span>显示名称</span><input id="piu-label" type="text" value="' + esc(initLabelVal) + '" placeholder="' + esc(labelPlaceholder) + '"></label>' +
     '<div class="acc-field" style="grid-column:1/-1"><span>出口代理</span>' +
     '<div class="acc-field-inline">' +
     '<select id="piu-proxy-preset">' + presetOpts + '</select>' +
@@ -7142,7 +7217,7 @@ async function savePiUltraForm() {
     return;
   }
   const payload = {
-    id, label, proxyPreset, enabled, useDefaultDir,
+    id, label, clearLabel: isEdit && !label, proxyPreset, enabled, useDefaultDir,
     role, schedState, priority, weight, maxConcurrency, allowedModels, notes,
   };
   if (proxyPreset === 'custom') {
@@ -8067,32 +8142,44 @@ function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
         : '<span class="dim">待登录</span>';
 
       const shares = Array.isArray(q.modelUsages) ? q.modelUsages : [];
+      const shareTip = shares.map(sh => piuModelShortName(sh.modelId) + ' ' + Number(sh.usedPercentage || 0).toFixed(1) + '%').join(' · ');
+      const shareChips = shares.slice(0, 2).map(sh =>
+        '<span class="piu-share-chip">' + esc(piuModelChipName(sh.modelId)) + ' ' + Number(sh.usedPercentage || 0).toFixed(0) + '%</span>'
+      );
+      if (shares.length > 2) {
+        shareChips.push('<span class="piu-share-chip">+' + (shares.length - 2) + '</span>');
+      }
       const shareCell = shares.length
-        ? '<div class="piu-tbl-shares">' + shares.slice(0, 2).map(sh =>
-            '<span class="piu-share-chip">' + esc(piuModelShortName(sh.modelId).replace(/^Gemini\s+/, '')) + ' ' + Number(sh.usedPercentage || 0).toFixed(0) + '%</span>'
-          ).join('') + '</div>'
+        ? '<div class="piu-tbl-shares" title="' + esc(shareTip) + '">' + shareChips.join('') + '</div>'
         : '<span class="dim">--</span>';
 
-      const proxyTxt = piuPresetLabelOf(a.effectiveProxyPreset || a.proxyPreset || '');
+      const proxyShortTxt = piuShortProxyLabel(a);
       const probeData = accState.piuProbeMap[a.id] || a.lastProbe || null;
-      const ipTag = (probeData && probeData.ok && probeData.country) ? (' · ' + probeData.country) : '';
+      const probeParts = (probeData && probeData.ok)
+        ? [probeData.ip, [probeData.country, probeData.city].filter(Boolean).join('/'), probeData.latencyMs ? (probeData.latencyMs + 'ms') : ''].filter(Boolean)
+        : [];
       const concTxt = (a.inflight || 0) + '/' + (a.maxConcurrency > 0 ? a.maxConcurrency : '∞');
+      const exitTip = [piuProxyDisplayText(a), probeParts.join(' · '), '并发 ' + concTxt].filter(Boolean).join(' · ');
       const totTok = Number(a.inputTokens || 0) + Number(a.cacheReadTokens || 0) + Number(a.outputTokens || 0);
       const expSec = Number(a.expiresInSec || 0);
-      const usageCell = fmt(a.requestCount || 0) + ' 次 · ' + unit(totTok) + (expSec > 0 ? (' · 余 ' + fmtPiuRemain(expSec)) : '');
+      const expWarn = expSec > 0 && expSec < 86400;
+      const usageMain = fmt(a.requestCount || 0) + '次 · ' + unit(totTok);
+      const usageSub = expSec > 0 ? ('余 ' + fmtPiuRemain(expSec)) : '';
+      const usageTip = usageMain + (usageSub ? (' · 凭据' + usageSub) : '');
       const canSetActive = !a.isActiveTarget && sched !== 'disabled' && isReady && !a.tripped;
 
       const tblPrimary = piuAccountPrimaryName(a);
       const tblSubEmail = piuAccountSubEmail(a);
       return '<tr>' +
-        '<td><div class="piu-tbl-name"><span class="inst-dot ' + dotCls + '"></span>' +
+        '<td><div class="piu-tbl-name"><div class="piu-tbl-head"><span class="inst-dot ' + dotCls + '"></span>' +
         '<button type="button" class="inst-qname" data-piu-jump="' + esc(a.id) + '" title="查看 ' + esc(piuAccountTitleTip(a)) + ' 独立视图">' + esc(tblPrimary) + '</button>' +
+        badges.join('') + '</div>' +
         (tblSubEmail ? '<span class="piu-acc-email" title="' + esc(tblSubEmail) + '">' + esc(tblSubEmail) + '</span>' : '') +
-        badges.join('') + '</div></td>' +
+        '</div></td>' +
         '<td>' + qCell + '</td>' +
-        '<td class="col-hide-sm">' + shareCell + '</td>' +
-        '<td class="col-hide-sm"><span class="piu-tbl-meta">' + esc(proxyTxt + ipTag + ' · ' + concTxt) + '</span></td>' +
-        '<td><span class="piu-tbl-meta">' + esc(usageCell) + '</span></td>' +
+        '<td class="col-hide-md">' + shareCell + '</td>' +
+        '<td class="col-hide-sm"><div class="piu-tbl-exit" title="' + esc(exitTip) + '"><span class="piu-tbl-exit-txt">' + esc(proxyShortTxt) + '</span><span class="piu-tbl-conc">' + esc(concTxt) + '</span></div></td>' +
+        '<td><div class="piu-tbl-usage" title="' + esc(usageTip) + '"><span class="piu-tbl-usage-main">' + esc(usageMain) + '</span>' + (usageSub ? '<span class="piu-tbl-usage-sub' + (expWarn ? ' warn' : '') + '">' + esc(usageSub) + '</span>' : '') + '</div></td>' +
         '<td style="text-align:right"><div class="piu-tbl-acts">' +
         (isReady ? '<button type="button" class="icon-btn' + (a.quotaRefreshing ? ' spin' : '') + '" data-piu-act="sync_quota" data-piu-id="' + esc(a.id) + '" aria-label="刷新额度" title="刷新额度">' + svg('refresh-cw') + '</button>' : '') +
         (canSetActive ? '<button type="button" class="icon-btn" data-piu-act="set_active" data-piu-id="' + esc(a.id) + '" aria-label="设为当前主力" title="设为当前主力">' + svg('circle-dot') + '</button>' : '') +
@@ -8101,8 +8188,10 @@ function renderPiUltraMainQuota(d, selAcc, fromPoll = false) {
         '</div></td></tr>';
     }).join('');
     const tableHTML = toolbarHTML +
-      '<div class="piu-acc-table-wrap"><table class="piu-acc-table"><thead><tr>' +
-      '<th>账号</th><th>月度余量</th><th class="col-hide-sm">已用占比</th><th class="col-hide-sm">出口 · 并发</th><th>累计用量 · 余期</th><th style="text-align:right">操作</th>' +
+      '<div class="piu-acc-table-wrap"><table class="piu-acc-table">' +
+      '<colgroup><col class="col-acc"><col class="col-quota"><col class="col-share col-hide-md"><col class="col-exit col-hide-sm"><col class="col-usage"><col class="col-acts"></colgroup>' +
+      '<thead><tr>' +
+      '<th>账号</th><th>月度余量</th><th class="col-hide-md">已用占比</th><th class="col-hide-sm">出口 · 并发</th><th>累计用量</th><th style="text-align:right">操作</th>' +
       '</tr></thead><tbody>' + rowsHTML + '</tbody></table></div>';
     if (setHTML('quota-multi', tableHTML, fromPoll)) hydrateIcons(wrap);
     return;

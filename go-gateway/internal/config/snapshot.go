@@ -659,9 +659,9 @@ func LoadFromEnv() *Snapshot {
 		PiBin:                           EnvStr("AGY_PI_BIN", "pi"),
 		PiAccountsDir:                   EnvStr("AGY_PI_ACCOUNTS_DIR", filepath.Join(home, "runtime", "pi-accounts")),
 		PiUseDefaultAgentDir:            EnvBool("AGY_PI_USE_DEFAULT_AGENT_DIR", true),
-		PiMaxWorkers:                    EnvInt("AGY_PI_MAX_WORKERS", 12),
+		PiMaxWorkers:                    EnvInt("AGY_PI_MAX_WORKERS", 24),
 		PiIdleTtlSec:                    EnvInt("AGY_PI_IDLE_TTL_SEC", 600),
-		PiInteractionContinuation:       EnvBool("AGY_PI_INTERACTION_CONTINUATION", true),
+		PiInteractionContinuation:       EnvBool("AGY_PI_INTERACTION_CONTINUATION", false),
 	}
 }
 

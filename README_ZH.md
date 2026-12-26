@@ -240,7 +240,7 @@ curl -sS "http://127.0.0.1:18890/v1beta/models/gemini-4-hydrogen:generateContent
 
 - **跨工具复用同一份额度**：`Claude Code`、`Codex`、`Cursor`、`Pi`、`OpenCode` 通过内置 `pi_ultra_bridge.js` 工具挂起中继，继续使用各自原生工具链与多轮上下文。
 - **多账号余量均衡与地区探活**：在 `:18891` -> **Pi Ultra** 管理多个 Ultra 账号，分号绑定代理并探测真实出口 IP 与 Google 地区可用性（自动拦阻 `HK` 等受限出口），按官方 Gemini API 单价追踪消耗，支持 `quota-balanced`（余量优先）、`round-robin`、`least-loaded`、`priority-weighted` 与 `manual-active` 五种策略。
-- **多轮 KV 缓存延续与流前自愈**：内置 Google Interactions 服务端会话延续（`store: true` + `previous_interaction_id` + 增量 `input`，`AGY_PI_INTERACTION_CONTINUATION=true`）稳定多轮前缀缓存命中；遇到 `429`、地区受限、代理抖动、快速 `503` 高负载或偶发 `malformed response` 时自动在首包前换区重试。
+- **多轮暖复用与流前自愈**：在多轮对话与工具挂起恢复间复用常驻 `pi --mode rpc` 会话（默认 `AGY_PI_INTERACTION_CONTINUATION=false` 以规避 Google Interactions `store=true` 持久化额外延迟，保留按需开启开关），无条件禁用 `pi` 内部自动重试以杜绝流式响应拼接损坏；遇到 `429`（含 `parked_resume`）、地区受限、代理抖动、快速 `503` 高负载或偶发 `malformed response` 时在首包前自动换号重试。
 
 ### 支持的 `pi-ultra/*` 模型
 
@@ -411,7 +411,7 @@ curl -sS http://127.0.0.1:18890/v1/images/edits \
 | `AGY_PER_ACCOUNT_MAX_INFLIGHT` | `1` | 多号池单账号并发请求上限（默认 `1` 串行化单号流量；`0` 关闭） |
 | `AGY_POOL_HALT_ON_TOS` / `VERIFY_THRESHOLD` | `true` / `2` | 任一号命中 ToS `403` 或 24h 内 `>=2` 个不同账号命中 `verification_required` 时全池停流，面板支持 `POST /api/pool/resume` 恢复 |
 | `AGY_UTILITY_LOCAL_FASTPATH` / `REUSE_SESSION` / `UPSTREAM_*` | `true` / `true` / *(空)* | 通用三层机械短请求治理：Tier 1 本地标题/`isNewTopic` 合成、Tier 2 可选外接 OpenAI/Anthropic/Gemini/Ollama 或 `pi-ultra` 分流、Tier 3 租户隔离单槽 `util:pool:` 暖会话复用（12 轮轮换） |
-| `AGY_PI_ULTRA_ENABLED` / `AGY_PI_BIN` / `AGY_PI_MAX_WORKERS` / `AGY_PI_IDLE_TTL_SEC` / `AGY_PI_INTERACTION_CONTINUATION` | `auto` / `pi` / `12` / `600` / `true` | 隔离 `pi-ultra/*` 通道参数，含独立账号目录（`AGY_PI_ACCOUNTS_DIR`）与 Google Interactions 服务端会话延续开关 |
+| `AGY_PI_ULTRA_ENABLED` / `AGY_PI_BIN` / `AGY_PI_MAX_WORKERS` / `AGY_PI_IDLE_TTL_SEC` / `AGY_PI_INTERACTION_CONTINUATION` | `auto` / `pi` / `24` / `600` / `false` | 隔离 `pi-ultra/*` 通道参数，含独立账号目录（`AGY_PI_ACCOUNTS_DIR`）与可选 Google Interactions 服务端会话延续开关（默认关闭以规避 `store=true` 延迟） |
 | `AGY_DASHBOARD_PASSWORD_FILE` / `AGY_CLIENT_KEYS_FILE` | *(可选)* | `:18891` 管理密码（支持 `sha256:` 摘要）与客户端 Key 存储路径 |
 | `AGY_DASHBOARD_PEERS` / `AGY_PROXY_PRESETS_FILE` | *(可选)* | 多节点联邦查看（`id\|名称\|url\|key;...`）与命名代理池预设文件路径 |
 | `AGY_ALERT_WEBHOOK_URL` | *(空)* | 异步脱敏安全告警 Webhook（覆盖 `tos_tripped`/`verification_required`/`pool_halted`，自动适配飞书与通用 JSON） |
@@ -490,6 +490,11 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.9.4` (2026-12-26)**：Pi Ultra 流式保活心跳、缓存感知调度、Claude Code Hook 兼容与 `pi 1.11.0` 加固（含 `v2.9.2` - `v2.9.4` 累计演进）：
+  - **四协议 SSE 分段保活心跳与流前 `401` 跨号自愈**：首包探测设 `18s` 上限并每 `15s` 发送 SSE 保活心跳（`: ping`、Anthropic `event: ping` 及 Gemini 长思考/工具流静默心跳），避免深度思考触发下游 60s/90s/180s `499` 断连且不干扰真实 TTFT 统计；心跳提交后遇错自动输出规范协议错误帧（含 Responses `response.created` -> `response.in_progress` -> `response.failed`）。新增首包前 `401 authentication_error` 跨号透明切换（严守 `403` ToS 不跨号防连坐），并为 `AbortBestEffort` 补齐轮次归属守卫与 `4s` 落定回收看门狗。
+  - **缓存感知 `quota-balanced` 与 Malformed 连续换号**：`quota-balanced` 按账号近 7 天非冷启加权缓存命中效率 (`[0.30, 1.00]`) 综合选号，换绑不同 Google 账号时自动重置统计窗口；遇 `malformed response` 立即淘汰当前 worker，同会话连续 2 次触发自动换号避让。
+  - **Claude Code Hook 兼容、TTFT 降延迟与取令牌代理加固**：折叠 Anthropic `messages[]` 中 `role: "system"` 消息（兼容 Claude Code `hookSpecificOutput.additionalContext`）以保全 `LastUserText`、`warm_reuse` 与 `parked_resume`；默认 `AGY_PI_INTERACTION_CONTINUATION=false`、`AGY_PI_MAX_WORKERS=24` 并无条件关闭 `pi` 内部 `auto_retry`（降低首字延迟并杜绝流式拼接损坏）；为 `pi auth print-bearer-token` 注入 `NODE_USE_ENV_PROXY=1`、`NODE_OPTIONS=--network-family-autoselection-attempt-timeout=2000`、`--min-expiry 1m` 与 3 次暂态重试，升级 `deploy/Dockerfile` `PI_AGENT_VERSION=1.11.0`，并优化 `:18891` Pi Ultra 矩阵排版与别名清空重置体验。
+- **`v2.9.1` (2026-12-21)**：Pi Ultra OAuth 账号新增通过官方 OIDC UserInfo（经账号独立 fail-closed 代理、永不直读 `auth.json`）自动识别 Google 邮箱与名称，并在 `:18891` 全视图自动展示。
 - **`v2.9.0` (2026-12-21)**：零泄露 ACP 风控加固、`agy 1.6.1` 对齐与通用三层机械短请求治理：
   - **零 Token ACP 额度探测与协议去指纹**：主力额度查询切换为 ACP 内置 `/usage`（0 `play.googleapis.com`、0 `github.com`、0 Token），回退走 `agy usage --json`；旧 `/credits` 默认门控关闭（`AGY_ALLOW_LEGACY_CREDITS_PROBE=false`）；退役 `agy models` 改由 0-token ACP `session/new` `configOptions` 发现模型；默认 `AGY_ACP_CLIENT_INFO_MODE=omit` 与 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`；停流/ToS/验证状态硬静默探测；直接消费 ACP 原生 `usage_update._meta.antigravity.turnUsage`。
   - **多号出口 IP 去重与安全默认基线**：默认策略切换为 `fill-first`、`PreStreamFailover=false` 与 `AGY_PER_ACCOUNT_MAX_INFLIGHT=1`；新增跨全池活跃账号的 `AGY_EGRESS_IP_DEDUP_GUARD=true`（加盐 SHA-256 摘要，零明文 IP 落盘）以及按代理地区对齐子进程 `TZ`/`LANG`。

@@ -99,14 +99,16 @@ type piParkedToolCall struct {
 }
 
 type piActiveTurn struct {
-	mu           sync.Mutex
-	ch           chan piStreamEvent
-	consumerDone chan struct{}
-	consumerOff  bool
-	closed       bool
-	lastErrorMsg string
-	sawToolUse   bool
-	lastUsage    piUsageSummary
+	mu               sync.Mutex
+	ch               chan piStreamEvent
+	consumerDone     chan struct{}
+	consumerOff      bool
+	closed           bool
+	emittedOutput    bool
+	firstStepStartAt time.Time
+	lastErrorMsg     string
+	sawToolUse       bool
+	lastUsage        piUsageSummary
 }
 
 func newPiActiveTurn() *piActiveTurn {
@@ -114,6 +116,44 @@ func newPiActiveTurn() *piActiveTurn {
 		ch:           make(chan piStreamEvent, 1024),
 		consumerDone: make(chan struct{}),
 	}
+}
+
+func (t *piActiveTurn) noteStepStart(ts time.Time) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	if t.firstStepStartAt.IsZero() {
+		t.firstStepStartAt = ts
+	}
+	t.mu.Unlock()
+}
+
+func (t *piActiveTurn) FirstStepStartAt() time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.firstStepStartAt
+}
+
+func (t *piActiveTurn) noteOutput() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.emittedOutput = true
+	t.mu.Unlock()
+}
+
+func (t *piActiveTurn) HasEmittedOutput() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.emittedOutput
 }
 
 func (t *piActiveTurn) CloseConsumer() {
@@ -174,7 +214,8 @@ type PiUltraWorker struct {
 	dead              bool
 	busy              bool
 	lastUsed          time.Time
-	lastHistoryHash   string
+	spawnMs           int64
+	lastHistoryHashes []string
 	lastMsgCount      int
 	clientID          string
 	clientLabel       string
@@ -225,7 +266,7 @@ type PiUltraWorkerPool struct {
 
 func NewPiUltraWorkerPool(mgr *PiUltraManager, piBin, baseDir string, maxWorkers int, idleTTL time.Duration) *PiUltraWorkerPool {
 	if maxWorkers < 1 {
-		maxWorkers = 12
+		maxWorkers = 24
 	}
 	if idleTTL < 30*time.Second {
 		idleTTL = 600 * time.Second
@@ -376,6 +417,38 @@ func (p *PiUltraWorkerPool) LiveWorkerCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return len(p.workers)
+}
+
+// EvictWorker unlinks and closes a single worker (e.g. after a malformed response) so future
+// retries start cleanly instead of reusing a poisoned session state.
+func (p *PiUltraWorkerPool) EvictWorker(w *PiUltraWorker, reason string) {
+	if p == nil || w == nil {
+		return
+	}
+	removed := false
+	p.mu.Lock()
+	if cur, ok := p.workers[w.id]; ok && cur == w {
+		delete(p.workers, w.id)
+		p.unlinkWorkerLocked(w)
+		removed = true
+	}
+	p.mu.Unlock()
+	if !removed {
+		return
+	}
+	w.mu.Lock()
+	model, turns, reuses := w.modelID, w.turnsCount, w.sessionReuses
+	w.mu.Unlock()
+	LogEvent("PIU_WORKER_EVICT", fmt.Sprintf("Evicted pi-ultra worker %s (%s)", w.id, reason), map[string]any{
+		"workerId":   w.id,
+		"accountId":  w.accountID,
+		"model":      model,
+		"sessionKey": w.sessionKey,
+		"reason":     reason,
+		"turns":      turns,
+		"reuses":     reuses,
+	})
+	go w.Close()
 }
 
 func (p *PiUltraWorkerPool) StopAccountWorkers(accountID string) {
@@ -622,12 +695,14 @@ func (p *PiUltraWorkerPool) AcquireWorker(ctx context.Context, acc *PiUltraAccou
 		"thinking":    thinking,
 		"sessionKey":  sessionKey,
 		"convRoot":    convRootHash,
+		"spawnMs":     w.spawnMs,
 		"liveWorkers": activeCount,
 	})
 	return w, false, nil
 }
 
 func (p *PiUltraWorkerPool) spawnWorker(ctx context.Context, acc *PiUltraAccount, proxyURL, callerScope, sessionKey, upstreamModel, thinking, bridgeURL, bridgePath string) (*PiUltraWorker, error) {
+	tSpawn := time.Now()
 	workerID := "piw_" + randomHex(8)
 	token := randomHex(32)
 
@@ -707,14 +782,43 @@ func (p *PiUltraWorkerPool) spawnWorker(ctx context.Context, acc *PiUltraAccount
 	go w.drainStderr(stderr)
 	go w.readStdoutLoop(stdout, p)
 
-	// Confirm worker RPC loop is live via get_state.
+	// Confirm worker RPC loop is live via get_state, then unconditionally disable pi's internal
+	// auto_retry so pre-stream failover is controlled strictly by the gateway and mid-stream retries
+	// can never splice a second response onto an already-started SSE stream.
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if _, err := w.sendCommand(initCtx, map[string]any{"type": "get_state"}); err != nil {
 		w.Close()
 		return nil, fmt.Errorf("pi worker failed startup handshake: %w (stderr: %s)", err, w.recentStderr())
 	}
+	if _, arErr := w.sendCommand(initCtx, map[string]any{"type": "set_auto_retry", "enabled": false}); arErr != nil {
+		w.mu.Lock()
+		dead := w.dead
+		w.mu.Unlock()
+		if dead || ctx.Err() != nil || errors.Is(arErr, context.Canceled) || errors.Is(arErr, context.DeadlineExceeded) {
+			w.Close()
+			return nil, fmt.Errorf("pi worker failed auto_retry disable during startup: %w", arErr)
+		}
+		LogEvent("PIU_AUTO_RETRY_DISABLE_WARN", fmt.Sprintf("pi worker %s set_auto_retry=false failed: %v", w.id, arErr), map[string]any{
+			"workerId":  w.id,
+			"accountId": acc.ID,
+			"err":       redactAccountErrorString(arErr.Error(), w.proxyURL),
+		})
+	}
+	w.spawnMs = time.Since(tSpawn).Milliseconds()
 	return w, nil
+}
+
+func (w *PiUltraWorker) matchesHistoryHashLocked(h string) bool {
+	if h == "" || len(w.lastHistoryHashes) == 0 {
+		return false
+	}
+	for _, cand := range w.lastHistoryHashes {
+		if cand == h {
+			return true
+		}
+	}
+	return false
 }
 
 func (w *PiUltraWorker) drainStderr(r io.Reader) {
@@ -922,25 +1026,105 @@ func (w *PiUltraWorker) handleRPCLine(raw []byte, pool *PiUltraWorkerPool) {
 			return
 		}
 		switch ame.Type {
+		case "thinking_start", "text_start":
+			// Track when upstream finishes prefill and opens its first step without flushing HTTP 200 SSE headers early.
+			turn.noteStepStart(time.Now())
 		case "text_delta":
 			if ame.Delta != "" {
+				turn.noteStepStart(time.Now())
+				turn.noteOutput()
 				turn.emit(piStreamEvent{Kind: "text_delta", Index: ame.ContentIndex, Delta: ame.Delta})
 			}
 		case "thinking_delta":
 			if ame.Delta != "" {
+				turn.noteStepStart(time.Now())
+				turn.noteOutput()
 				turn.emit(piStreamEvent{Kind: "thinking_delta", Index: ame.ContentIndex, Delta: ame.Delta})
 			}
 		case "toolcall_start":
+			turn.noteStepStart(time.Now())
+			turn.noteOutput()
 			turn.emit(piStreamEvent{Kind: "toolcall_start", Index: ame.ContentIndex, ToolCallID: ame.ID, ToolName: ame.ToolName})
 		case "toolcall_delta":
 			if ame.Delta != "" {
+				turn.noteOutput()
 				turn.emit(piStreamEvent{Kind: "toolcall_delta", Index: ame.ContentIndex, Delta: ame.Delta})
 			}
 		case "toolcall_end":
 			if ame.ToolCall != nil {
+				turn.noteOutput()
 				turn.emit(piStreamEvent{Kind: "toolcall_end", Index: ame.ContentIndex, ToolCallID: ame.ToolCall.ID, ToolName: ame.ToolCall.Name, ToolCall: ame.ToolCall})
 			}
 		}
+
+	case "auto_retry_start":
+		var ar struct {
+			Attempt      int    `json:"attempt"`
+			MaxAttempts  int    `json:"maxAttempts"`
+			DelayMs      int64  `json:"delayMs"`
+			ErrorMessage string `json:"errorMessage"`
+		}
+		_ = json.Unmarshal(raw, &ar)
+		safeErr := redactAccountErrorString(strings.TrimSpace(ar.ErrorMessage), w.proxyURL)
+		if safeErr == "" {
+			safeErr = "pi internal auto_retry triggered"
+		}
+		w.mu.Lock()
+		turn := w.activeTurn
+		w.activeTurn = nil
+		w.lastHistoryHashes = nil
+		w.lastMsgCount = 0
+		modelID := w.modelID
+		w.lastUsed = time.Now()
+		w.mu.Unlock()
+
+		// Unlink from pool (preserving p.mu -> w.mu lock order) and retire the worker so an
+		// unexpected retry can neither race with nor splice onto any subsequent session turn.
+		pool.mu.Lock()
+		if pool.workers[w.id] == w {
+			delete(pool.workers, w.id)
+		}
+		pool.unlinkWorkerLocked(w)
+		pool.mu.Unlock()
+
+		emitted := turn != nil && turn.HasEmittedOutput()
+		LogEvent("PIU_AUTO_RETRY", fmt.Sprintf("pi worker %s emitted unexpected auto_retry_start (attempt %d/%d, delay %dms); retiring worker", w.id, ar.Attempt, ar.MaxAttempts, ar.DelayMs), map[string]any{
+			"workerId":      w.id,
+			"accountId":     w.accountID,
+			"model":         modelID,
+			"attempt":       ar.Attempt,
+			"maxAttempts":   ar.MaxAttempts,
+			"delayMs":       ar.DelayMs,
+			"emittedOutput": emitted,
+			"hadActiveTurn": turn != nil,
+			"err":           safeErr,
+		})
+		if turn != nil {
+			turn.mu.Lock()
+			if turn.lastErrorMsg == "" {
+				turn.lastErrorMsg = safeErr
+			}
+			usage := turn.lastUsage
+			turn.mu.Unlock()
+			turn.emit(piStreamEvent{Kind: "error", ErrorMsg: safeErr, Usage: usage})
+			turn.closeOnce()
+		}
+		go w.Close()
+
+	case "auto_retry_end":
+		var arEnd struct {
+			Success    bool   `json:"success"`
+			Attempt    int    `json:"attempt"`
+			FinalError string `json:"finalError"`
+		}
+		_ = json.Unmarshal(raw, &arEnd)
+		LogEvent("PIU_AUTO_RETRY_END", fmt.Sprintf("pi worker %s auto_retry_end (success=%v, attempt=%d)", w.id, arEnd.Success, arEnd.Attempt), map[string]any{
+			"workerId":  w.id,
+			"accountId": w.accountID,
+			"success":   arEnd.Success,
+			"attempt":   arEnd.Attempt,
+			"err":       redactAccountErrorString(strings.TrimSpace(arEnd.FinalError), w.proxyURL),
+		})
 
 	case "message_end":
 		var msg struct {
@@ -966,14 +1150,40 @@ func (w *PiUltraWorker) handleRPCLine(raw []byte, pool *PiUltraWorkerPool) {
 		}
 		turn.mu.Lock()
 		turn.lastUsage = msg.Usage
-		if msg.StopReason == "error" {
+		prevErr := turn.lastErrorMsg
+		turn.mu.Unlock()
+
+		// Terminate activeTurn immediately on error/aborted so no subsequent retry deltas can
+		// splice onto the client stream and pre-stream failover fires without waiting for agent_settled.
+		if msg.StopReason == "error" || msg.StopReason == "aborted" {
 			errMsg := strings.TrimSpace(msg.ErrorMessage)
 			if errMsg == "" {
-				errMsg = "pi upstream returned stopReason=error"
+				errMsg = prevErr
 			}
-			turn.lastErrorMsg = redactAccountErrorString(errMsg, w.proxyURL)
+			if errMsg == "" {
+				if msg.StopReason == "aborted" {
+					errMsg = "pi turn aborted"
+				} else {
+					errMsg = "pi upstream returned stopReason=error"
+				}
+			}
+			safeErr := redactAccountErrorString(errMsg, w.proxyURL)
+			turn.mu.Lock()
+			turn.lastErrorMsg = safeErr
+			turn.mu.Unlock()
+			w.activeTurn = nil
+			w.lastHistoryHashes = nil
+			w.lastMsgCount = 0
+			w.lastUsed = time.Now()
+			w.mu.Unlock()
+			turn.emit(piStreamEvent{
+				Kind:     "error",
+				ErrorMsg: safeErr,
+				Usage:    msg.Usage,
+			})
+			turn.closeOnce()
+			return
 		}
-		turn.mu.Unlock()
 
 		if msg.StopReason == "toolUse" {
 			toolCalls := make([]piEmittedToolCall, 0, len(msg.Content))
@@ -1025,6 +1235,8 @@ func (w *PiUltraWorker) handleRPCLine(raw []byte, pool *PiUltraWorkerPool) {
 		// For normal terminal stop / length: emit turn_done right away, keep busy until agent_settled.
 		if msg.StopReason == "stop" || msg.StopReason == "length" {
 			w.activeTurn = nil
+			w.lastHistoryHashes = nil
+			w.lastMsgCount = 0
 			w.lastUsed = time.Now()
 			w.mu.Unlock()
 			turn.emit(piStreamEvent{
@@ -1246,6 +1458,8 @@ func (p *PiUltraWorkerPool) ResumeParkedTools(w *PiUltraWorker, results []piTool
 	turn := newPiActiveTurn()
 	w.activeTurn = turn
 	w.busy = true
+	w.lastHistoryHashes = nil
+	w.lastMsgCount = 0
 	w.sessionReuses++
 	if w.settledCh == nil {
 		w.settledCh = make(chan struct{})
@@ -1298,7 +1512,7 @@ func (p *PiUltraWorkerPool) ResumeParkedTools(w *PiUltraWorker, results []piTool
 func (w *PiUltraWorker) StartTurn(ctx context.Context, upstreamModel, thinking string, cfg *piTurnConfigPayload, promptText string, images []piImageInput, resetSession bool) (*piActiveTurn, error) {
 	if resetSession {
 		w.mu.Lock()
-		w.lastHistoryHash = ""
+		w.lastHistoryHashes = nil
 		w.lastMsgCount = 0
 		w.mu.Unlock()
 		if _, err := w.sendCommand(ctx, map[string]any{"type": "new_session"}); err != nil {
@@ -1341,6 +1555,8 @@ func (w *PiUltraWorker) StartTurn(ctx context.Context, upstreamModel, thinking s
 	w.mu.Lock()
 	w.pendingCfg = cfg
 	w.activeTurn = turn
+	w.lastHistoryHashes = nil
+	w.lastMsgCount = 0
 	clear(w.earlyToolResults)
 	if w.settledCh == nil {
 		w.settledCh = make(chan struct{})
@@ -1386,12 +1602,46 @@ func (w *PiUltraWorker) releaseIdle() {
 	w.mu.Unlock()
 }
 
-func (w *PiUltraWorker) AbortBestEffort() {
+// Overridable in unit tests.
+var piAbortSettleTimeout = 4 * time.Second
+
+func (w *PiUltraWorker) AbortBestEffort(expectedTurn *piActiveTurn) {
+	if w == nil {
+		return
+	}
 	w.mu.Lock()
-	w.lastHistoryHash = ""
+	if w.dead || (!w.busy && w.settledCh == nil) || (expectedTurn != nil && w.activeTurn != expectedTurn) {
+		w.mu.Unlock()
+		return
+	}
+	w.lastHistoryHashes = nil
 	w.lastMsgCount = 0
+	settledCh := w.settledCh
 	w.mu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_, _ = w.sendCommand(ctx, map[string]any{"type": "abort"})
+	if _, err := w.sendCommand(ctx, map[string]any{"type": "abort"}); err != nil {
+		go w.Close()
+		return
+	}
+	if settledCh != nil && piAbortSettleTimeout > 0 {
+		go func(ch <-chan struct{}, done <-chan struct{}, timeout time.Duration) {
+			timer := time.NewTimer(timeout)
+			defer timer.Stop()
+			select {
+			case <-ch:
+			case <-done:
+			case <-timer.C:
+				select {
+				case <-ch:
+					return
+				case <-done:
+					return
+				default:
+					w.Close()
+				}
+			}
+		}(settledCh, w.doneCh, piAbortSettleTimeout)
+	}
 }

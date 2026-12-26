@@ -37,6 +37,8 @@ var (
 	piUltraUserInfoURLMu      sync.RWMutex
 	piUltraQuotaCacheTTL      = 10 * time.Minute
 	piUltraQuotaForceDebounce = 30 * time.Second
+	piBearerTokenCmdTimeout   = 20 * time.Second
+	piBearerTokenRetryBase    = 900 * time.Millisecond
 	piQuotaModelIDPattern     = regexp.MustCompile(`^[A-Za-z0-9._/-]{1,160}$`)
 	piGenericAccountLabelRe   = regexp.MustCompile(`^(?:google\s+ai\s+)?ultra(?:\s*#|\s+|[-_])?\d+$|^pi(?:\s*#|\s+|[-_])?\d+$`)
 )
@@ -524,6 +526,9 @@ func shouldAutoFillPiAccountLabel(label, accountID, prevEmail string) bool {
 	if piGenericAccountLabelRe.MatchString(strings.ToLower(lbl)) {
 		return true
 	}
+	if sanitizePiAccountEmail(lbl) != "" {
+		return true
+	}
 	if prev := strings.TrimSpace(prevEmail); prev != "" {
 		if strings.EqualFold(lbl, prev) || strings.EqualFold(lbl, piEmailLocalPart(prev)) {
 			return true
@@ -542,6 +547,13 @@ func applyPiAccountIdentityLocked(acc *PiUltraAccount, email, accountName, prevE
 	}
 	cleanName := sanitizePiAccountName(accountName)
 	changed := false
+	prevTrim := strings.TrimSpace(prevEmail)
+	if prevTrim != "" && !strings.EqualFold(prevTrim, cleanEmail) {
+		// Account slot was swapped to a different Google identity: reset rolling cache
+		// efficiency window so the new account gets an unbiased probe period.
+		acc.CacheStatsResetAt = time.Now().Unix()
+		changed = true
+	}
 	if acc.Email != cleanEmail {
 		acc.Email = cleanEmail
 		changed = true
@@ -651,6 +663,15 @@ func (m *PiUltraManager) RefreshAccountIdentityCtx(parentCtx context.Context, id
 	m.mu.RUnlock()
 
 	if !force && accCopy.Email != "" {
+		if shouldAutoFillPiAccountLabel(accCopy.Label, accCopy.ID, "") && accCopy.Label != accCopy.Email {
+			m.mu.Lock()
+			if cur, ok := m.accounts[cleanID]; ok && cur != nil && cur.Email == accCopy.Email {
+				if applyPiAccountIdentityLocked(cur, cur.Email, cur.AccountName, "") {
+					_ = m.saveAccountsLocked()
+				}
+			}
+			m.mu.Unlock()
+		}
 		return accCopy.Email, accCopy.AccountName, nil
 	}
 	if accCopy.AuthStatus == "not_ready" || accCopy.AuthStatus == "invalid" {
@@ -708,32 +729,118 @@ func (m *PiUltraManager) RefreshAccountIdentityCtx(parentCtx context.Context, id
 	return email, name, nil
 }
 
-func (m *PiUltraManager) obtainPiBearerToken(parentCtx context.Context, piBin, agentDir string, acc *PiUltraAccount, proxyURL string) (string, error) {
-	args := make([]string, 0, 8)
-	if agentDir != "" {
-		args = append(args, "--agent-dir", agentDir)
+func stripNodeProxyWarningLines(raw string) string {
+	if raw == "" {
+		return ""
 	}
-	args = append(args, "auth", "print-bearer-token", "--provider", PiUltraProviderID)
+	lines := strings.Split(raw, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.Contains(trimmed, "[UNDICI-EHPA]") || strings.Contains(trimmed, "node --trace-warnings") {
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	return strings.Join(kept, " | ")
+}
 
-	ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
-	defer cancel()
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd := exec.CommandContext(ctx, piBin, args...)
-	cmd.Stdin = nil
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
-	cmd.Env = m.buildPiSubprocessEnv(acc, proxyURL, nil)
-	err := cmd.Run()
+func isTransientPiBearerTokenErr(msg string) bool {
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "not configured") ||
+		strings.Contains(lower, "no credentials") ||
+		strings.Contains(lower, "not logged in") ||
+		strings.Contains(lower, "unknown provider") ||
+		strings.Contains(lower, "unknown option") {
+		return false
+	}
+	return strings.Contains(lower, "failed to resolve credential") ||
+		strings.Contains(lower, "elocked") ||
+		strings.Contains(lower, "lock") ||
+		strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "deadline exceeded") ||
+		strings.Contains(lower, "fetch failed") ||
+		strings.Contains(lower, "econnreset") ||
+		strings.Contains(lower, "socket hang up") ||
+		strings.Contains(lower, "tls")
+}
+
+func (m *PiUltraManager) obtainPiBearerToken(parentCtx context.Context, piBin, agentDir string, acc *PiUltraAccount, proxyURL string) (string, error) {
+	runOnce := func(withMinExpiry bool) (string, string, error) {
+		args := make([]string, 0, 10)
+		if agentDir != "" {
+			args = append(args, "--agent-dir", agentDir)
+		}
+		args = append(args, "auth", "print-bearer-token", "--provider", PiUltraProviderID)
+		if withMinExpiry {
+			// pi CLI defaults --min-expiry to 30m, which rejects accounts whose Google OAuth
+			// access token TTL is shorter than 30m ("OAuth refresh returned a token that expires
+			// too soon" -> "Failed to resolve credential"). Quota + UserInfo probes only need <15s.
+			args = append(args, "--min-expiry", "1m")
+		}
+
+		ctx, cancel := context.WithTimeout(parentCtx, piBearerTokenCmdTimeout)
+		defer cancel()
+		var stdoutBuf, stderrBuf bytes.Buffer
+		cmd := exec.CommandContext(ctx, piBin, args...)
+		cmd.Stdin = nil
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		cmd.Env = m.buildPiSubprocessEnv(acc, proxyURL, nil)
+		err := cmd.Run()
+		if err != nil && ctx.Err() == context.DeadlineExceeded && parentCtx.Err() == nil {
+			err = fmt.Errorf("%w: %v", context.DeadlineExceeded, err)
+		}
+		return stdoutBuf.String(), stderrBuf.String(), err
+	}
+
+	var stdoutStr, stderrStr string
+	var err error
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		stdoutStr, stderrStr, err = runOnce(true)
+		if err != nil && strings.Contains(strings.ToLower(stderrStr), "unknown option") && strings.Contains(strings.ToLower(stderrStr), "min-expiry") {
+			stdoutStr, stderrStr, err = runOnce(false)
+		}
+		if err == nil {
+			break
+		}
+		cleanErr := stripNodeProxyWarningLines(stderrStr)
+		if cleanErr == "" {
+			cleanErr = err.Error()
+		}
+		if attempt < maxAttempts-1 && isTransientPiBearerTokenErr(cleanErr) && parentCtx.Err() == nil {
+			backoff := piBearerTokenRetryBase * time.Duration(attempt+1)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-parentCtx.Done():
+				timer.Stop()
+			case <-timer.C:
+				continue
+			}
+		}
+		break
+	}
 	if err != nil {
-		msg := strings.TrimSpace(stderrBuf.String())
+		msg := stripNodeProxyWarningLines(stderrStr)
 		if msg == "" {
 			msg = err.Error()
 		}
-		msg = redactProbeError(truncateRunes(msg, 220), proxyURL, acc.Proxy)
+		rawProxy := ""
+		if acc != nil {
+			rawProxy = acc.Proxy
+		}
+		msg = truncateRunes(redactProbeError(msg, proxyURL, rawProxy), 220)
+		if strings.Contains(strings.ToLower(msg), "failed to resolve credential") {
+			return "", fmt.Errorf("pi print-bearer-token failed: %s (OAuth 令牌刷新失败，可能是代理节点瞬时波动或 7 天授权已过期，请稍后重试或重新登录)", msg)
+		}
 		return "", fmt.Errorf("pi print-bearer-token failed: %s", msg)
 	}
 	// Official CLI prints the bare token on stdout; parse stdout only so stderr warnings never corrupt it.
-	lines := strings.Split(strings.TrimSpace(stdoutBuf.String()), "\n")
+	lines := strings.Split(strings.TrimSpace(stdoutStr), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		tok := strings.TrimSpace(lines[i])
 		if tok != "" {
@@ -747,6 +854,10 @@ func (m *PiUltraManager) obtainPiBearerToken(parentCtx context.Context, piBin, a
 }
 
 func (m *PiUltraManager) storeQuotaFailure(accountID, safeErr string, nowUnix int64) *PiUltraQuotaSnapshot {
+	LogEvent("PIU_QUOTA_ERR", fmt.Sprintf("pi-ultra %s quota refresh failed: %s", accountID, safeErr), map[string]any{
+		"accountId": accountID,
+		"err":       safeErr,
+	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, ok := m.accounts[accountID]

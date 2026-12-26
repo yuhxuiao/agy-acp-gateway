@@ -23,39 +23,41 @@ const (
 // PiUltraTurnRecord persists one completed (or failed) pi-ultra/* request for main-dashboard
 // telemetry, per-account window aggregation, and call-log inspection.
 type PiUltraTurnRecord struct {
-	ID              string  `json:"id"`
-	TsMs            int64   `json:"tsMs"`
-	TsISO           string  `json:"ts"`
-	AccountID       string  `json:"accountId"`
-	AccountLabel    string  `json:"accountLabel,omitempty"`
-	Protocol        string  `json:"protocol"`
-	ClientID        string  `json:"clientId"`
-	ClientLabel     string  `json:"clientLabel"`
-	SessionKey      string  `json:"sessionKey,omitempty"`
-	WorkerID        string  `json:"workerId,omitempty"`
-	TurnIndex       int     `json:"turnIndex,omitempty"`
-	CacheMiss       string  `json:"cacheMiss,omitempty"`
-	ModelID         string  `json:"modelId"`
-	UpstreamModel   string  `json:"upstreamModel"`
-	ModelLabel      string  `json:"modelLabel,omitempty"`
-	ThinkingLevel   string  `json:"thinkingLevel,omitempty"`
-	InputTokens     int64   `json:"inputTokens"`
-	CacheReadTokens int64   `json:"cacheReadTokens"`
-	OutputTokens    int64   `json:"outputTokens"`
-	ReasoningTokens int64   `json:"reasoningTokens"`
-	TotalTokens     int64   `json:"totalTokens"`
-	EstCostUsd      float64 `json:"estCostUsd"`
-	EstSavedUsd     float64 `json:"estSavedUsd"`
-	TTFTMs          int64   `json:"ttftMs"`
-	DurationMs      int64   `json:"durationMs"`
-	DecodeTps       float64 `json:"decodeTps"`
-	StopReason      string  `json:"stopReason"`
-	HTTPStatus      int     `json:"httpStatus"`
-	IsError         bool    `json:"isError,omitempty"`
-	ErrorSummary    string  `json:"errorSummary,omitempty"`
-	Stream          bool    `json:"stream"`
-	ToolCallCount   int     `json:"toolCallCount,omitempty"`
-	FailoverCount   int     `json:"failoverCount,omitempty"`
+	ID               string  `json:"id"`
+	TsMs             int64   `json:"tsMs"`
+	TsISO            string  `json:"ts"`
+	AccountID        string  `json:"accountId"`
+	AccountLabel     string  `json:"accountLabel,omitempty"`
+	Protocol         string  `json:"protocol"`
+	ClientID         string  `json:"clientId"`
+	ClientLabel      string  `json:"clientLabel"`
+	SessionKey       string  `json:"sessionKey,omitempty"`
+	WorkerID         string  `json:"workerId,omitempty"`
+	TurnIndex        int     `json:"turnIndex,omitempty"`
+	CacheMiss        string  `json:"cacheMiss,omitempty"`
+	ModelID          string  `json:"modelId"`
+	UpstreamModel    string  `json:"upstreamModel"`
+	ModelLabel       string  `json:"modelLabel,omitempty"`
+	ThinkingLevel    string  `json:"thinkingLevel,omitempty"`
+	InputTokens      int64   `json:"inputTokens"`
+	CacheReadTokens  int64   `json:"cacheReadTokens"`
+	OutputTokens     int64   `json:"outputTokens"`
+	ReasoningTokens  int64   `json:"reasoningTokens"`
+	TotalTokens      int64   `json:"totalTokens"`
+	EstCostUsd       float64 `json:"estCostUsd"`
+	EstSavedUsd      float64 `json:"estSavedUsd"`
+	SpawnMs          int64   `json:"spawnMs,omitempty"`
+	FirstStepStartMs int64   `json:"firstStepStartMs,omitempty"`
+	TTFTMs           int64   `json:"ttftMs"`
+	DurationMs       int64   `json:"durationMs"`
+	DecodeTps        float64 `json:"decodeTps"`
+	StopReason       string  `json:"stopReason"`
+	HTTPStatus       int     `json:"httpStatus"`
+	IsError          bool    `json:"isError,omitempty"`
+	ErrorSummary     string  `json:"errorSummary,omitempty"`
+	Stream           bool    `json:"stream"`
+	ToolCallCount    int     `json:"toolCallCount,omitempty"`
+	FailoverCount    int     `json:"failoverCount,omitempty"`
 }
 
 // piUltraTelemetryStore persists Pi Ultra turns in <accountsDir>/telemetry.jsonl completely
@@ -114,6 +116,9 @@ func (s *piUltraTelemetryStore) load() {
 		if !rec.IsError && (rec.InputTokens > 0 || rec.CacheReadTokens > 0 || rec.OutputTokens > 0) {
 			rec.EstCostUsd, rec.EstSavedUsd = estimatePiUltraRefCost(rec.UpstreamModel, rec.InputTokens, rec.CacheReadTokens, rec.OutputTokens, rec.TsMs/1000)
 		}
+		if !rec.IsError && rec.OutputTokens > 0 {
+			rec.DecodeTps = computePiDecodeTps(rec.OutputTokens, rec.ReasoningTokens, rec.DurationMs, rec.TTFTMs, rec.FirstStepStartMs)
+		}
 		loaded = append(loaded, rec)
 	}
 	if len(loaded) > piUltraTelemetryMaxRows {
@@ -140,8 +145,8 @@ func (s *piUltraTelemetryStore) Append(rec PiUltraTurnRecord) {
 	if !rec.IsError && (rec.EstCostUsd == 0 && rec.EstSavedUsd == 0) && (rec.InputTokens > 0 || rec.CacheReadTokens > 0 || rec.OutputTokens > 0) {
 		rec.EstCostUsd, rec.EstSavedUsd = estimatePiUltraRefCost(rec.UpstreamModel, rec.InputTokens, rec.CacheReadTokens, rec.OutputTokens, rec.TsMs/1000)
 	}
-	if rec.DecodeTps <= 0 && rec.OutputTokens > 0 {
-		rec.DecodeTps = computePiDecodeTps(rec.OutputTokens, rec.DurationMs, rec.TTFTMs)
+	if !rec.IsError && rec.DecodeTps <= 0 && rec.OutputTokens > 0 {
+		rec.DecodeTps = computePiDecodeTps(rec.OutputTokens, rec.ReasoningTokens, rec.DurationMs, rec.TTFTMs, rec.FirstStepStartMs)
 	}
 	if rec.ModelLabel == "" {
 		rec.ModelLabel = piUltraShortModelLabel(rec.UpstreamModel, rec.ModelID)
@@ -257,18 +262,41 @@ func piMapInt64(m map[string]any, key string) int64 {
 	}
 }
 
-func computePiDecodeTps(outTok, durMs, ttftMs int64) float64 {
+// piDecodeWindowAndTokens selects the physically consistent (tokens, windowMs) pair for
+// post-prefill generation rate:
+//   - When firstStepStartMs is recorded (thinking_start/text_start/toolcall_start), ALL output
+//     tokens (including reasoningTokens) were generated in [firstStepStartMs, durMs].
+//   - For legacy records without firstStepStartMs, reasoningTokens generated before TTFTMs must
+//     not inflate post-TTFT decode TPS, so visible output (outTok - reasonTok) is divided by
+//     (durMs - ttftMs), falling back to end-to-end outTok / durMs when no visible tail exists.
+func piDecodeWindowAndTokens(outTok, reasonTok, durMs, ttftMs, firstStepStartMs int64) (tok int64, winMs int64, postPrefill bool) {
 	if outTok <= 0 || durMs <= 0 {
+		return 0, 0, false
+	}
+	if firstStepStartMs > 0 && durMs > firstStepStartMs {
+		if genWin := durMs - firstStepStartMs; genWin >= 350 {
+			return outTok, genWin, true
+		}
+	}
+	if ttftMs > 0 && durMs > ttftMs {
+		if tailWin := durMs - ttftMs; tailWin >= 350 {
+			if reasonTok <= 0 {
+				return outTok, tailWin, true
+			}
+			if vis := outTok - reasonTok; vis > 0 {
+				return vis, tailWin, true
+			}
+		}
+	}
+	return outTok, durMs, false
+}
+
+func computePiDecodeTps(outTok, reasonTok, durMs, ttftMs, firstStepStartMs int64) float64 {
+	tok, winMs, _ := piDecodeWindowAndTokens(outTok, reasonTok, durMs, ttftMs, firstStepStartMs)
+	if tok <= 0 || winMs <= 0 {
 		return 0
 	}
-	winMs := durMs - ttftMs
-	if winMs < 350 {
-		winMs = durMs
-	}
-	if winMs <= 0 {
-		return 0
-	}
-	v := math.Round((float64(outTok)/(float64(winMs)/1000.0))*10) / 10
+	v := math.Round((float64(tok)/(float64(winMs)/1000.0))*10) / 10
 	if v > 1500 {
 		return 0
 	}
@@ -425,10 +453,11 @@ func aggregatePiWindow(rows []PiUltraTurnRecord, accountFilter string, cutoffMs,
 		}
 		if r.DurationMs > 0 {
 			durSum += r.DurationMs
-			winMs := r.DurationMs - r.TTFTMs
-			if winMs >= 350 && r.OutputTokens > 0 {
-				decodeOutSum += r.OutputTokens
-				decodeMsSum += winMs
+			if decTok, decWin, postPrefill := piDecodeWindowAndTokens(r.OutputTokens, r.ReasoningTokens, r.DurationMs, r.TTFTMs, r.FirstStepStartMs); postPrefill && decTok > 0 && decWin >= 350 {
+				if float64(decTok)/(float64(decWin)/1000.0) <= 1500 {
+					decodeOutSum += decTok
+					decodeMsSum += decWin
+				}
 			}
 		}
 
@@ -459,10 +488,11 @@ func aggregatePiWindow(rows []PiUltraTurnRecord, accountFilter string, cutoffMs,
 		}
 		if r.DurationMs > 0 {
 			ma.durSum += r.DurationMs
-			winMs := r.DurationMs - r.TTFTMs
-			if winMs >= 350 && r.OutputTokens > 0 {
-				ma.decodeOutSum += r.OutputTokens
-				ma.decodeMsSum += winMs
+			if decTok, decWin, postPrefill := piDecodeWindowAndTokens(r.OutputTokens, r.ReasoningTokens, r.DurationMs, r.TTFTMs, r.FirstStepStartMs); postPrefill && decTok > 0 && decWin >= 350 {
+				if float64(decTok)/(float64(decWin)/1000.0) <= 1500 {
+					ma.decodeOutSum += decTok
+					ma.decodeMsSum += decWin
+				}
 			}
 		}
 		if r.CacheReadTokens > 0 && totPrompt > 0 {
@@ -850,4 +880,116 @@ func (m *PiUltraManager) BuildDashboardPayload(forceQuota bool) map[string]any {
 	snap["maxLiveWorkers"] = maxLiveWorkers
 	snap["recentTurns"] = recent
 	return snap
+}
+
+const (
+	piCacheEffWindow          = 7 * 24 * time.Hour
+	piCacheEffMaxSamples      = 120
+	piCacheEffMinSamples      = 8
+	piCacheEffMinPromptTokens = 4000
+	piCacheEffMinMultiplier   = 0.30
+	piCacheEffRefHitRatio     = 0.85
+)
+
+type piAccountCacheEfficiency struct {
+	Samples    int
+	HitRatio   float64 // 0..1 token-weighted warm cache hit ratio
+	Multiplier float64 // 0.30..1.00 quota-balanced effectiveness multiplier
+	Measured   bool
+}
+
+// AccountWarmCacheEfficiency computes token-weighted warm cache efficiency per requested account
+// over up to the latest piCacheEffMaxSamples eligible turns within the last 7 days.
+// Cold starts (turn 1 / cacheMiss=="cold_start") and tiny prompts (<4k tokens) are excluded so
+// fresh sessions do not penalize high-cache accounts. Accounts with fewer than piCacheEffMinSamples
+// eligible turns return Multiplier=1.0 (Measured=false), preserving neutral probe/default behavior.
+func (s *piUltraTelemetryStore) AccountWarmCacheEfficiency(accountIDs []string, sinceByAccSec map[string]int64, now time.Time) map[string]piAccountCacheEfficiency {
+	out := make(map[string]piAccountCacheEfficiency, len(accountIDs))
+	if len(accountIDs) == 0 {
+		return out
+	}
+	type accAgg struct {
+		samples int
+		inTok   int64
+		crTok   int64
+		minTsMs int64
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoffMs := now.Add(-piCacheEffWindow).UnixMilli()
+	aggs := make(map[string]*accAgg, len(accountIDs))
+	pending := 0
+	for _, id := range accountIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := aggs[id]; dup {
+			continue
+		}
+		minTs := cutoffMs
+		if sec := sinceByAccSec[id]; sec > 0 && sec*1000 > minTs {
+			minTs = sec * 1000
+		}
+		aggs[id] = &accAgg{minTsMs: minTs}
+		pending++
+	}
+	if s != nil && pending > 0 {
+		s.mu.RLock()
+		rows := s.records
+		for i := len(rows) - 1; i >= 0 && pending > 0; i-- {
+			r := &rows[i]
+			if r.TsMs < cutoffMs {
+				break
+			}
+			a := aggs[r.AccountID]
+			if a == nil || a.samples >= piCacheEffMaxSamples {
+				continue
+			}
+			if r.TsMs < a.minTsMs {
+				continue
+			}
+			if r.IsError || r.CacheMiss == "cold_start" || r.TurnIndex == 1 {
+				continue
+			}
+			totPrompt := r.InputTokens + r.CacheReadTokens
+			if totPrompt < piCacheEffMinPromptTokens {
+				continue
+			}
+			a.samples++
+			a.inTok += r.InputTokens
+			a.crTok += r.CacheReadTokens
+			if a.samples >= piCacheEffMaxSamples {
+				pending--
+			}
+		}
+		s.mu.RUnlock()
+	}
+
+	for id, a := range aggs {
+		eff := piAccountCacheEfficiency{
+			Samples:    a.samples,
+			Multiplier: 1.0,
+		}
+		tot := a.inTok + a.crTok
+		if a.samples >= piCacheEffMinSamples && tot > 0 {
+			ratio := float64(a.crTok) / float64(tot)
+			if ratio < 0 {
+				ratio = 0
+			} else if ratio > 1 {
+				ratio = 1
+			}
+			mult := piCacheEffMinMultiplier + (1.0-piCacheEffMinMultiplier)*(ratio/piCacheEffRefHitRatio)
+			if mult < piCacheEffMinMultiplier {
+				mult = piCacheEffMinMultiplier
+			} else if mult > 1.0 {
+				mult = 1.0
+			}
+			eff.HitRatio = ratio
+			eff.Multiplier = math.Round(mult*1000) / 1000
+			eff.Measured = true
+		}
+		out[id] = eff
+	}
+	return out
 }
