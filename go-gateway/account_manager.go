@@ -484,18 +484,22 @@ func (p *accountWorkerProc) finishReady(err error) {
 }
 
 type pendingOAuthSession struct {
-	accountID string
-	authURL   string
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	stdinOnce sync.Once
-	output    *bytes.Buffer
-	outMu     sync.Mutex
-	tokenPath string
-	bakPath   string
-	startedAt time.Time
-	done      chan struct{}
-	doneCh    chan error
+	accountID             string
+	authURL               string
+	cmd                   *exec.Cmd
+	stdin                 io.WriteCloser
+	stdinOnce             sync.Once
+	output                *bytes.Buffer
+	outMu                 sync.Mutex
+	tokenPath             string
+	bakPath               string
+	unifiedTokenPath      string
+	unifiedBakPath        string
+	unifiedSessionPath    string
+	unifiedSessionBakPath string
+	startedAt             time.Time
+	done                  chan struct{}
+	doneCh                chan error
 }
 
 func (s *pendingOAuthSession) closeStdin() {
@@ -3317,6 +3321,28 @@ func (am *AccountManager) AccountTokenPath(accountID string) string {
 	return filepath.Join(am.AccountHomeDir(accountID), ".gemini", "antigravity-cli", "antigravity-oauth-token")
 }
 
+// AccountUnifiedTokenPath returns the agy 1.6.4+ unified OAuth token path for accountID.
+func (am *AccountManager) AccountUnifiedTokenPath(accountID string) string {
+	legacy := am.AccountTokenPath(accountID)
+	if legacy == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(legacy), "antigravity-oauth-token-unified")
+}
+
+// AccountTokenCandidatePaths returns all recognized OAuth token file paths for accountID
+// (agy 1.6.4+ unified token first, followed by legacy antigravity-oauth-token).
+func (am *AccountManager) AccountTokenCandidatePaths(accountID string) []string {
+	legacy := am.AccountTokenPath(accountID)
+	if legacy == "" {
+		return nil
+	}
+	return []string{
+		filepath.Join(filepath.Dir(legacy), "antigravity-oauth-token-unified"),
+		legacy,
+	}
+}
+
 func (am *AccountManager) InvalidateTokenCache(accountID string) {
 	am.tokCacheMu.Lock()
 	if accountID == "" {
@@ -3336,9 +3362,13 @@ func (am *AccountManager) HasOAuthToken(accountID string) bool {
 		}
 		am.tokCacheMu.RUnlock()
 	}
-	p := am.AccountTokenPath(accountID)
-	info, err := os.Stat(p)
-	exists := err == nil && !info.IsDir() && info.Size() > 16
+	exists := false
+	for _, p := range am.AccountTokenCandidatePaths(accountID) {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 16 {
+			exists = true
+			break
+		}
+	}
 	if !testing.Testing() {
 		am.tokCacheMu.Lock()
 		am.tokCache[accountID] = tokenCacheEntry{exists: exists, checkedAt: time.Now()}
@@ -3674,6 +3704,7 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 			strings.HasPrefix(kv, "AGY_ACCOUNT_PLAN_TIER_OVERRIDE="),
 			strings.HasPrefix(kv, "AGY_IGNORE_BURN_ANOMALY="),
 			strings.HasPrefix(kv, "AGY_ACP_AGENT_MODE="),
+			strings.HasPrefix(kv, "AGY_TELEMETRY_PROXY_MODE="),
 			strings.HasPrefix(kv, "AGY_CLI_DISABLE_SAFETY_FILTERING="),
 			strings.HasPrefix(kv, "AGY_CLI_VERSION_OVERRIDE="),
 			strings.HasPrefix(kv, "AGY_AUX_CLI_LOCK_FILE="),
@@ -3689,9 +3720,11 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 		env = append(env, "SSH_CONNECTION=1 1 1 1")
 	}
 	baseAgentMode := normalizeAgentModeConfig(gwcfg.Current().AgyAcpAgentMode)
+	telemetryProxyMode, _ := NormalizeTelemetryProxyMode(gwcfg.Current().TelemetryProxyMode)
 	env = append(env,
 		"AGY_CHILD_ACCOUNT_WORKER=1",
 		"AGY_ACP_AGENT_MODE="+baseAgentMode,
+		"AGY_TELEMETRY_PROXY_MODE="+telemetryProxyMode,
 		"GOGC="+hostGOGC,
 		"GOMEMLIMIT="+childMemLimit,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null",
@@ -3699,7 +3732,7 @@ func buildAccountWorkerEnvEx(acc AccountProfile, homeDir, resolvedProxy, childMe
 		"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1",
 		"HOME="+homeDir,
 		"AGY_PURE_API_HOME="+filepath.Join(homeDir, ".gemini"),
-		"AGY_DEFAULT_CWD="+filepath.Join(homeDir, "workspace"),
+		"AGY_DEFAULT_CWD="+ensureDefaultAgentEmptyCwd(),
 		"AGY_STATE_DB="+filepath.Join(homeDir, "gateway.db"),
 		"AGY_TOS_TRIPPED_FILE="+filepath.Join(homeDir, "tos-tripped"),
 		"AGY_GW_LOG="+filepath.Join(homeDir, "logs", "gateway.log"),
@@ -3965,7 +3998,7 @@ func (am *AccountManager) EnsureAccountWorkerRunningWithContext(ctx context.Cont
 	}
 
 	cmd := exec.Command(exePath)
-	cmd.Dir = filepath.Join(homeDir, "workspace")
+	cmd.Dir = ensureDefaultAgentEmptyCwd()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stderrTail := &boundedTailBuffer{max: 4096}
 	cmd.Stderr = stderrTail

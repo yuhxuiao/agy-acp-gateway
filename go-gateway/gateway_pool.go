@@ -5538,6 +5538,9 @@ func CheckBinaryConfigAlignment(snap *gwcfg.Snapshot) []string {
 	if snap.ForbiddenVersionOverrideSet {
 		warnings = append(warnings, "[CRITICAL] AGY_CLI_VERSION_OVERRIDE is forbidden and stripped from agy subprocesses; remove it from environment")
 	}
+	if _, valid := NormalizeTelemetryProxyMode(snap.TelemetryProxyMode); !valid {
+		warnings = append(warnings, fmt.Sprintf("AGY_TELEMETRY_PROXY_MODE=%q is unrecognized; defaulting to \"selective\" (valid: selective | off)", snap.TelemetryProxyMode))
+	}
 	return warnings
 }
 

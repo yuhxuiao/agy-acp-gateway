@@ -926,7 +926,12 @@ func (e *SharedAcpEngine) EnsureStarted() error {
 	cmd := exec.Command(PatchedAgyBin, args...)
 	cmd.Dir = procCwd
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = buildAgySubprocessEnv(os.Environ(), agyHome, mediaTmpDir, gogc, gomem, proxy)
+	cmd.Env = wrapLeafAgyEnvWithTelemetryProxy(
+		currentProcessAccountID(),
+		proxy,
+		[]string{PureApiHome, geminiDir, agyHome, mediaTmpDir},
+		buildAgySubprocessEnv(os.Environ(), agyHome, mediaTmpDir, gogc, gomem, proxy),
+	)
 
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -1216,6 +1221,7 @@ func buildAgySubprocessEnv(baseEnv []string, agyHome, mediaTmpDir, gogc, gomem, 
 	if tz, lang := resolvePrimaryAccountLocaleEnv(proxy); tz != "" || lang != "" {
 		env = applyAccountLocaleEnv(env, tz, lang)
 	}
+	env = appendIsolatedXDGAndTmpEnv(env, agyHome, mediaTmpDir)
 	return env
 }
 
@@ -1229,6 +1235,8 @@ func isStrippedAgyEngineEnv(kv string) bool {
 		"AGY_CLI_MODEL_API_MAX_RETRIES=", "AGY_CLI_AUTO_COMPACT_OVERRIDE=",
 		"HTTP_PROXY=", "HTTPS_PROXY=", "http_proxy=", "https_proxy=",
 		"ALL_PROXY=", "all_proxy=", "NO_PROXY=", "no_proxy=",
+		"AGY_CA_CERT=", "SSL_CERT_FILE=", "SSL_CERT_DIR=",
+		"XDG_CONFIG_HOME=", "XDG_CACHE_HOME=", "XDG_DATA_HOME=", "XDG_STATE_HOME=",
 		"GEMINI_API_KEY=", "GOOGLE_API_KEY=", "GOOGLE_APPLICATION_CREDENTIALS=",
 		"GOOGLE_CLOUD_PROJECT=", "GOOGLE_CLOUD_LOCATION=", "GOOGLE_CLOUD_QUOTA_PROJECT=",
 		"GOOGLE_GENAI_USE_VERTEXAI=", "GCLOUD_PROJECT=", "CLOUDSDK_CORE_PROJECT=",
@@ -1255,6 +1263,7 @@ func isStrippedLeafAgySubprocessEnv(kv string) bool {
 		"AGY_PROXY_PRESETS_FILE=", "AGY_UPSTREAM_PROXY=",
 		"AGY_DASHBOARD_PEERS=",
 		"AGY_ACP_AGENT_MODE=", "AGY_ACP_SHADOW_BUILTIN_SKILLS=",
+		"AGY_TELEMETRY_PROXY_MODE=", "AGY_SYSTEM_CA_BUNDLE=",
 		"AGY_UPSTREAM_MAX_RETRIES=", "AGY_UPSTREAM_AUTO_COMPACT_OVERRIDE=",
 		"AGY_POOL_HALT_ON_TOS=", "AGY_POOL_HALT_VERIFY_THRESHOLD=",
 		"AGY_UTILITY_UPSTREAM_API_KEY=", "AGY_UTILITY_UPSTREAM_URL=",

@@ -424,11 +424,16 @@ func (am *AccountManager) upsertAccountWithMask(in AccountProfile, hasPlanTierOv
 	if in.Primary {
 		primaryDisabledTransition := !in.Enabled && (foundIdx < 0 || prevAcc.Enabled)
 		primaryProxyChanged := foundIdx >= 0 && (prevAcc.ProxyPreset != in.ProxyPreset || prevAcc.CustomProxy != in.CustomProxy)
-		if (primaryDisabledTransition || primaryProxyChanged) && GlobalEngine != nil {
-			GlobalEngine.StopEngine()
-			StopImageGenEngine()
-			StopMediaRelayEngine()
+		if primaryDisabledTransition || primaryProxyChanged {
+			GlobalTelemetryProxy.InvalidateAccount(in.ID)
+			if GlobalEngine != nil {
+				GlobalEngine.StopEngine()
+				StopImageGenEngine()
+				StopMediaRelayEngine()
+			}
 		}
+	} else if foundIdx >= 0 && (!in.Enabled || prevAcc.ProxyPreset != in.ProxyPreset || prevAcc.CustomProxy != in.CustomProxy) {
+		GlobalTelemetryProxy.InvalidateAccount(in.ID)
 	}
 
 	planTierOverrideChanged := foundIdx >= 0 && prevAcc.PlanTierOverride != in.PlanTierOverride
@@ -528,6 +533,7 @@ func (am *AccountManager) DeleteAccount(accountID string) error {
 	am.oauthMu.Unlock()
 
 	am.InvalidateTokenCache(accountID)
+	GlobalTelemetryProxy.InvalidateAccount(accountID)
 	am.ClearStickyForAccount(accountID)
 	am.ClearAccountCooldown(accountID)
 	ResetAccountMonitorState(accountID, true)
@@ -616,32 +622,50 @@ func (am *AccountManager) StartOAuthLogin(accountID string) (string, error) {
 	}
 	homeDir := am.AccountHomeDir(acc.ID)
 	tokPath := am.AccountTokenPath(acc.ID)
+	unifiedTokPath := am.AccountUnifiedTokenPath(acc.ID)
+	unifiedSessPath := unifiedTokPath + "-session"
 	if err := os.MkdirAll(filepath.Dir(tokPath), 0o700); err != nil {
 		am.maybeRestartRestoredAccountWorker(acc.ID)
 		return "", err
 	}
 	_ = am.EnsureAccountSandboxSeeded(acc.ID)
-	bakPath := tokPath + ".oauth-bak"
-	if fileExists(tokPath) && !fileExists(bakPath) {
-		_ = os.Rename(tokPath, bakPath)
-	} else if fileExists(tokPath) && fileExists(bakPath) {
-		_ = os.Remove(bakPath)
-		_ = os.Rename(tokPath, bakPath)
+	backupOAuthFile := func(src string) string {
+		bak := src + ".oauth-bak"
+		if fileExists(src) && !fileExists(bak) {
+			_ = os.Rename(src, bak)
+		} else if fileExists(src) && fileExists(bak) {
+			_ = os.Remove(bak)
+			_ = os.Rename(src, bak)
+		}
+		return bak
 	}
+	bakPath := backupOAuthFile(tokPath)
+	unifiedBakPath := backupOAuthFile(unifiedTokPath)
+	unifiedSessBakPath := backupOAuthFile(unifiedSessPath)
 	am.InvalidateTokenCache(acc.ID)
 
-	restoreOnStartFailure := func() {
-		if fileExists(bakPath) && !fileExists(tokPath) {
-			_ = os.Rename(bakPath, tokPath)
-			am.InvalidateTokenCache(acc.ID)
+	restoreOAuthPair := func(src, bak string) {
+		if bak != "" && fileExists(bak) && !fileExists(src) {
+			_ = os.Rename(bak, src)
 		}
+	}
+	restoreOnStartFailure := func() {
+		restoreOAuthPair(tokPath, bakPath)
+		restoreOAuthPair(unifiedTokPath, unifiedBakPath)
+		restoreOAuthPair(unifiedSessPath, unifiedSessBakPath)
+		am.InvalidateTokenCache(acc.ID)
 		am.maybeRestartRestoredAccountWorker(acc.ID)
 	}
 
 	cmd := exec.Command(PatchedAgyBin, "-p", "/login")
-	cmd.Dir = homeDir
+	cmd.Dir = ensureDefaultAgentEmptyCwd()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Env = am.buildOAuthSubprocessEnv(homeDir, proxy)
+	cmd.Env = wrapLeafAgyEnvWithTelemetryProxy(
+		acc.ID,
+		proxy,
+		[]string{homeDir},
+		am.buildOAuthSubprocessEnv(homeDir, proxy),
+	)
 
 	var stdinPipe io.WriteCloser
 	var ptySlave *os.File
@@ -685,15 +709,19 @@ func (am *AccountManager) StartOAuthLogin(accountID string) (string, error) {
 	}
 
 	sess := &pendingOAuthSession{
-		accountID: acc.ID,
-		cmd:       cmd,
-		stdin:     stdinPipe,
-		output:    &bytes.Buffer{},
-		tokenPath: tokPath,
-		bakPath:   bakPath,
-		startedAt: time.Now(),
-		done:      make(chan struct{}),
-		doneCh:    make(chan error, 1),
+		accountID:             acc.ID,
+		cmd:                   cmd,
+		stdin:                 stdinPipe,
+		output:                &bytes.Buffer{},
+		tokenPath:             tokPath,
+		bakPath:               bakPath,
+		unifiedTokenPath:      unifiedTokPath,
+		unifiedBakPath:        unifiedBakPath,
+		unifiedSessionPath:    unifiedSessPath,
+		unifiedSessionBakPath: unifiedSessBakPath,
+		startedAt:             time.Now(),
+		done:                  make(chan struct{}),
+		doneCh:                make(chan error, 1),
 	}
 
 	urlCh := make(chan string, 1)
@@ -794,6 +822,22 @@ func terminateOAuthProcGroup(s *pendingOAuthSession) {
 	}(s.done, pid)
 }
 
+func (am *AccountManager) restoreOAuthSessionBackups(s *pendingOAuthSession) {
+	if s == nil {
+		return
+	}
+	if s.bakPath != "" && fileExists(s.bakPath) && !fileExists(s.tokenPath) {
+		_ = os.Rename(s.bakPath, s.tokenPath)
+	}
+	if s.unifiedBakPath != "" && fileExists(s.unifiedBakPath) && !fileExists(s.unifiedTokenPath) {
+		_ = os.Rename(s.unifiedBakPath, s.unifiedTokenPath)
+	}
+	if s.unifiedSessionBakPath != "" && fileExists(s.unifiedSessionBakPath) && !fileExists(s.unifiedSessionPath) {
+		_ = os.Rename(s.unifiedSessionBakPath, s.unifiedSessionPath)
+	}
+	am.InvalidateTokenCache(s.accountID)
+}
+
 func (am *AccountManager) restoreOAuthBackupAfterExit(s *pendingOAuthSession) {
 	if s == nil {
 		return
@@ -804,10 +848,7 @@ func (am *AccountManager) restoreOAuthBackupAfterExit(s *pendingOAuthSession) {
 		case <-time.After(1500 * time.Millisecond):
 		}
 	}
-	if s.bakPath != "" && fileExists(s.bakPath) && !fileExists(s.tokenPath) {
-		_ = os.Rename(s.bakPath, s.tokenPath)
-		am.InvalidateTokenCache(s.accountID)
-	}
+	am.restoreOAuthSessionBackups(s)
 }
 
 func (am *AccountManager) cancelOAuthSessionLocked(s *pendingOAuthSession, restoreBackup bool) {
@@ -819,9 +860,8 @@ func (am *AccountManager) cancelOAuthSessionLocked(s *pendingOAuthSession, resto
 	}
 	s.closeStdin()
 	terminateOAuthProcGroup(s)
-	if restoreBackup && s.bakPath != "" && fileExists(s.bakPath) && !fileExists(s.tokenPath) {
-		_ = os.Rename(s.bakPath, s.tokenPath)
-		am.InvalidateTokenCache(s.accountID)
+	if restoreBackup {
+		am.restoreOAuthSessionBackups(s)
 	}
 }
 
@@ -923,10 +963,7 @@ waitLoop:
 
 	am.InvalidateTokenCache(acc.ID)
 	if !am.HasOAuthToken(acc.ID) {
-		if sess.bakPath != "" && fileExists(sess.bakPath) {
-			_ = os.Rename(sess.bakPath, sess.tokenPath)
-			am.InvalidateTokenCache(acc.ID)
-		}
+		am.restoreOAuthSessionBackups(sess)
 		am.maybeRestartRestoredAccountWorker(acc.ID)
 		sess.outMu.Lock()
 		outStr := strings.TrimSpace(sess.output.String())
@@ -935,9 +972,19 @@ waitLoop:
 		return "", 0, fmt.Errorf("OAuth 换取凭据未成功: %s", truncateRunes(redactAccountErrorString(errSummary, proxy), 240))
 	}
 
-	_ = os.Chmod(sess.tokenPath, 0o600)
-	if sess.bakPath != "" {
-		_ = os.Remove(sess.bakPath)
+	for _, p := range []string{sess.tokenPath, sess.unifiedTokenPath, sess.unifiedSessionPath} {
+		if p != "" && fileExists(p) {
+			_ = os.Chmod(p, 0o600)
+		}
+	}
+	for _, b := range []string{sess.bakPath, sess.unifiedBakPath, sess.unifiedSessionBakPath} {
+		if b != "" {
+			_ = os.Remove(b)
+		}
+	}
+	if gemDir := am.AccountGeminiDir(acc.ID); gemDir != "" {
+		ensureIsolatedAppDataDir(gemDir, UsageAppDataDirName)
+		ensureIsolatedAppDataDir(gemDir, ImageGenAppDataDirName)
 	}
 	am.InvalidateTokenCache(acc.ID)
 	InvalidateCreditsTierCache(am.AccountGeminiDir(acc.ID))
@@ -1089,6 +1136,19 @@ func (am *AccountManager) ImportOAuthToken(accountID, rawToken string) (tierLabe
 		return "", 0, errors.New("原子写入凭据文件失败")
 	}
 	_ = os.Remove(bakPath)
+	// Remove any stale agy 1.6.4+ unified token so the newly imported legacy JSON token is never shadowed.
+	if unifiedPath := am.AccountUnifiedTokenPath(acc.ID); unifiedPath != "" && !isWindowsCDrivePath(unifiedPath) {
+		if ufi, uErr := os.Lstat(unifiedPath); uErr == nil && ufi.Mode().IsRegular() {
+			_ = os.Remove(unifiedPath)
+		}
+		if sfi, sErr := os.Lstat(unifiedPath + "-session"); sErr == nil && sfi.Mode().IsRegular() {
+			_ = os.Remove(unifiedPath + "-session")
+		}
+	}
+	if gemDir := am.AccountGeminiDir(acc.ID); gemDir != "" {
+		ensureIsolatedAppDataDir(gemDir, UsageAppDataDirName)
+		ensureIsolatedAppDataDir(gemDir, ImageGenAppDataDirName)
+	}
 	am.InvalidateTokenCache(acc.ID)
 	InvalidateCreditsTierCache(am.AccountGeminiDir(acc.ID))
 	am.ClearAccountCooldown(acc.ID)
@@ -1134,6 +1194,7 @@ func buildAccountSubprocessEnvForGOOS(baseEnv []string, goos, homeDir, proxy str
 		"no_proxy=127.0.0.1,localhost,::1",
 	)
 	env = append(env, extra...)
+	env = appendIsolatedXDGAndTmpEnv(env, homeDir, "")
 	return env
 }
 
@@ -1175,7 +1236,8 @@ func (am *AccountManager) probeAccountModelsTier(acc AccountProfile) (tierLabel 
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	models, _, rawOut, cmdErr := probeAccountModelsViaACP(ctx, PatchedAgyBin, am.AccountGeminiDir(acc.ID), homeDir, cmdEnv)
+	wrappedEnv := wrapLeafAgyEnvWithTelemetryProxy(acc.ID, proxy, []string{homeDir}, cmdEnv)
+	models, _, rawOut, cmdErr := probeAccountModelsViaACP(ctx, PatchedAgyBin, am.AccountGeminiDir(acc.ID), ensureDefaultAgentEmptyCwd(), wrappedEnv)
 	release()
 	if cmdErr != nil {
 		return "已写入凭据", 0, rawOut, cmdEnv, cmdErr
@@ -1276,7 +1338,8 @@ func (am *AccountManager) ProbeAccountEgressContext(parentCtx context.Context, a
 		defer release()
 		t0 = time.Now()
 		ctx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
-		_, _, rawOut, cmdErr := probeAccountModelsViaACP(ctx, PatchedAgyBin, am.AccountGeminiDir(acc.ID), homeDir, am.buildAccountSubprocessEnvForAccount(acc, homeDir, proxyStr))
+		egressCmdEnv := wrapLeafAgyEnvWithTelemetryProxy(acc.ID, proxyStr, []string{homeDir}, am.buildAccountSubprocessEnvForAccount(acc, homeDir, proxyStr))
+		_, _, rawOut, cmdErr := probeAccountModelsViaACP(ctx, PatchedAgyBin, am.AccountGeminiDir(acc.ID), ensureDefaultAgentEmptyCwd(), egressCmdEnv)
 		release()
 		cancel()
 		if cmdErr != nil {

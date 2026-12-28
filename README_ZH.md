@@ -406,6 +406,7 @@ curl -sS http://127.0.0.1:18890/v1/images/edits \
 | :--- | :--- | :--- |
 | `AGY_UNPATCHED_OFFICIAL` | `true` (`1`) | 保留零补丁官方 `agy` 原版并按官方窗口约束会话预算 |
 | `AGY_ACP_CLIENT_INFO_MODE` | `omit` | 控制 ACP `initialize` `clientInfo`：`omit`（默认隐藏网关指纹）或 `legacy` |
+| `AGY_TELEMETRY_PROXY_MODE` | `selective` | 叶子 `agy` 子进程选择性本地遥测规范化代理：`selective`（默认：仅重写 `play.googleapis.com` Clearcut 指纹，推理/鉴权域名 100% 盲隧道直穿，静默阻断崩溃/Sentry 域名）或 `off` |
 | `AGY_ALLOW_LEGACY_CREDITS_PROBE` | `false` | 默认关闭旧 `/credits` 与 `play.googleapis.com` 探测；统一走零 Token ACP `/usage` 与 `agy usage --json` |
 | `AGY_EGRESS_IP_DEDUP_GUARD` | `true` | 禁止共享同一已验证出口 IP 的多个活跃 ACP 账号并发调度（仅存加盐 SHA-256 摘要），并按代理地区对齐 `TZ`/`LANG` |
 | `AGY_PER_ACCOUNT_MAX_INFLIGHT` | `1` | 多号池单账号并发请求上限（默认 `1` 串行化单号流量；`0` 关闭） |
@@ -490,6 +491,10 @@ Web 后台样式规范见 [`DESIGN.md`](DESIGN.md)。
 
 ## 近期更新
 
+- **`v2.9.6` (2026-12-28)**：选择性本地遥测规范化代理 (`AGY_TELEMETRY_PROXY_MODE=selective`)、`agy 1.6.4` 统一 OAuth 凭据兼容、子进程路径隔离与 Pi Ultra `pi 1.12.0` 稳态加固（含 `v2.9.5` - `v2.9.6` 累计演进）：
+  - **选择性本地遥测规范化代理 (`A + B1a`, 零新第三方依赖)**：默认开启 `AGY_TELEMETRY_PROXY_MODE=selective`（支持 `off` 一键关闭），单进程懒启动回环代理与 1 张预签发 `play.googleapis.com` ECDSA 证书（`<32 KiB`，ACP 停用时零开销）及合并系统根证书的 `SSL_CERT_FILE`（缺系统 CA 时 fail-safe 自动降级）。崩溃/Sentry/Firebase 域名静默 `502` 阻断；仅对 `play.googleapis.com/log` 做有界无损 Protobuf 洗白（诚实 OS/Arch、每号确定性 32-hex `host_identifier`、清理容器元数据与账号路径、未知字段字节级保留、损坏/超限 gzip 失败闭环 `502`）后经账号真实代理透传；全部推理与鉴权域名（`cloudcode-pa`、`aicode`、`oauth2`、`accounts.google.com`）100% 盲 TCP `CONNECT` 直穿（支持 `direct`/`http`/`https`/`socks5`/`socks5h`，严格 fail-closed 与 SSRF 防护），同时隐藏上游代理密码不落叶子进程 `/proc/<pid>/environ`。
+  - **子进程隔离、`/usage` 严格白名单与 `agy 1.6.4` 统一凭据全栈兼容**：叶子 `agy` 注入隔离 `XDG_*` 与不含账号 ID 的哈希 `TMPDIR`，子网关 `AGY_DEFAULT_CWD` 及 OAuth/额度/模型探针 `cmd.Dir` 统一切至共享中性只读空目录；新增 `parseAndValidateOfficialUsageJSON` 严格校验（`<=1 MiB`、数值 `[0,1]` 范围、RFC3339 归一化与控制字符清理）；全面兼容 `agy 1.6.4+` 新落盘的 `antigravity-oauth-token-unified`（及 `-session`）软链、`HasOAuthToken`、OAuth 备份/导入与本地/生产升级器。
+  - **Pi Ultra 保活纠偏、OpenAI 解析补齐、防跨号重放与 `pi 1.12.0` (`v2.9.5`)**：移除 `45s` 上游 prefill 误杀看门狗，恢复无条件 `18s` SSE 保活心跳与 `15s` 同号原地本地 RPC 重生；补齐 OpenAI `Chat`/`Responses` 中途 `system`/`developer` 与尾部 `user` 折叠状态机以保全 `parked_resume`；会话粘性扩至 `6h` 并在 `parked_resume` 自动续期、长会话遇 `503 high demand` 保持原号不跨号重放；升级 `deploy/Dockerfile` `PI_AGENT_VERSION=1.12.0` 并对齐新版鉴权失效提示识别。
 - **`v2.9.4` (2026-12-26)**：Pi Ultra 流式保活心跳、缓存感知调度、Claude Code Hook 兼容与 `pi 1.11.0` 加固（含 `v2.9.2` - `v2.9.4` 累计演进）：
   - **四协议 SSE 分段保活心跳与流前 `401` 跨号自愈**：首包探测设 `18s` 上限并每 `15s` 发送 SSE 保活心跳（`: ping`、Anthropic `event: ping` 及 Gemini 长思考/工具流静默心跳），避免深度思考触发下游 60s/90s/180s `499` 断连且不干扰真实 TTFT 统计；心跳提交后遇错自动输出规范协议错误帧（含 Responses `response.created` -> `response.in_progress` -> `response.failed`）。新增首包前 `401 authentication_error` 跨号透明切换（严守 `403` ToS 不跨号防连坐），并为 `AbortBestEffort` 补齐轮次归属守卫与 `4s` 落定回收看门狗。
   - **缓存感知 `quota-balanced` 与 Malformed 连续换号**：`quota-balanced` 按账号近 7 天非冷启加权缓存命中效率 (`[0.30, 1.00]`) 综合选号，换绑不同 Google 账号时自动重置统计窗口；遇 `malformed response` 立即淘汰当前 worker，同会话连续 2 次触发自动换号避让。

@@ -1062,6 +1062,29 @@ func extractAnthropicToolResultContent(raw any) ([]map[string]any, string) {
 	}
 }
 
+func appendPiToolResultText(tr *piToolResultInput, extra string) {
+	if tr == nil || extra == "" {
+		return
+	}
+	if tr.Text != "" {
+		tr.Text += "\n" + extra
+	} else {
+		tr.Text = extra
+	}
+	tr.Content = append(append([]map[string]any(nil), tr.Content...), map[string]any{"type": "text", "text": extra})
+}
+
+func appendPiMsgTextBlock(msg map[string]any, txt string) {
+	if msg == nil || txt == "" {
+		return
+	}
+	if content, ok := msg["content"].([]map[string]any); ok {
+		msg["content"] = append(append([]map[string]any(nil), content...), map[string]any{"type": "text", "text": txt})
+	} else {
+		msg["content"] = []map[string]any{{"type": "text", "text": txt}}
+	}
+}
+
 func parseOpenAIChatForPi(body map[string]any, req *piNormalizedRequest) {
 	if rawTools, ok := body["tools"].([]any); ok {
 		for _, item := range rawTools {
@@ -1090,6 +1113,7 @@ func parseOpenAIChatForPi(body map[string]any, req *piNormalizedRequest) {
 	rawMsgs, _ := body["messages"].([]any)
 	nowMs := time.Now().UnixMilli()
 	var sysParts []string
+	var pendingSys []string
 	toolNameByID := make(map[string]string)
 	var trailingTools []piToolResultInput
 
@@ -1103,6 +1127,25 @@ func parseOpenAIChatForPi(body map[string]any, req *piNormalizedRequest) {
 		}
 	}
 
+	flushPendingSysAsUser := func(ts int64) {
+		if len(pendingSys) == 0 {
+			return
+		}
+		joined := strings.Join(pendingSys, "\n")
+		blocks := make([]map[string]any, 0, len(pendingSys))
+		for _, s := range pendingSys {
+			blocks = append(blocks, map[string]any{"type": "text", "text": s})
+		}
+		req.PiMessages = append(req.PiMessages, map[string]any{
+			"role":      "user",
+			"content":   blocks,
+			"timestamp": ts,
+		})
+		req.LastUserText = joined
+		req.LastUserImages = nil
+		pendingSys = nil
+	}
+
 	for idx, item := range rawMsgs {
 		mm, ok := item.(map[string]any)
 		if !ok {
@@ -1112,11 +1155,44 @@ func parseOpenAIChatForPi(body map[string]any, req *piNormalizedRequest) {
 		ts := nowMs + int64(idx)
 		switch role {
 		case "system", "developer":
-			if s := extractOpenAITextContent(mm["content"]); s != "" {
-				sysParts = append(sysParts, s)
+			sysTxt := strings.TrimSpace(extractOpenAITextContent(mm["content"]))
+			if sysTxt == "" {
+				continue
+			}
+			if len(req.PiMessages) == 0 {
+				if lastNonSystemIdx >= 0 && idx < lastNonSystemIdx {
+					sysParts = append(sysParts, sysTxt)
+				} else {
+					pendingSys = append(pendingSys, sysTxt)
+				}
+				continue
+			}
+			lastMsg := req.PiMessages[len(req.PiMessages)-1]
+			lastRole, _ := lastMsg["role"].(string)
+			switch lastRole {
+			case "user":
+				appendPiMsgTextBlock(lastMsg, sysTxt)
+				if req.LastUserText != "" {
+					req.LastUserText += "\n" + sysTxt
+				} else {
+					req.LastUserText = sysTxt
+				}
+				if len(trailingTools) > 0 {
+					appendPiToolResultText(&trailingTools[len(trailingTools)-1], sysTxt)
+				}
+			case "toolResult":
+				appendPiMsgTextBlock(lastMsg, sysTxt)
+				if len(trailingTools) > 0 {
+					appendPiToolResultText(&trailingTools[len(trailingTools)-1], sysTxt)
+				}
+			default:
+				pendingSys = append(pendingSys, sysTxt)
 			}
 		case "assistant":
+			flushPendingSysAsUser(ts)
 			trailingTools = nil
+			req.LastUserText = ""
+			req.LastUserImages = nil
 			blocks := make([]map[string]any, 0)
 			if s := extractOpenAITextContent(mm["content"]); s != "" {
 				blocks = append(blocks, map[string]any{"type": "text", "text": s})
@@ -1170,30 +1246,61 @@ func parseOpenAIChatForPi(body map[string]any, req *piNormalizedRequest) {
 				Text:       txt,
 				Content:    []map[string]any{{"type": "text", "text": txt}},
 			}
+			if len(pendingSys) > 0 {
+				appendPiToolResultText(&tr, strings.Join(pendingSys, "\n"))
+				pendingSys = nil
+			}
 			trailingTools = append(trailingTools, tr)
+			req.LastUserText = ""
+			req.LastUserImages = nil
 			req.PiMessages = append(req.PiMessages, map[string]any{
 				"role":       "toolResult",
 				"toolCallId": tcID,
 				"toolName":   tName,
-				"content":    tr.Content,
+				"content":    append([]map[string]any(nil), tr.Content...),
 				"isError":    false,
 				"timestamp":  ts,
 			})
 		case "user":
-			trailingTools = nil
 			content, text, imgs := extractOpenAIUserContent(mm["content"])
-			if len(content) > 0 {
-				req.PiMessages = append(req.PiMessages, map[string]any{
-					"role":      "user",
-					"content":   content,
-					"timestamp": ts,
-				})
-				if idx == lastNonSystemIdx {
-					req.LastUserText = text
-					req.LastUserImages = imgs
+			if len(content) == 0 && len(pendingSys) == 0 {
+				continue
+			}
+			if len(pendingSys) > 0 {
+				prefixBlocks := make([]map[string]any, 0, len(pendingSys)+len(content))
+				for _, s := range pendingSys {
+					prefixBlocks = append(prefixBlocks, map[string]any{"type": "text", "text": s})
+				}
+				content = append(prefixBlocks, content...)
+				prefixTxt := strings.Join(pendingSys, "\n")
+				if text != "" {
+					text = prefixTxt + "\n" + text
+				} else {
+					text = prefixTxt
+				}
+				pendingSys = nil
+			}
+			if len(trailingTools) > 0 {
+				if len(imgs) == 0 && text != "" {
+					// Preserve hot parked_resume when a client appends a pure-text user note/reminder
+					// directly after tool results without an intervening assistant message.
+					appendPiToolResultText(&trailingTools[len(trailingTools)-1], text)
+				} else {
+					trailingTools = nil
 				}
 			}
+			req.PiMessages = append(req.PiMessages, map[string]any{
+				"role":      "user",
+				"content":   content,
+				"timestamp": ts,
+			})
+			req.LastUserText = text
+			req.LastUserImages = imgs
 		}
+	}
+	if len(pendingSys) > 0 {
+		flushPendingSysAsUser(nowMs + int64(len(rawMsgs)))
+		trailingTools = nil
 	}
 	req.SystemPrompt = strings.Join(sysParts, "\n\n")
 	if len(trailingTools) > 0 {
@@ -1300,16 +1407,42 @@ func parseOpenAIResponsesForPi(body map[string]any, req *piNormalizedRequest) {
 		}
 	case []any:
 		var trailingTools []piToolResultInput
+		var pendingSys []string
 		toolNameByID := make(map[string]string)
 		lastNonMetaIdx := -1
 		for idx, item := range inp {
 			if mm, ok := item.(map[string]any); ok {
 				itemType, _ := mm["type"].(string)
 				role, _ := mm["role"].(string)
-				if itemType != "reasoning" && role != "system" && role != "developer" {
+				if itemType == "reasoning" || role == "system" || role == "developer" {
+					continue
+				}
+				if itemType == "function_call" || itemType == "function_call_output" || itemType == "custom_tool_call_output" || role == "assistant" {
+					lastNonMetaIdx = idx
+					continue
+				}
+				if content, _, _ := extractOpenAIUserContent(mm["content"]); len(content) > 0 {
 					lastNonMetaIdx = idx
 				}
 			}
+		}
+		flushPendingSysAsUser := func(ts int64) {
+			if len(pendingSys) == 0 {
+				return
+			}
+			joined := strings.Join(pendingSys, "\n")
+			blocks := make([]map[string]any, 0, len(pendingSys))
+			for _, s := range pendingSys {
+				blocks = append(blocks, map[string]any{"type": "text", "text": s})
+			}
+			req.PiMessages = append(req.PiMessages, map[string]any{
+				"role":      "user",
+				"content":   blocks,
+				"timestamp": ts,
+			})
+			req.LastUserText = joined
+			req.LastUserImages = nil
+			pendingSys = nil
 		}
 		for idx, item := range inp {
 			mm, ok := item.(map[string]any)
@@ -1323,7 +1456,10 @@ func parseOpenAIResponsesForPi(body map[string]any, req *piNormalizedRequest) {
 			case itemType == "reasoning":
 				continue
 			case itemType == "function_call":
+				flushPendingSysAsUser(ts)
 				trailingTools = nil
+				req.LastUserText = ""
+				req.LastUserImages = nil
 				callID, _ := mm["call_id"].(string)
 				name, _ := mm["name"].(string)
 				args := map[string]any{}
@@ -1364,25 +1500,64 @@ func parseOpenAIResponsesForPi(body map[string]any, req *piNormalizedRequest) {
 					Text:       outStr,
 					Content:    content,
 				}
+				if len(pendingSys) > 0 {
+					appendPiToolResultText(&tr, strings.Join(pendingSys, "\n"))
+					pendingSys = nil
+				}
 				trailingTools = append(trailingTools, tr)
+				req.LastUserText = ""
+				req.LastUserImages = nil
 				req.PiMessages = append(req.PiMessages, map[string]any{
 					"role":       "toolResult",
 					"toolCallId": callID,
 					"toolName":   tr.ToolName,
-					"content":    tr.Content,
+					"content":    append([]map[string]any(nil), tr.Content...),
 					"isError":    false,
 					"timestamp":  ts,
 				})
 			case role == "system" || role == "developer":
-				if s := extractOpenAITextContent(mm["content"]); s != "" {
-					if req.SystemPrompt != "" {
-						req.SystemPrompt += "\n\n" + s
+				sysTxt := strings.TrimSpace(extractOpenAITextContent(mm["content"]))
+				if sysTxt == "" {
+					continue
+				}
+				if len(req.PiMessages) == 0 {
+					if lastNonMetaIdx >= 0 && idx < lastNonMetaIdx {
+						if req.SystemPrompt != "" {
+							req.SystemPrompt += "\n\n" + sysTxt
+						} else {
+							req.SystemPrompt = sysTxt
+						}
 					} else {
-						req.SystemPrompt = s
+						pendingSys = append(pendingSys, sysTxt)
 					}
+					continue
+				}
+				lastMsg := req.PiMessages[len(req.PiMessages)-1]
+				lastRole, _ := lastMsg["role"].(string)
+				switch lastRole {
+				case "user":
+					appendPiMsgTextBlock(lastMsg, sysTxt)
+					if req.LastUserText != "" {
+						req.LastUserText += "\n" + sysTxt
+					} else {
+						req.LastUserText = sysTxt
+					}
+					if len(trailingTools) > 0 {
+						appendPiToolResultText(&trailingTools[len(trailingTools)-1], sysTxt)
+					}
+				case "toolResult":
+					appendPiMsgTextBlock(lastMsg, sysTxt)
+					if len(trailingTools) > 0 {
+						appendPiToolResultText(&trailingTools[len(trailingTools)-1], sysTxt)
+					}
+				default:
+					pendingSys = append(pendingSys, sysTxt)
 				}
 			case role == "assistant":
+				flushPendingSysAsUser(ts)
 				trailingTools = nil
+				req.LastUserText = ""
+				req.LastUserImages = nil
 				if s := extractOpenAITextContent(mm["content"]); s != "" {
 					req.PiMessages = append(req.PiMessages, map[string]any{
 						"role":       "assistant",
@@ -1396,20 +1571,45 @@ func parseOpenAIResponsesForPi(body map[string]any, req *piNormalizedRequest) {
 					})
 				}
 			default:
-				trailingTools = nil
 				content, text, imgs := extractOpenAIUserContent(mm["content"])
-				if len(content) > 0 {
-					req.PiMessages = append(req.PiMessages, map[string]any{
-						"role":      "user",
-						"content":   content,
-						"timestamp": ts,
-					})
-					if idx == lastNonMetaIdx {
-						req.LastUserText = text
-						req.LastUserImages = imgs
+				if len(content) == 0 && len(pendingSys) == 0 {
+					continue
+				}
+				if len(pendingSys) > 0 {
+					prefixBlocks := make([]map[string]any, 0, len(pendingSys)+len(content))
+					for _, s := range pendingSys {
+						prefixBlocks = append(prefixBlocks, map[string]any{"type": "text", "text": s})
+					}
+					content = append(prefixBlocks, content...)
+					prefixTxt := strings.Join(pendingSys, "\n")
+					if text != "" {
+						text = prefixTxt + "\n" + text
+					} else {
+						text = prefixTxt
+					}
+					pendingSys = nil
+				}
+				if len(trailingTools) > 0 {
+					if len(imgs) == 0 && text != "" {
+						// Preserve hot parked_resume when a client appends a pure-text user note/reminder
+						// directly after function_call_output without an intervening assistant turn.
+						appendPiToolResultText(&trailingTools[len(trailingTools)-1], text)
+					} else {
+						trailingTools = nil
 					}
 				}
+				req.PiMessages = append(req.PiMessages, map[string]any{
+					"role":      "user",
+					"content":   content,
+					"timestamp": ts,
+				})
+				req.LastUserText = text
+				req.LastUserImages = imgs
 			}
+		}
+		if len(pendingSys) > 0 {
+			flushPendingSysAsUser(nowMs + int64(len(inp)))
+			trailingTools = nil
 		}
 		if len(trailingTools) > 0 {
 			req.TrailingToolResults = trailingTools
@@ -1586,7 +1786,101 @@ var (
 	piSSEHeartbeatInterval                  = 15 * time.Second
 	piOverloadedFastFailoverMaxElapsed      = 25 * time.Second
 	piOverloadedNonStreamFailoverMaxElapsed = 45 * time.Second
+	piCancelStalledEvictThreshold           = 15 * time.Second
+	piLocalRPCHandshakeTimeout              = 15 * time.Second
 )
+
+type piPeekOutcome int
+
+const (
+	piPeekEvent piPeekOutcome = iota
+	piPeekKeepaliveCommit
+	piPeekCanceled
+)
+
+// evictOrAbortPiWorkerOnCancel immediately unlinks & terminates a worker whenever a client cancel
+// occurs mid-stream (ttftMs > 0 / output already emitted, leaving the pi subprocess mid-turn) OR
+// after >= piCancelStalledEvictThreshold with firstStepStartMs == 0 / ttftMs == 0 so a wedged
+// worker is never returned to the pool with a refreshed idle_ttl. For fast (< 15s) pre-token
+// cancels, it delegates to AbortBestEffort + settlement watchdog.
+func evictOrAbortPiWorkerOnCancel(pool *PiUltraWorkerPool, req *piNormalizedRequest, worker *PiUltraWorker, turn *piActiveTurn, firstTokAt time.Time) bool {
+	if worker == nil {
+		return false
+	}
+	if pool == nil && GlobalPiUltraManager != nil {
+		GlobalPiUltraManager.mu.RLock()
+		pool = GlobalPiUltraManager.pool
+		GlobalPiUltraManager.mu.RUnlock()
+	}
+	midStream := !firstTokAt.IsZero() || (turn != nil && turn.HasEmittedOutput())
+	elapsed := time.Duration(0)
+	if req != nil && !req.StartedAt.IsZero() {
+		elapsed = time.Since(req.StartedAt)
+	}
+	firstStepZero := turn == nil || turn.FirstStepStartAt().IsZero()
+	ttftZero := firstTokAt.IsZero()
+	if midStream {
+		if pool != nil {
+			pool.EvictWorker(worker, "client_canceled_mid_stream")
+		} else {
+			go worker.Close()
+		}
+		return true
+	}
+	if (firstStepZero || ttftZero) && piCancelStalledEvictThreshold > 0 && elapsed >= piCancelStalledEvictThreshold {
+		if pool != nil {
+			pool.EvictWorker(worker, "client_canceled_stalled")
+		} else {
+			go worker.Close()
+		}
+		return true
+	}
+	if turn != nil {
+		worker.AbortBestEffort(turn)
+	}
+	return false
+}
+
+func evictBrokenStreamWorker(worker *PiUltraWorker, reason string) {
+	if worker == nil || GlobalPiUltraManager == nil {
+		return
+	}
+	GlobalPiUltraManager.mu.RLock()
+	pool := GlobalPiUltraManager.pool
+	GlobalPiUltraManager.mu.RUnlock()
+	if pool != nil {
+		pool.EvictWorker(worker, reason)
+	} else {
+		go worker.Close()
+	}
+}
+
+// peekPiUltraTurnBeforeHeaders inspects a newly started/resumed turn before any HTTP headers or
+// bytes are written to w so pre-stream failover errors never leak onto an already-committed HTTP
+// 200 SSE stream. For streaming turns, once piPreStreamPeekMaxWait elapses it unconditionally
+// returns piPeekKeepaliveCommit so an SSE comment keepalive (`: ping\n\n`) is flushed before
+// downstream 60s/90s client/proxy TTFB timers expire, without ever mistaking slow upstream
+// prefill/TPU queuing for a dead worker.
+func peekPiUltraTurnBeforeHeaders(ctx context.Context, req *piNormalizedRequest, turn *piActiveTurn) (piPeekOutcome, piStreamEvent, bool) {
+	var peekTimer *time.Timer
+	var peekCh <-chan time.Time
+	if req != nil && req.Stream && piPreStreamPeekMaxWait > 0 {
+		peekTimer = time.NewTimer(piPreStreamPeekMaxWait)
+		defer peekTimer.Stop()
+		peekCh = peekTimer.C
+	}
+	select {
+	case <-ctx.Done():
+		return piPeekCanceled, piStreamEvent{}, false
+	case ev, ok := <-turn.ch:
+		if !ok && ctx.Err() != nil {
+			return piPeekCanceled, piStreamEvent{}, false
+		}
+		return piPeekEvent, ev, ok
+	case <-peekCh:
+		return piPeekKeepaliveCommit, piStreamEvent{}, false
+	}
+}
 
 type piSSEStreamControl struct {
 	markFirstToken       func()
@@ -1664,6 +1958,7 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 	}
 	excludeIDs := make(map[string]bool)
 	overloadedFailovers := 0
+	hasEstablishedHistory := len(req.PiMessages) > 2 || len(req.TrailingToolResults) > 0
 	var lastFOStatus int
 	var lastFOErrType, lastFOMsg string
 	var lastFONoRetry bool
@@ -1675,6 +1970,11 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 		}
 		if shouldPiPreStreamFailover(status, errType) {
 			return true
+		}
+		// Transient model-wide 503 high demand: fast-failover fresh/single-turn requests only;
+		// never replay established multi-turn transcripts onto a different Google account & IP.
+		if errType == "overloaded_error" && hasEstablishedHistory {
+			return false
 		}
 		if (errType == "overloaded_error" || errType == "transient_upstream_error") && overloadedFailovers == 0 && time.Since(req.StartedAt) < overloadedBudget {
 			overloadedFailovers++
@@ -1693,7 +1993,12 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 		if !firstTok.IsZero() {
 			stage = "mid-stream"
 		}
-		recordPiUltraTurn(reqID, req, wkr, accID, active.FirstStepStartAt(), firstTok, piUsageSummary{}, "client_canceled", 0, 499, true, fmt.Sprintf("client canceled %s (%s)", stage, reason))
+		var firstStep time.Time
+		if active != nil {
+			firstStep = active.FirstStepStartAt()
+		}
+		recordPiUltraTurn(reqID, req, wkr, accID, firstStep, firstTok, piUsageSummary{}, "client_canceled", 0, 499, true, fmt.Sprintf("client canceled %s (%s)", stage, reason))
+		evictOrAbortPiWorkerOnCancel(pool, req, wkr, active, firstTok)
 	}
 
 	if len(req.TrailingToolResults) > 0 {
@@ -1713,31 +2018,21 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 				} else if req.SessionKey == "" {
 					req.SessionKey = pw.id
 				}
+				mgr.TouchStickyKey(req.CallerScope, req.SessionKey, pw.accountID, req.Selection.Spec.ID)
 				rel := mgr.AcquireInflight(pw.accountID)
 
 				// Peek the first event before committing HTTP headers so pre-stream 401 / 429 /
 				// monthly_allowance_reached / proxy / fast-503 errors on a parked worker can
-				// fail over seamlessly to a healthy account via inject_history instead of leaking
-				// errors to upstream proxies (e.g. gpt-load 60s channel cooldown).
-				// For streaming turns, cap the silent peek wait so deep-reasoning turns emit an
-				// SSE comment keepalive before client/proxy 60s TTFB timeouts fire.
-				var peekTimer *time.Timer
-				var peekCh <-chan time.Time
-				if req.Stream && piPreStreamPeekMaxWait > 0 {
-					peekTimer = time.NewTimer(piPreStreamPeekMaxWait)
-					peekCh = peekTimer.C
-				}
-				select {
-				case <-r.Context().Done():
-					if peekTimer != nil {
-						peekTimer.Stop()
-					}
-					pw.AbortBestEffort(resumedTurn)
+				// fail over seamlessly, while streaming turns unconditionally flush SSE keepalive
+				// after piPreStreamPeekMaxWait without mistaking slow upstream prefill for a dead worker.
+				outcome, ev, ok := peekPiUltraTurnBeforeHeaders(r.Context(), req, resumedTurn)
+				switch outcome {
+				case piPeekCanceled:
 					resumedTurn.CloseConsumer()
 					rel()
 					recordClientCanceled(pw, pw.accountID, resumedTurn, time.Time{})
 					return
-				case <-peekCh:
+				case piPeekKeepaliveCommit:
 					emitInitialKeepalive = true
 					worker = pw
 					turn = resumedTurn
@@ -1745,20 +2040,12 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 					resolvedProxy = pw.proxyURL
 					releaseAccount = rel
 					defer releaseAccount()
-				case ev, ok := <-resumedTurn.ch:
-					if peekTimer != nil {
-						peekTimer.Stop()
-					}
+				case piPeekEvent:
 					if !ok || ev.Kind == "error" {
-						if !ok && r.Context().Err() != nil {
-							resumedTurn.CloseConsumer()
-							rel()
-							recordClientCanceled(pw, pw.accountID, resumedTurn, time.Time{})
-							return
-						}
 						errText := ev.ErrorMsg
 						if !ok && errText == "" {
 							errText = "pi worker stream closed before completion"
+							pool.EvictWorker(pw, "stream_closed_incomplete")
 						}
 						status, errType, safeMsg, noRetry := mgr.RecordFailure(pw.accountID, pw.proxyURL, errText)
 						resumedTurn.CloseConsumer()
@@ -1806,11 +2093,12 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 	attemptLoop:
 		for attempt := req.FailoverCount; attempt <= maxFailoverRetries; attempt++ {
 			acc, proxyURL, release, err := mgr.AcquireAccountForRequest(PiUltraAcquireOptions{
-				PreferredID: req.PreferredAccount,
-				ModelID:     req.Selection.Spec.ID,
-				CallerScope: req.CallerScope,
-				SessionKey:  req.SessionKey,
-				ExcludeIDs:  excludeIDs,
+				PreferredID:           req.PreferredAccount,
+				ModelID:               req.Selection.Spec.ID,
+				CallerScope:           req.CallerScope,
+				SessionKey:            req.SessionKey,
+				ExcludeIDs:            excludeIDs,
+				HasEstablishedHistory: hasEstablishedHistory,
 			})
 			if err != nil {
 				if lastFOStatus != 0 {
@@ -1834,7 +2122,7 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 				return
 			}
 
-			acquiredWorker, reused, err := pool.AcquireWorker(r.Context(), acc, proxyURL, req.CallerScope, req.SessionKey, req.ConvRootHash, req.Selection.Spec.UpstreamModel, req.Selection.ThinkingLevel)
+			acquiredWorker, reused, err := pool.AcquireWorkerOpts(r.Context(), acc, proxyURL, req.CallerScope, req.SessionKey, req.ConvRootHash, req.Selection.Spec.UpstreamModel, req.Selection.ThinkingLevel, false)
 			if err != nil {
 				if r.Context().Err() != nil {
 					release()
@@ -1864,45 +2152,86 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 				writePiUltraError(w, r.URL.Path, status, errType, safeMsg, noRetry)
 				return
 			}
-			if reused {
-				req.SpawnMs = 0
-			} else {
-				req.SpawnMs = acquiredWorker.spawnMs
-			}
 
-			// Decide warm incremental delta vs stateless full history injection.
-			resetSession := false
-			var injectMessages []map[string]any
-			if reused {
-				acquiredWorker.mu.Lock()
-				samePrefix := req.MessageCount == acquiredWorker.lastMsgCount+1 &&
-					acquiredWorker.matchesHistoryHashLocked(req.HistoryPrefixHash) &&
-					len(req.TrailingToolResults) == 0
-				acquiredWorker.mu.Unlock()
-				if !samePrefix {
-					resetSession = true
-					if len(req.PiMessages) > 1 || len(req.TrailingToolResults) > 0 {
-						injectMessages = req.PiMessages
-					}
+			buildTurnCfg := func(wkr *PiUltraWorker, isReused bool) (bool, *piTurnConfigPayload) {
+				if isReused {
+					req.SpawnMs = 0
+				} else {
+					req.SpawnMs = wkr.spawnMs
 				}
-			} else if len(req.PiMessages) > 1 || len(req.TrailingToolResults) > 0 {
-				injectMessages = req.PiMessages
+				resetSession := false
+				var injectMessages []map[string]any
+				if isReused {
+					wkr.mu.Lock()
+					samePrefix := req.MessageCount == wkr.lastMsgCount+1 &&
+						wkr.matchesHistoryHashLocked(req.HistoryPrefixHash) &&
+						len(req.TrailingToolResults) == 0
+					wkr.mu.Unlock()
+					if !samePrefix {
+						resetSession = true
+						if len(req.PiMessages) > 1 || len(req.TrailingToolResults) > 0 {
+							injectMessages = req.PiMessages
+						}
+					}
+				} else if len(req.PiMessages) > 1 || len(req.TrailingToolResults) > 0 {
+					injectMessages = req.PiMessages
+				}
+				req.UsedInjectMessages = len(injectMessages) > 0
+				req.UsedResetSession = resetSession
+				stampPiWorkerClientMeta(wkr, req)
+				return resetSession, &piTurnConfigPayload{
+					SystemPrompt:   req.SystemPrompt,
+					Tools:          req.Tools,
+					InjectMessages: injectMessages,
+					ResetSession:   resetSession,
+				}
 			}
-			req.UsedInjectMessages = len(injectMessages) > 0
-			req.UsedResetSession = resetSession
 
-			stampPiWorkerClientMeta(acquiredWorker, req)
-			cfg := &piTurnConfigPayload{
-				SystemPrompt:   req.SystemPrompt,
-				Tools:          req.Tools,
-				InjectMessages: injectMessages,
-				ResetSession:   resetSession,
+			runLocalStartTurn := func(wkr *PiUltraWorker, resetSession bool, cfg *piTurnConfigPayload) (*piActiveTurn, error) {
+				startCtx := r.Context()
+				var cancelStart context.CancelFunc
+				if piLocalRPCHandshakeTimeout > 0 {
+					startCtx, cancelStart = context.WithTimeout(r.Context(), piLocalRPCHandshakeTimeout)
+				}
+				st, sErr := wkr.StartTurn(startCtx, req.Selection.Spec.UpstreamModel, req.Selection.ThinkingLevel, cfg, req.LastUserText, req.LastUserImages, resetSession)
+				if cancelStart != nil {
+					cancelStart()
+				}
+				return st, sErr
 			}
-			startedTurn, err := acquiredWorker.StartTurn(r.Context(), req.Selection.Spec.UpstreamModel, req.Selection.ThinkingLevel, cfg, req.LastUserText, req.LastUserImages, resetSession)
+
+			resetSession, cfg := buildTurnCfg(acquiredWorker, reused)
+			startedTurn, err := runLocalStartTurn(acquiredWorker, resetSession, cfg)
+			if err != nil && reused && r.Context().Err() == nil {
+				// Reused worker's local JSON-RPC handshake failed or timed out (genuine dead/wedged
+				// Node subprocess, before any Google request). Evict and respawn in-place on the
+				// EXACT SAME account & proxy without releasing the account slot or hopping accounts.
+				pool.EvictWorker(acquiredWorker, "reused_start_turn_failed")
+				LogEvent("PIU_WORKER_RESPAWN", fmt.Sprintf("REQ #%d reused pi-ultra worker %s failed local StartTurn RPC (%v); respawning fresh worker on same account", reqID, acquiredWorker.id, redactAccountErrorString(err.Error(), proxyURL)), map[string]any{
+					"reqId":      reqID,
+					"accountId":  acc.ID,
+					"workerId":   acquiredWorker.id,
+					"model":      req.Selection.Spec.UpstreamModel,
+					"sessionKey": req.SessionKey,
+				})
+				freshWorker, freshReused, spawnErr := pool.AcquireWorkerOpts(r.Context(), acc, proxyURL, req.CallerScope, req.SessionKey, req.ConvRootHash, req.Selection.Spec.UpstreamModel, req.Selection.ThinkingLevel, true)
+				if spawnErr != nil {
+					acquiredWorker = nil
+					err = spawnErr
+				} else {
+					acquiredWorker = freshWorker
+					reused = freshReused
+					resetSession, cfg = buildTurnCfg(acquiredWorker, reused)
+					startedTurn, err = runLocalStartTurn(acquiredWorker, resetSession, cfg)
+				}
+			}
 			if err != nil {
 				if r.Context().Err() != nil {
+					if acquiredWorker != nil {
+						pool.EvictWorker(acquiredWorker, "client_canceled_start")
+					}
 					release()
-					recordClientCanceled(acquiredWorker, acc.ID, nil, time.Time{})
+					recordClientCanceled(nil, acc.ID, nil, time.Time{})
 					return
 				}
 				status, errType, safeMsg, noRetry := mgr.RecordFailure(acc.ID, proxyURL, err.Error())
@@ -1931,25 +2260,16 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 
 			// Peek the first turn event before writing HTTP headers so pre-stream 401 / 429 /
 			// geo-block / proxy / fast-503 errors can fail over seamlessly. For streaming turns,
-			// bound the silent peek wait so long-thinking turns start sending SSE keepalives before
-			// downstream 60s/90s client/proxy TTFB timers expire.
-			var peekTimer *time.Timer
-			var peekCh <-chan time.Time
-			if req.Stream && piPreStreamPeekMaxWait > 0 {
-				peekTimer = time.NewTimer(piPreStreamPeekMaxWait)
-				peekCh = peekTimer.C
-			}
-			select {
-			case <-r.Context().Done():
-				if peekTimer != nil {
-					peekTimer.Stop()
-				}
-				acquiredWorker.AbortBestEffort(startedTurn)
+			// bound the silent peek wait unconditionally at piPreStreamPeekMaxWait (18s) so
+			// long-prefill / deep-thinking turns always send SSE keepalives before proxy timeouts.
+			outcome, ev, ok := peekPiUltraTurnBeforeHeaders(r.Context(), req, startedTurn)
+			switch outcome {
+			case piPeekCanceled:
 				startedTurn.CloseConsumer()
 				release()
 				recordClientCanceled(acquiredWorker, acc.ID, startedTurn, time.Time{})
 				return
-			case <-peekCh:
+			case piPeekKeepaliveCommit:
 				emitInitialKeepalive = true
 				worker = acquiredWorker
 				turn = startedTurn
@@ -1958,17 +2278,9 @@ func (gs *GatewayServer) executePiUltraRequest(w http.ResponseWriter, r *http.Re
 				releaseAccount = release
 				defer releaseAccount()
 				break attemptLoop
-			case ev, ok := <-startedTurn.ch:
-				if peekTimer != nil {
-					peekTimer.Stop()
-				}
+			case piPeekEvent:
 				if !ok {
-					if r.Context().Err() != nil {
-						startedTurn.CloseConsumer()
-						release()
-						recordClientCanceled(acquiredWorker, acc.ID, startedTurn, time.Time{})
-						return
-					}
+					pool.EvictWorker(acquiredWorker, "stream_closed_incomplete")
 					status, errType, safeMsg, noRetry := mgr.RecordFailure(acc.ID, proxyURL, "pi worker stream closed before completion")
 					startedTurn.CloseConsumer()
 					release()
@@ -2033,15 +2345,19 @@ func shouldPiPreStreamFailover(status int, errType string) bool {
 		errType == "authentication_error"
 }
 
-func shouldClearPiSessionStickyOnErr(status int, errType string) bool {
-	return shouldPiPreStreamFailover(status, errType) || errType == "overloaded_error"
+func shouldClearPiSessionStickyOnErr(status int, errType string, hasEstablishedHistory bool) bool {
+	if shouldPiPreStreamFailover(status, errType) {
+		return true
+	}
+	return errType == "overloaded_error" && !hasEstablishedHistory
 }
 
 func handlePiUltraTurnError(mgr *PiUltraManager, pool *PiUltraWorkerPool, req *piNormalizedRequest, worker *PiUltraWorker, accountID string, status int, errType string) {
 	if mgr == nil || req == nil {
 		return
 	}
-	if shouldClearPiSessionStickyOnErr(status, errType) {
+	hasEstablishedHistory := len(req.PiMessages) > 2 || len(req.TrailingToolResults) > 0
+	if shouldClearPiSessionStickyOnErr(status, errType, hasEstablishedHistory) {
 		mgr.ClearStickyKey(req.CallerScope, req.SessionKey)
 	}
 	if errType == "transient_upstream_error" {
@@ -2276,7 +2592,6 @@ func (gs *GatewayServer) renderPiUltraTurn(w http.ResponseWriter, r *http.Reques
 		for {
 			ev, ok, canceled := nextPiStreamEvent(ctx, &firstEv, turn.ch)
 			if canceled {
-				worker.AbortBestEffort(turn)
 				stage := "before first token"
 				if !firstTokAt.IsZero() {
 					stage = "mid-stream"
@@ -2286,6 +2601,7 @@ func (gs *GatewayServer) renderPiUltraTurn(w http.ResponseWriter, r *http.Reques
 					reason = ctx.Err().Error()
 				}
 				recordPiUltraTurn(reqID, req, worker, accountID, turn.FirstStepStartAt(), firstTokAt, usage, "client_canceled", 0, 499, true, fmt.Sprintf("client canceled %s (%s)", stage, reason))
+				evictOrAbortPiWorkerOnCancel(nil, req, worker, turn, firstTokAt)
 				return
 			}
 			if !ok {
@@ -2295,6 +2611,7 @@ func (gs *GatewayServer) renderPiUltraTurn(w http.ResponseWriter, r *http.Reques
 						stage = "mid-stream"
 					}
 					recordPiUltraTurn(reqID, req, worker, accountID, turn.FirstStepStartAt(), firstTokAt, usage, "client_canceled", 0, 499, true, fmt.Sprintf("client canceled %s (%s)", stage, ctx.Err().Error()))
+					evictOrAbortPiWorkerOnCancel(nil, req, worker, turn, firstTokAt)
 					return
 				}
 				goto doneNonStream
@@ -2330,6 +2647,7 @@ func (gs *GatewayServer) renderPiUltraTurn(w http.ResponseWriter, r *http.Reques
 		}
 	doneNonStream:
 		if !completed {
+			evictBrokenStreamWorker(worker, "stream_closed_incomplete")
 			status, errType, safeMsg, noRetry := GlobalPiUltraManager.RecordFailure(accountID, resolvedProxy, "pi worker stream closed before completion")
 			recordPiUltraTurn(reqID, req, worker, accountID, turn.FirstStepStartAt(), firstTokAt, usage, "error", 0, status, true, safeMsg)
 			writePiUltraError(w, r.URL.Path, status, errType, safeMsg, noRetry)
@@ -2390,7 +2708,7 @@ func (gs *GatewayServer) renderPiUltraTurn(w http.ResponseWriter, r *http.Reques
 	}
 	onCancel := func() {
 		stage := "before first token"
-		if !firstTokAt.IsZero() {
+		if !firstTokAt.IsZero() || (turn != nil && turn.HasEmittedOutput()) {
 			stage = "mid-stream"
 		}
 		reason := "context canceled"
@@ -2398,6 +2716,7 @@ func (gs *GatewayServer) renderPiUltraTurn(w http.ResponseWriter, r *http.Reques
 			reason = ctx.Err().Error()
 		}
 		recordPiUltraTurn(reqID, req, worker, accountID, turn.FirstStepStartAt(), firstTokAt, piUsageSummary{}, "client_canceled", 0, 499, true, fmt.Sprintf("client canceled %s (%s)", stage, reason))
+		evictOrAbortPiWorkerOnCancel(nil, req, worker, turn, firstTokAt)
 	}
 
 	switch req.Protocol {
@@ -2552,7 +2871,6 @@ func streamAnthropicPiTurn(w http.ResponseWriter, flusher http.Flusher, ctx cont
 	for {
 		ev, ok, canceled := nextPiStreamEventWithHeartbeat(ctx, &firstEv, turn.ch, piSSEHeartbeatInterval, onHeartbeat)
 		if canceled {
-			worker.AbortBestEffort(turn)
 			onCancel()
 			return
 		}
@@ -2561,6 +2879,7 @@ func streamAnthropicPiTurn(w http.ResponseWriter, flusher http.Flusher, ctx cont
 				onCancel()
 				return
 			}
+			evictBrokenStreamWorker(worker, "stream_closed_incomplete")
 			status, errType, safeMsg, noRetry := GlobalPiUltraManager.RecordFailure(accountID, resolvedProxy, "pi worker stream closed before completion")
 			onErr(status, safeMsg)
 			if !sseCtrl.headersCommitted() {
@@ -2744,7 +3063,6 @@ func streamOpenAIChatPiTurn(w http.ResponseWriter, flusher http.Flusher, ctx con
 	for {
 		ev, ok, canceled := nextPiStreamEventWithHeartbeat(ctx, &firstEv, turn.ch, piSSEHeartbeatInterval, sseCtrl.sendCommentHeartbeat)
 		if canceled {
-			worker.AbortBestEffort(turn)
 			onCancel()
 			return
 		}
@@ -2753,6 +3071,7 @@ func streamOpenAIChatPiTurn(w http.ResponseWriter, flusher http.Flusher, ctx con
 				onCancel()
 				return
 			}
+			evictBrokenStreamWorker(worker, "stream_closed_incomplete")
 			status, errType, safeMsg, noRetry := GlobalPiUltraManager.RecordFailure(accountID, resolvedProxy, "pi worker stream closed before completion")
 			onErr(status, safeMsg)
 			if !sseCtrl.headersCommitted() {
@@ -3068,7 +3387,6 @@ func streamOpenAIResponsesPiTurn(w http.ResponseWriter, flusher http.Flusher, ct
 	for {
 		ev, ok, canceled := nextPiStreamEventWithHeartbeat(ctx, &firstEv, turn.ch, piSSEHeartbeatInterval, sseCtrl.sendCommentHeartbeat)
 		if canceled {
-			worker.AbortBestEffort(turn)
 			onCancel()
 			return
 		}
@@ -3077,6 +3395,7 @@ func streamOpenAIResponsesPiTurn(w http.ResponseWriter, flusher http.Flusher, ct
 				onCancel()
 				return
 			}
+			evictBrokenStreamWorker(worker, "stream_closed_incomplete")
 			status, errType, safeMsg, noRetry := GlobalPiUltraManager.RecordFailure(accountID, resolvedProxy, "pi worker stream closed before completion")
 			onErr(status, safeMsg)
 			if !sseCtrl.headersCommitted() {
@@ -3330,7 +3649,6 @@ func streamGeminiPiTurn(w http.ResponseWriter, flusher http.Flusher, ctx context
 	for {
 		ev, ok, canceled := nextPiStreamEventWithHeartbeat(ctx, &firstEv, turn.ch, piSSEHeartbeatInterval, onHeartbeat)
 		if canceled {
-			worker.AbortBestEffort(turn)
 			onCancel()
 			return
 		}
@@ -3339,6 +3657,7 @@ func streamGeminiPiTurn(w http.ResponseWriter, flusher http.Flusher, ctx context
 				onCancel()
 				return
 			}
+			evictBrokenStreamWorker(worker, "stream_closed_incomplete")
 			status, errType, safeMsg, noRetry := GlobalPiUltraManager.RecordFailure(accountID, resolvedProxy, "pi worker stream closed before completion")
 			onErr(status, safeMsg)
 			if !sseCtrl.headersCommitted() {

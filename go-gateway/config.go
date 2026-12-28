@@ -1286,12 +1286,15 @@ func ensureIsolatedAppDataDir(geminiDir, subDirName string) string {
 
 	_ = os.MkdirAll(filepath.Join(dstAppDir, "cache"), 0700)
 
-	// Whitelist ONLY auth/identity files read by agy 1.5.16+ (never conversations/ or plugin_data/).
+	// Whitelist ONLY auth/identity files read by agy 1.5.16+ and agy 1.6.4+ unified auth
+	// (never conversations/ or plugin_data/).
 	for _, entry := range []struct {
 		rel          string
 		forceReplace bool
 	}{
 		{rel: "antigravity-oauth-token", forceReplace: true},
+		{rel: "antigravity-oauth-token-unified", forceReplace: true},
+		{rel: "antigravity-oauth-token-unified-session", forceReplace: true},
 		{rel: "installation_id", forceReplace: true},
 		{rel: "settings.json", forceReplace: false},
 		{rel: filepath.Join("cache", "antigravity-keyring-unavailable"), forceReplace: false},

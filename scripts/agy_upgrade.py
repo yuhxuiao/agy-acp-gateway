@@ -327,19 +327,26 @@ def prepare_auth_link(pure_home):
     app = pure_home / "antigravity-cli"
     app.mkdir(parents=True, exist_ok=True, mode=0o700)
     cli_home = Path.home() / ".gemini/antigravity-cli"
-    target = cli_home / "antigravity-oauth-token"
+    targets = [
+        cli_home / "antigravity-oauth-token-unified",
+        cli_home / "antigravity-oauth-token",
+    ]
     def link_meta():
-        for rel in ("installation_id", "cache/onboarding.json"):
+        for rel in ("antigravity-oauth-token-unified-session", "installation_id", "cache/onboarding.json"):
             src = cli_home / rel
             dst = app / rel
             if src.is_file() and not dst.exists():
                 dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 dst.symlink_to(src)
 
-    if target.is_file():
-        link = app / target.name
-        if not link.exists():
-            link.symlink_to(target)
+    linked_any = False
+    for target in targets:
+        if target.is_file():
+            link = app / target.name
+            if not link.exists():
+                link.symlink_to(target)
+            linked_any = True
+    if linked_any:
         link_meta()
         return
     if sys.platform == "darwin" and (cli_home / "installation_id").is_file():

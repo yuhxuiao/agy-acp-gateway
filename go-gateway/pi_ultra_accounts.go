@@ -34,7 +34,7 @@ const (
 	PiRouteStrategyPriorityWeighted = "priority-weighted"
 	PiRouteStrategyManualActive     = "manual-active"
 
-	piUltraStickyTTL             = 30 * time.Minute
+	piUltraStickyTTL             = 6 * time.Hour
 	piUltraStickyMaxEntries      = 4096
 	piMalformedRotateThreshold   = 2
 	piMalformedStreakWindow      = 15 * time.Minute
@@ -874,6 +874,31 @@ func (m *PiUltraManager) ClearStickyKey(callerScope, sessionKey string) {
 	if m.stickyLRU != nil {
 		m.stickyLRU.deleteKey(key)
 	}
+	m.stickyMu.Unlock()
+}
+
+// TouchStickyKey refreshes (or establishes) a session's sticky account binding, e.g. on
+// parked_resume turns that bypass AcquireAccountForRequest so long tool loops stay pinned
+// to their original account & exit IP.
+func (m *PiUltraManager) TouchStickyKey(callerScope, sessionKey, accountID, modelID string) {
+	if sessionKey == "" || accountID == "" {
+		return
+	}
+	m.mu.RLock()
+	enabled := m.routing.Normalized().StickySessionEnabled()
+	m.mu.RUnlock()
+	if !enabled {
+		return
+	}
+	if sel, ok := ResolvePiUltraModel(modelID); ok {
+		modelID = sel.Spec.ID
+	}
+	key := callerScope + "\x00" + sessionKey
+	m.stickyMu.Lock()
+	if m.stickyLRU == nil {
+		m.stickyLRU = newStickySessionLRU()
+	}
+	m.stickyLRU.put(key, accountID, modelID, time.Now(), piUltraStickyTTL, piUltraStickyMaxEntries)
 	m.stickyMu.Unlock()
 }
 
@@ -2576,11 +2601,12 @@ func (m *PiUltraManager) AcquireInflight(accountID string) func() {
 
 // PiUltraAcquireOptions controls multi-account scheduling for one pi-ultra/* request.
 type PiUltraAcquireOptions struct {
-	PreferredID string
-	ModelID     string
-	CallerScope string
-	SessionKey  string
-	ExcludeIDs  map[string]bool
+	PreferredID           string
+	ModelID               string
+	CallerScope           string
+	SessionKey            string
+	ExcludeIDs            map[string]bool
+	HasEstablishedHistory bool
 }
 
 func pickPiSmoothWeighted(state map[string]*swrrEntry, candidates []*PiUltraAccount) *PiUltraAccount {
@@ -2746,8 +2772,28 @@ func (m *PiUltraManager) AcquireAccountForRequest(opts PiUltraAcquireOptions) (*
 					} else if isEligible(stickyAcc, true) {
 						m.stickyLRU.touch(stickyKey, nowTime)
 						chosen = stickyAcc
+					} else if opts.HasEstablishedHistory && stickyAcc != nil &&
+						stickyAcc.Enabled && stickyAcc.EffectiveSchedState() != SchedStateDisabled &&
+						!stickyAcc.Tripped && stickyAcc.AuthStatus != "not_ready" && stickyAcc.AuthStatus != "invalid" &&
+						!piQuotaIsExhausted(stickyAcc.LastQuota, nowTime) && stickyAcc.AllowsModel(modelID) &&
+						(stickyAcc.EffectiveMaxConcurrency() <= 0 || m.inflight[stickyAcc.ID] < stickyAcc.EffectiveMaxConcurrency()) &&
+						stickyAcc.CooldownUntil > now && stickyAcc.CooldownReason == "upstream_overloaded_503" {
+						// Keep established multi-turn sessions pinned to their original account across
+						// transient global 503 high-demand spikes instead of replaying full history onto
+						// a different Google account & exit IP.
+						m.stickyLRU.touch(stickyKey, nowTime)
+						chosen = stickyAcc
 					} else {
-						m.stickyLRU.deleteKey(stickyKey)
+						// Only remove sticky binding on hard account unavailability; preserve sticky
+						// across transient maxConcurrency or 30s upstream_overloaded_503 spikes.
+						hardUnavailable := stickyAcc == nil || !stickyAcc.Enabled ||
+							stickyAcc.EffectiveSchedState() == SchedStateDisabled ||
+							stickyAcc.Tripped || stickyAcc.AuthStatus == "not_ready" || stickyAcc.AuthStatus == "invalid" ||
+							piQuotaIsExhausted(stickyAcc.LastQuota, nowTime) || !stickyAcc.AllowsModel(modelID) ||
+							(stickyAcc.CooldownUntil > now && stickyAcc.CooldownReason != "upstream_overloaded_503")
+						if hardUnavailable {
+							m.stickyLRU.deleteKey(stickyKey)
+						}
 					}
 				}
 			}
@@ -3137,6 +3183,11 @@ func (m *PiUltraManager) RecordFailure(accountID, resolvedProxy, errMsg string) 
 		strings.Contains(lower, "service_disabled") ||
 		strings.Contains(lower, "does not have an eligible google ai ultra plan")
 	isAuthExpired := strings.Contains(lower, "run /login") ||
+		strings.Contains(lower, "please sign in again") ||
+		strings.Contains(lower, "use /login") ||
+		strings.Contains(lower, "no credentials for provider") ||
+		strings.Contains(lower, "no api key found for") ||
+		strings.Contains(lower, "unauthorized_client") ||
 		strings.Contains(lower, "401") ||
 		strings.Contains(lower, "invalid_grant") ||
 		strings.Contains(lower, "sign-in is no longer valid") ||

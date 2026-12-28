@@ -194,6 +194,13 @@ if "--mode" in args and "rpc" in args:
                     pass
             emit({"type": "response", "id": cid, "command": "set_auto_retry", "success": True})
         elif ctype == "new_session":
+            if agent_dir and os.path.exists(os.path.join(agent_dir, "wedge_rpc_handshake_once")):
+                try:
+                    os.remove(os.path.join(agent_dir, "wedge_rpc_handshake_once"))
+                except OSError:
+                    pass
+                time.sleep(5.0)
+                continue
             emit({"type": "response", "id": cid, "command": "new_session", "success": True})
         elif ctype == "set_model":
             model = cmd.get("modelId", model)
@@ -204,6 +211,13 @@ if "--mode" in args and "rpc" in args:
         elif ctype == "abort":
             emit({"type": "response", "id": cid, "command": "abort", "success": True})
         elif ctype == "prompt":
+            if agent_dir and os.path.exists(os.path.join(agent_dir, "wedge_rpc_handshake_once")):
+                try:
+                    os.remove(os.path.join(agent_dir, "wedge_rpc_handshake_once"))
+                except OSError:
+                    pass
+                time.sleep(5.0)
+                continue
             emit({"type": "response", "id": cid, "command": "prompt", "success": True})
             cfg = post_bridge("/turn-config", {})
             sys_p = cfg.get("systemPrompt", "")
@@ -303,6 +317,35 @@ if "--mode" in args and "rpc" in args:
                 # succeeds immediately while the turn never settles (exercises watchdog).
                 continue
 
+            if "TRIGGER_STALLED_PRE_TOKEN_SETTLE_ON_ABORT" in msg:
+                # Stalls at firstStepStartMs=0, ttftMs=0, but responds cleanly to abort + agent_settled
+                # (reproducing a wedged LLM transport whose RPC loop is still responsive).
+                for raw2 in sys.stdin:
+                    raw2 = raw2.strip()
+                    if not raw2:
+                        continue
+                    c2 = json.loads(raw2)
+                    if c2.get("type") == "abort":
+                        emit({"type": "response", "id": c2.get("id", ""), "command": "abort", "success": True})
+                        emit({"type": "agent_settled", "aborted": True})
+                        break
+                continue
+
+            if "TRIGGER_MIDSTREAM_STALL_SETTLE_ON_ABORT" in msg:
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "text_start", "contentIndex": 1}})
+                emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 1, "delta": "PARTIAL_BEFORE_STALL"}})
+                for raw2 in sys.stdin:
+                    raw2 = raw2.strip()
+                    if not raw2:
+                        continue
+                    c2 = json.loads(raw2)
+                    if c2.get("type") == "abort":
+                        emit({"type": "response", "id": c2.get("id", ""), "command": "abort", "success": True})
+                        emit({"type": "agent_settled", "aborted": True})
+                        break
+                continue
+
             if "TRIGGER_SLOW_CANCEL" in msg:
                 emit({"type": "message_update", "assistantMessageEvent": {"type": "thinking_start", "contentIndex": 0}})
                 time.sleep(2.0)
@@ -350,6 +393,12 @@ if "--mode" in args and "rpc" in args:
                 if "TRIGGER_TOOL_DELAYED_PARK" in msg:
                     time.sleep(0.15)
                 parked_res = post_bridge("/tool-park", {"toolCallId": tcid, "toolName": tname, "args": tcargs})
+                if agent_dir and os.path.exists(os.path.join(agent_dir, "slow_prefill_parked_once")):
+                    try:
+                        os.remove(os.path.join(agent_dir, "slow_prefill_parked_once"))
+                    except OSError:
+                        pass
+                    time.sleep(0.18)
                 if agent_dir and os.path.exists(os.path.join(agent_dir, "fail_parked_429")):
                     emit({"type": "message_end", "message": {
                         "role": "assistant", "stopReason": "error",
@@ -4459,7 +4508,8 @@ func TestPiUltraAnthropicTrailingSystemMessagesAndWarmReuse(t *testing.T) {
 		t.Fatalf("expected trailing post-assistant system flushed as user turn, got len=%d last=%q", len(reqPostAsst.PiMessages), reqPostAsst.LastUserText)
 	}
 
-	// 1c. OpenAI Chat & OpenAI Responses trailing system/developer/reasoning MUST NOT blank out LastUserText.
+	// 1c. OpenAI Chat & OpenAI Responses trailing system/developer fold into preceding user turn
+	// without blanking LastUserText or polluting static SystemPrompt prefix.
 	reqOai := &piNormalizedRequest{Selection: sel}
 	parseOpenAIChatForPi(map[string]any{
 		"messages": []any{
@@ -4467,8 +4517,8 @@ func TestPiUltraAnthropicTrailingSystemMessagesAndWarmReuse(t *testing.T) {
 			map[string]any{"role": "system", "content": "trailing sys"},
 		},
 	}, reqOai)
-	if reqOai.LastUserText != "check api" {
-		t.Fatalf("expected OpenAI Chat LastUserText preserved before trailing system, got %q", reqOai.LastUserText)
+	if reqOai.LastUserText != "check api\ntrailing sys" || reqOai.SystemPrompt != "" {
+		t.Fatalf("expected OpenAI Chat trailing system folded into user turn without polluting SystemPrompt, got last=%q sys=%q", reqOai.LastUserText, reqOai.SystemPrompt)
 	}
 	reqResp := &piNormalizedRequest{Selection: sel}
 	parseOpenAIResponsesForPi(map[string]any{
@@ -4477,8 +4527,8 @@ func TestPiUltraAnthropicTrailingSystemMessagesAndWarmReuse(t *testing.T) {
 			map[string]any{"role": "developer", "content": "trailing dev"},
 		},
 	}, reqResp)
-	if reqResp.LastUserText != "check responses" {
-		t.Fatalf("expected OpenAI Responses LastUserText preserved before trailing developer, got %q", reqResp.LastUserText)
+	if reqResp.LastUserText != "check responses\ntrailing dev" || reqResp.SystemPrompt != "" {
+		t.Fatalf("expected OpenAI Responses trailing developer folded into user turn without polluting SystemPrompt, got last=%q sys=%q", reqResp.LastUserText, reqResp.SystemPrompt)
 	}
 
 	// 2. End-to-end Claude Code 2.1.347 multi-turn flow:
@@ -5282,5 +5332,662 @@ echo "fake_third_attempt_token"
 	_, failErr := mgr.obtainPiBearerToken(t.Context(), failBin, tmp, accProxy, "http://127.0.0.1:2260")
 	if failErr == nil || !strings.Contains(failErr.Error(), "Failed to resolve credential") || !strings.Contains(failErr.Error(), "OAuth 令牌刷新失败") {
 		t.Fatalf("expected diagnostic hint on exhausted Failed to resolve credential, got %v", failErr)
+	}
+}
+
+func TestPiUltraV295PoisonedCancelEvictionAndReusedStartupRespawn(t *testing.T) {
+	origCancelThresh := piCancelStalledEvictThreshold
+	origLocalRPC := piLocalRPCHandshakeTimeout
+	origPeek := piPreStreamPeekMaxWait
+	piCancelStalledEvictThreshold = 120 * time.Millisecond
+	piLocalRPCHandshakeTimeout = 160 * time.Millisecond
+	piPreStreamPeekMaxWait = 60 * time.Millisecond
+	t.Cleanup(func() {
+		piCancelStalledEvictThreshold = origCancelThresh
+		piLocalRPCHandshakeTimeout = origLocalRPC
+		piPreStreamPeekMaxWait = origPeek
+	})
+
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	gwHandler := gs.GatewayOnlyHandler()
+
+	tr := true
+	fl := false
+	acc, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{
+		ID:            "acc-zombie",
+		Label:         "Zombie Guard Account",
+		Enabled:       &tr,
+		UseDefaultDir: &fl,
+	})
+	if err != nil {
+		t.Fatalf("upsert acc-zombie: %v", err)
+	}
+	accDir := acc.AgentDir
+	markFakePiAccountReady(t, mgr, "acc-zombie")
+
+	latestTurnForSession := func(sess string) *PiUltraTurnRecord {
+		payload := mgr.BuildDashboardPayload(false)
+		recent, _ := payload["recentTurns"].([]PiUltraTurnRecord)
+		for i := range recent {
+			if recent[i].SessionKey == sess {
+				return &recent[i]
+			}
+		}
+		return nil
+	}
+
+	// 1. Mid-stream client cancel (ttftMs > 0) MUST immediately evict & terminate the worker even
+	// when its RPC loop responds cleanly to abort + agent_settled (exact REQ #562 regression).
+	{
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		raw1, _ := json.Marshal(map[string]any{
+			"model":  "pi-ultra/gemini-4-carbon",
+			"stream": true,
+			"messages": []map[string]any{
+				{"role": "user", "content": "TRIGGER_MIDSTREAM_STALL_SETTLE_ON_ABORT"},
+			},
+		})
+		req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(raw1)).WithContext(ctx1)
+		req1.Header.Set("Content-Type", "application/json")
+		req1.Header.Set("X-Agy-Pi-Account", "acc-zombie")
+		req1.Header.Set("X-Session-Id", "sess-midstream-evict")
+		rec1 := httptest.NewRecorder()
+		go func() {
+			deadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(deadline) {
+				mgr.mu.RLock()
+				pool := mgr.pool
+				mgr.mu.RUnlock()
+				if pool != nil {
+					pool.mu.Lock()
+					var emitted bool
+					for _, w := range pool.workers {
+						if w.sessionKey == "sess-midstream-evict" {
+							w.mu.Lock()
+							if w.activeTurn != nil && w.activeTurn.HasEmittedOutput() {
+								emitted = true
+							}
+							w.mu.Unlock()
+						}
+					}
+					pool.mu.Unlock()
+					if emitted {
+						time.Sleep(20 * time.Millisecond)
+						cancel1()
+						return
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			cancel1()
+		}()
+		gwHandler.ServeHTTP(rec1, req1)
+
+		recTurn1 := latestTurnForSession("sess-midstream-evict")
+		if recTurn1 == nil || recTurn1.StopReason != "client_canceled" || recTurn1.HTTPStatus != 499 || recTurn1.WorkerID == "" {
+			t.Fatalf("expected 499 client_canceled telemetry turn, got %+v", recTurn1)
+		}
+		poisonedWorkerID := recTurn1.WorkerID
+
+		// Next turn on the exact same session MUST spawn a fresh workerId != poisonedWorkerID!
+		raw2, _ := json.Marshal(map[string]any{
+			"model":  "pi-ultra/gemini-4-carbon",
+			"stream": false,
+			"messages": []map[string]any{
+				{"role": "user", "content": "hello after midstream cancel"},
+			},
+		})
+		req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(raw2))
+		req2.Header.Set("Content-Type", "application/json")
+		req2.Header.Set("X-Agy-Pi-Account", "acc-zombie")
+		req2.Header.Set("X-Session-Id", "sess-midstream-evict")
+		rec2 := httptest.NewRecorder()
+		gwHandler.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "hello after midstream cancel") {
+			t.Fatalf("expected HTTP 200 after midstream-cancel worker eviction, got %d body=%s", rec2.Code, rec2.Body.String())
+		}
+		recTurn2 := latestTurnForSession("sess-midstream-evict")
+		if recTurn2 == nil || recTurn2.WorkerID == poisonedWorkerID {
+			t.Fatalf("expected poisoned mid-stream worker %q to be evicted and replaced, got %+v", poisonedWorkerID, recTurn2)
+		}
+	}
+
+	// 2. Pre-token stalled cancel (firstStepStartMs == 0, ttftMs == 0) after >= threshold MUST evict worker.
+	{
+		ctxS, cancelS := context.WithCancel(t.Context())
+		defer cancelS()
+		rawS, _ := json.Marshal(map[string]any{
+			"model":  "pi-ultra/gemini-4-carbon",
+			"stream": true,
+			"messages": []map[string]any{
+				{"role": "user", "content": "TRIGGER_STALLED_PRE_TOKEN_SETTLE_ON_ABORT"},
+			},
+		})
+		reqS := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(rawS)).WithContext(ctxS)
+		reqS.Header.Set("Content-Type", "application/json")
+		reqS.Header.Set("X-Agy-Pi-Account", "acc-zombie")
+		reqS.Header.Set("X-Session-Id", "sess-stalled-evict")
+		recS := httptest.NewRecorder()
+		go func() {
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				mgr.mu.RLock()
+				pool := mgr.pool
+				mgr.mu.RUnlock()
+				if pool != nil {
+					pool.mu.Lock()
+					var active bool
+					for _, w := range pool.workers {
+						if w.sessionKey == "sess-stalled-evict" {
+							w.mu.Lock()
+							if w.activeTurn != nil {
+								active = true
+							}
+							w.mu.Unlock()
+						}
+					}
+					pool.mu.Unlock()
+					if active {
+						time.Sleep(piCancelStalledEvictThreshold + 40*time.Millisecond)
+						cancelS()
+						return
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+			cancelS()
+		}()
+		gwHandler.ServeHTTP(recS, reqS)
+
+		stalledTurn := latestTurnForSession("sess-stalled-evict")
+		if stalledTurn == nil || stalledTurn.StopReason != "client_canceled" || stalledTurn.WorkerID == "" {
+			t.Fatalf("expected stalled 499 turn, got %+v", stalledTurn)
+		}
+		mgr.mu.RLock()
+		pool := mgr.pool
+		mgr.mu.RUnlock()
+		pool.mu.Lock()
+		_, stillInPool := pool.workers[stalledTurn.WorkerID]
+		pool.mu.Unlock()
+		if stillInPool {
+			t.Fatalf("expected stalled pre-token worker %q to be evicted immediately on cancel", stalledTurn.WorkerID)
+		}
+	}
+
+	// 3. Reused worker whose local JSON-RPC StartTurn hangs MUST evict and respawn in-place on
+	// the EXACT SAME account without hopping accounts (even with a peer account and StickySession=false).
+	{
+		if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{
+			ID:            "acc-peer-decoy",
+			Label:         "Peer Decoy Account",
+			Enabled:       &tr,
+			UseDefaultDir: &fl,
+		}); err != nil {
+			t.Fatalf("upsert acc-peer-decoy: %v", err)
+		}
+		markFakePiAccountReady(t, mgr, "acc-peer-decoy")
+
+		rawWarm, _ := json.Marshal(map[string]any{
+			"model":  "pi-ultra/gemini-4-carbon",
+			"stream": true,
+			"messages": []map[string]any{
+				{"role": "user", "content": "turn1-seed"},
+			},
+		})
+		reqWarm := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(rawWarm))
+		reqWarm.Header.Set("Content-Type", "application/json")
+		reqWarm.Header.Set("X-Agy-Pi-Account", "acc-zombie")
+		reqWarm.Header.Set("X-Session-Id", "sess-rpc-respawn")
+		recWarm := httptest.NewRecorder()
+		gwHandler.ServeHTTP(recWarm, reqWarm)
+		if recWarm.Code != http.StatusOK {
+			t.Fatalf("turn1 seed failed: %d %s", recWarm.Code, recWarm.Body.String())
+		}
+		warmTurn := latestTurnForSession("sess-rpc-respawn")
+		if warmTurn == nil || warmTurn.WorkerID == "" {
+			t.Fatalf("missing turn1 telemetry")
+		}
+		wedgedID := warmTurn.WorkerID
+
+		// Arm the existing reused worker to hang on its next local JSON-RPC command (new_session/prompt).
+		if err := os.WriteFile(filepath.Join(accDir, "wedge_rpc_handshake_once"), []byte("1"), 0600); err != nil {
+			t.Fatalf("write wedge_rpc_handshake_once: %v", err)
+		}
+		rawInj, _ := json.Marshal(map[string]any{
+			"model":  "pi-ultra/gemini-4-carbon",
+			"stream": true,
+			"messages": []map[string]any{
+				{"role": "user", "content": "turn1-seed"},
+				{"role": "assistant", "content": "divergent-edited-assistant-history"},
+				{"role": "user", "content": "turn2-must-respawn-same-account"},
+			},
+		})
+		reqInj := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(rawInj))
+		reqInj.Header.Set("Content-Type", "application/json")
+		reqInj.Header.Set("X-Agy-Pi-Account", "acc-zombie")
+		reqInj.Header.Set("X-Session-Id", "sess-rpc-respawn")
+		recInj := httptest.NewRecorder()
+		gwHandler.ServeHTTP(recInj, reqInj)
+		if recInj.Code != http.StatusOK || !strings.Contains(recInj.Body.String(), "turn2-must-respawn-same-account") {
+			t.Fatalf("expected transparent same-account respawn HTTP 200 on hung local RPC, got %d body=%s", recInj.Code, recInj.Body.String())
+		}
+		if gotAcc := recInj.Header().Get("X-Agy-Pi-Account"); gotAcc != "acc-zombie" {
+			t.Fatalf("expected respawn to stay pinned to acc-zombie, got %q", gotAcc)
+		}
+		respawnedTurn := latestTurnForSession("sess-rpc-respawn")
+		if respawnedTurn == nil || respawnedTurn.WorkerID == wedgedID || respawnedTurn.AccountID != "acc-zombie" {
+			t.Fatalf("expected fresh respawned worker on acc-zombie != %q, got %+v", wedgedID, respawnedTurn)
+		}
+	}
+
+	// 4. Slow-prefill parked_resume (> piPreStreamPeekMaxWait) MUST unconditionally flush `: ping\n\n`
+	// keepalive on time AND keep the exact same warm workerId without any false-positive respawn!
+	{
+		toolsDef := []map[string]any{{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "lookup_chapter",
+				"description": "Lookup chapter",
+				"parameters":  map[string]any{"type": "object", "properties": map[string]any{"key": map[string]any{"type": "string"}}},
+			},
+		}}
+		rawT1, _ := json.Marshal(map[string]any{
+			"model":  "pi-ultra/gemini-4-carbon",
+			"stream": false,
+			"tools":  toolsDef,
+			"messages": []map[string]any{
+				{"role": "user", "content": "TRIGGER_TOOL"},
+			},
+		})
+		reqT1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(rawT1))
+		reqT1.Header.Set("Content-Type", "application/json")
+		reqT1.Header.Set("X-Agy-Pi-Account", "acc-zombie")
+		reqT1.Header.Set("X-Session-Id", "sess-slow-parked-keepalive")
+		recT1 := httptest.NewRecorder()
+		gwHandler.ServeHTTP(recT1, reqT1)
+		if recT1.Code != http.StatusOK || !strings.Contains(recT1.Body.String(), "call_fake_park_1") {
+			t.Fatalf("tool park turn1 failed: %d %s", recT1.Code, recT1.Body.String())
+		}
+		parkedTurn1 := latestTurnForSession("sess-slow-parked-keepalive")
+		if parkedTurn1 == nil || parkedTurn1.WorkerID == "" {
+			t.Fatalf("missing parked turn1 telemetry")
+		}
+		warmParkedID := parkedTurn1.WorkerID
+
+		if err := os.WriteFile(filepath.Join(accDir, "slow_prefill_parked_once"), []byte("1"), 0600); err != nil {
+			t.Fatalf("write slow_prefill_parked_once: %v", err)
+		}
+		rawT2, _ := json.Marshal(map[string]any{
+			"model":  "pi-ultra/gemini-4-carbon",
+			"stream": true,
+			"tools":  toolsDef,
+			"messages": []map[string]any{
+				{"role": "user", "content": "TRIGGER_TOOL"},
+				{
+					"role": "assistant",
+					"tool_calls": []map[string]any{{
+						"id":   "call_fake_park_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "lookup_chapter",
+							"arguments": `{"key":"alpha"}`,
+						},
+					}},
+				},
+				{
+					"role":         "tool",
+					"tool_call_id": "call_fake_park_1",
+					"content":      "CHAPTER_OK_SLOW_PREFILL",
+				},
+			},
+		})
+		reqT2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(rawT2))
+		reqT2.Header.Set("Content-Type", "application/json")
+		reqT2.Header.Set("X-Agy-Pi-Account", "acc-zombie")
+		reqT2.Header.Set("X-Session-Id", "sess-slow-parked-keepalive")
+		recT2 := httptest.NewRecorder()
+		gwHandler.ServeHTTP(recT2, reqT2)
+		bodyT2 := recT2.Body.String()
+		if recT2.Code != http.StatusOK || !strings.Contains(bodyT2, ": ping\n\n") || !strings.Contains(bodyT2, "RESUMED:CHAPTER_OK_SLOW_PREFILL") {
+			t.Fatalf("expected slow-prefill parked_resume to emit SSE keepalive and finish on same worker, got %d body=%s", recT2.Code, bodyT2)
+		}
+		parkedTurn2 := latestTurnForSession("sess-slow-parked-keepalive")
+		if parkedTurn2 == nil || parkedTurn2.WorkerID != warmParkedID {
+			t.Fatalf("expected slow-prefill parked_resume to preserve warm workerId %q (no false-positive respawn), got %+v", warmParkedID, parkedTurn2)
+		}
+	}
+}
+
+func TestPiUltraV295OpenAIParseMidSystemAndTrailingUserParkedResume(t *testing.T) {
+	sel, ok := ResolvePiUltraModel("pi-ultra/gemini-4-carbon")
+	if !ok {
+		t.Fatalf("failed to resolve model")
+	}
+
+	// 1. OpenAI Chat: leading system stays in SystemPrompt; mid-conversation system/developer
+	// folds into adjacent user/toolResult or pendingSys without mutating SystemPrompt;
+	// trailing pure-text user after tool preserves TrailingToolResults.
+	{
+		body := map[string]any{
+			"messages": []any{
+				map[string]any{"role": "system", "content": "STATIC_SYS_PREFIX"},
+				map[string]any{"role": "user", "content": "first question"},
+				map[string]any{"role": "system", "content": "MID_HOOK_AFTER_USER"},
+				map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{
+						map[string]any{
+							"id":   "tc_chat_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "read_doc",
+								"arguments": `{"id":"1"}`,
+							},
+						},
+					},
+				},
+				map[string]any{"role": "developer", "content": "DEV_BETWEEN_ASST_AND_TOOL"},
+				map[string]any{"role": "tool", "tool_call_id": "tc_chat_1", "content": "TOOL_BODY"},
+				map[string]any{"role": "system", "content": "HOOK_AFTER_TOOL"},
+				map[string]any{"role": "user", "content": "<system-reminder>FOLLOW_UP_NOTE</system-reminder>"},
+				map[string]any{"role": "system", "content": "TRAILING_SYS_AFTER_USER"},
+			},
+		}
+		req := &piNormalizedRequest{Selection: sel}
+		parseOpenAIChatForPi(body, req)
+		if req.SystemPrompt != "STATIC_SYS_PREFIX" {
+			t.Fatalf("expected static SystemPrompt unaffected by mid-convo system/developer, got %q", req.SystemPrompt)
+		}
+		if len(req.TrailingToolResults) != 1 || req.TrailingToolResults[0].ToolCallID != "tc_chat_1" {
+			t.Fatalf("expected preserved TrailingToolResults, got %+v", req.TrailingToolResults)
+		}
+		trTxt := req.TrailingToolResults[0].Text
+		for _, want := range []string{"TOOL_BODY", "DEV_BETWEEN_ASST_AND_TOOL", "HOOK_AFTER_TOOL", "FOLLOW_UP_NOTE", "TRAILING_SYS_AFTER_USER"} {
+			if !strings.Contains(trTxt, want) {
+				t.Fatalf("expected TrailingToolResults[0].Text to contain %q, got %q", want, trTxt)
+			}
+		}
+		if !strings.Contains(req.LastUserText, "FOLLOW_UP_NOTE") || !strings.Contains(req.LastUserText, "TRAILING_SYS_AFTER_USER") {
+			t.Fatalf("expected LastUserText to carry trailing note + trailing system, got %q", req.LastUserText)
+		}
+		// Ensure PiMessages[toolResult] was NOT mutated with the user note (no aliasing).
+		var foundToolMsg map[string]any
+		for _, m := range req.PiMessages {
+			if m["role"] == "toolResult" {
+				foundToolMsg = m
+				break
+			}
+		}
+		if foundToolMsg == nil {
+			t.Fatalf("missing toolResult in PiMessages")
+		}
+		toolRaw, _ := json.Marshal(foundToolMsg["content"])
+		if strings.Contains(string(toolRaw), "FOLLOW_UP_NOTE") {
+			t.Fatalf("toolResult in PiMessages must not alias trailing user note: %s", string(toolRaw))
+		}
+	}
+
+	// 2. OpenAI Chat edge cases: all-system, trailing assistant->system, tool->image user clears TrailingToolResults.
+	{
+		reqAllSys := &piNormalizedRequest{Selection: sel}
+		parseOpenAIChatForPi(map[string]any{
+			"messages": []any{
+				map[string]any{"role": "system", "content": "ONLY_SYS"},
+			},
+		}, reqAllSys)
+		if len(reqAllSys.PiMessages) != 1 || reqAllSys.LastUserText != "ONLY_SYS" {
+			t.Fatalf("all-system chat failed: msgs=%d last=%q", len(reqAllSys.PiMessages), reqAllSys.LastUserText)
+		}
+
+		reqTailSys := &piNormalizedRequest{Selection: sel}
+		parseOpenAIChatForPi(map[string]any{
+			"messages": []any{
+				map[string]any{"role": "user", "content": "hi"},
+				map[string]any{"role": "assistant", "content": "hello"},
+				map[string]any{"role": "developer", "content": "CONTINUE_NOW"},
+			},
+		}, reqTailSys)
+		if reqTailSys.SystemPrompt != "" || reqTailSys.LastUserText != "CONTINUE_NOW" || len(reqTailSys.PiMessages) != 3 {
+			t.Fatalf("assistant->developer tail failed: sys=%q last=%q msgs=%d", reqTailSys.SystemPrompt, reqTailSys.LastUserText, len(reqTailSys.PiMessages))
+		}
+
+		reqImg := &piNormalizedRequest{Selection: sel}
+		b64 := base64.StdEncoding.EncodeToString([]byte("fakepng"))
+		parseOpenAIChatForPi(map[string]any{
+			"messages": []any{
+				map[string]any{"role": "user", "content": "check"},
+				map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{
+						map[string]any{"id": "tc_img", "type": "function", "function": map[string]any{"name": "shot", "arguments": `{}`}},
+					},
+				},
+				map[string]any{"role": "tool", "tool_call_id": "tc_img", "content": "ok"},
+				map[string]any{
+					"role": "user",
+					"content": []any{
+						map[string]any{"type": "text", "text": "see image"},
+						map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + b64}},
+					},
+				},
+			},
+		}, reqImg)
+		if len(reqImg.TrailingToolResults) != 0 {
+			t.Fatalf("expected image user after tool to clear TrailingToolResults, got %+v", reqImg.TrailingToolResults)
+		}
+	}
+
+	// 3. OpenAI Responses: mid-conversation developer, empty item_reference, and trailing user note preserve parked_resume.
+	{
+		body := map[string]any{
+			"instructions": "RESP_TOP_SYS",
+			"input": []any{
+				map[string]any{"role": "developer", "content": "RESP_LEAD_DEV"},
+				map[string]any{"role": "user", "content": "start"},
+				map[string]any{"type": "function_call", "call_id": "fc_resp_1", "name": "lookup", "arguments": `{"k":"v"}`},
+				map[string]any{"role": "developer", "content": "RESP_DEV_BEFORE_OUT"},
+				map[string]any{"type": "function_call_output", "call_id": "fc_resp_1", "output": "RESP_TOOL_OUT"},
+				map[string]any{"type": "item_reference", "id": "rs_empty_meta"},
+				map[string]any{"role": "user", "content": "RESP_USER_REMINDER"},
+			},
+		}
+		req := &piNormalizedRequest{Selection: sel}
+		parseOpenAIResponsesForPi(body, req)
+		if req.SystemPrompt != "RESP_TOP_SYS\n\nRESP_LEAD_DEV" {
+			t.Fatalf("expected leading instructions+developer only in SystemPrompt, got %q", req.SystemPrompt)
+		}
+		if len(req.TrailingToolResults) != 1 || req.TrailingToolResults[0].ToolCallID != "fc_resp_1" {
+			t.Fatalf("expected Responses TrailingToolResults preserved, got %+v", req.TrailingToolResults)
+		}
+		trTxt := req.TrailingToolResults[0].Text
+		if !strings.Contains(trTxt, "RESP_TOOL_OUT") || !strings.Contains(trTxt, "RESP_DEV_BEFORE_OUT") || !strings.Contains(trTxt, "RESP_USER_REMINDER") {
+			t.Fatalf("unexpected Responses folded tool text: %q", trTxt)
+		}
+	}
+
+	// 4. End-to-end parked_resume hit on OpenAI Chat when trailing user reminder follows tool result,
+	// followed by warm_reuse anchor consistency on the next user turn.
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	gwHandler := gs.GatewayOnlyHandler()
+	tr, fl := true, false
+	if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "acc-park-chat", Enabled: &tr, UseDefaultDir: &fl}); err != nil {
+		t.Fatalf("upsert acc-park-chat: %v", err)
+	}
+	markFakePiAccountReady(t, mgr, "acc-park-chat")
+
+	toolsDef := []map[string]any{{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "lookup_note",
+			"description": "Lookup note",
+			"parameters":  map[string]any{"type": "object", "properties": map[string]any{"key": map[string]any{"type": "string"}}},
+		},
+	}}
+	raw1, _ := json.Marshal(map[string]any{
+		"model":    "pi-ultra/gemini-4-carbon",
+		"stream":   false,
+		"tools":    toolsDef,
+		"messages": []map[string]any{{"role": "user", "content": "TRIGGER_TOOL"}},
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(raw1))
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("X-Agy-Pi-Account", "acc-park-chat")
+	req1.Header.Set("X-Session-Id", "sess-chat-trailing-user")
+	rec1 := httptest.NewRecorder()
+	gwHandler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "call_fake_park_1") {
+		t.Fatalf("turn1 failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	raw2, _ := json.Marshal(map[string]any{
+		"model":  "pi-ultra/gemini-4-carbon",
+		"stream": false,
+		"tools":  toolsDef,
+		"messages": []map[string]any{
+			{"role": "user", "content": "TRIGGER_TOOL"},
+			{
+				"role": "assistant",
+				"tool_calls": []map[string]any{{
+					"id":   "call_fake_park_1",
+					"type": "function",
+					"function": map[string]any{
+						"name":      "lookup_note",
+						"arguments": `{"key":"alpha"}`,
+					},
+				}},
+			},
+			{"role": "tool", "tool_call_id": "call_fake_park_1", "content": "PARKED_TOOL_VAL"},
+			{"role": "user", "content": "TRAILING_REMINDER_TEXT"},
+		},
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(raw2))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("X-Agy-Pi-Account", "acc-park-chat")
+	req2.Header.Set("X-Session-Id", "sess-chat-trailing-user")
+	rec2 := httptest.NewRecorder()
+	gwHandler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "RESUMED:PARKED_TOOL_VAL") || !strings.Contains(rec2.Body.String(), "TRAILING_REMINDER_TEXT") {
+		t.Fatalf("expected parked_resume with folded trailing user note, got %d body=%s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestPiUltraV295AntiCorrelationAndPi1120Auth(t *testing.T) {
+	gs, mgr, _ := setupIsolatedPiUltraTestEnv(t)
+	gwHandler := gs.GatewayOnlyHandler()
+	tr, fl := true, false
+	if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "default", Enabled: &fl}); err != nil {
+		t.Fatalf("disable default: %v", err)
+	}
+	accA, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "acc-a", Enabled: &tr, UseDefaultDir: &fl})
+	if err != nil {
+		t.Fatalf("upsert acc-a: %v", err)
+	}
+	if _, err := mgr.UpsertAccountEx(PiUltraAccountUpsertInput{ID: "acc-b", Enabled: &tr, UseDefaultDir: &fl}); err != nil {
+		t.Fatalf("upsert acc-b: %v", err)
+	}
+	markFakePiAccountReady(t, mgr, "acc-a")
+	markFakePiAccountReady(t, mgr, "acc-b")
+
+	// 1. body.user="closure-retry-*" MUST NOT hijack SessionKey away from deriveFallbackPiSessionKey.
+	reqDummy := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", nil)
+	if sid := extractPiSessionKey(reqDummy, map[string]any{"user": "closure-retry-abc123"}); sid != "" {
+		t.Fatalf("expected closure-retry-* user field to be ignored for session key, got %q", sid)
+	}
+
+	// 2. TouchStickyKey keeps parked_resume sessions alive in stickyLRU.
+	mgr.TouchStickyKey("scope1", "sess-touch-1", "acc-a", "pi-ultra/gemini-4-carbon")
+	mgr.stickyMu.Lock()
+	node, hit := mgr.stickyLRU.getFresh("scope1\x00sess-touch-1", time.Now(), piUltraStickyTTL)
+	mgr.stickyMu.Unlock()
+	if !hit || node == nil || node.accountID != "acc-a" {
+		t.Fatalf("expected TouchStickyKey to pin sess-touch-1 -> acc-a, hit=%v node=%+v", hit, node)
+	}
+	if piUltraStickyTTL < 6*time.Hour {
+		t.Fatalf("expected piUltraStickyTTL >= 6h, got %v", piUltraStickyTTL)
+	}
+
+	// 3. Multi-turn established conversation hitting 503 high demand MUST NOT failover across
+	// accounts or clear sticky binding, and subsequent retry stays on acc-a despite 30s 503 cooldown.
+	rawSeed, _ := json.Marshal(map[string]any{
+		"model":  "pi-ultra/gemini-4-neon",
+		"stream": false,
+		"messages": []map[string]any{
+			{"role": "user", "content": "turn 1 on acc-a"},
+		},
+	})
+	rSeed := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(rawSeed))
+	rSeed.Header.Set("Content-Type", "application/json")
+	rSeed.Header.Set("X-Session-Id", "sess-no-503-hop")
+	wSeed := httptest.NewRecorder()
+	gwHandler.ServeHTTP(wSeed, rSeed)
+	if wSeed.Code != http.StatusOK {
+		t.Fatalf("seed turn failed: %d %s", wSeed.Code, wSeed.Body.String())
+	}
+	pinnedAcc := wSeed.Header().Get("X-Agy-Pi-Account")
+	if pinnedAcc == "" {
+		t.Fatalf("missing X-Agy-Pi-Account on seed turn")
+	}
+	pinnedDir := accA.AgentDir
+	if pinnedAcc != "acc-a" {
+		mgr.mu.RLock()
+		pinnedDir = mgr.accounts[pinnedAcc].AgentDir
+		mgr.mu.RUnlock()
+	}
+
+	// Arm 503 high demand on pinnedAcc and send an established multi-turn request (3 messages).
+	fail503Path := filepath.Join(pinnedDir, "fail_503")
+	if err := os.WriteFile(fail503Path, []byte("1"), 0600); err != nil {
+		t.Fatalf("write fail_503: %v", err)
+	}
+	rawMulti, _ := json.Marshal(map[string]any{
+		"model":  "pi-ultra/gemini-4-neon",
+		"stream": false,
+		"messages": []map[string]any{
+			{"role": "user", "content": "turn 1 on acc-a"},
+			{"role": "assistant", "content": "reply 1"},
+			{"role": "user", "content": "turn 2 must not hop accounts on 503"},
+		},
+	})
+	r503 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(rawMulti))
+	r503.Header.Set("Content-Type", "application/json")
+	r503.Header.Set("X-Session-Id", "sess-no-503-hop")
+	w503 := httptest.NewRecorder()
+	gwHandler.ServeHTTP(w503, r503)
+	if w503.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected established multi-turn 503 to NOT failover across accounts, got %d acc=%s body=%s", w503.Code, w503.Header().Get("X-Agy-Pi-Account"), w503.Body.String())
+	}
+	if gotAcc := w503.Header().Get("X-Agy-Pi-Account"); gotAcc != pinnedAcc {
+		t.Fatalf("expected 503 to report pinned account %q, got %q", pinnedAcc, gotAcc)
+	}
+
+	// Remove transient 503 and retry immediately (while 30s upstream_overloaded_503 cooldown is still active):
+	// established session MUST stay pinned to pinnedAcc instead of hopping to the peer!
+	_ = os.Remove(fail503Path)
+	rRetry := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18890/v1/chat/completions", bytes.NewReader(rawMulti))
+	rRetry.Header.Set("Content-Type", "application/json")
+	rRetry.Header.Set("X-Session-Id", "sess-no-503-hop")
+	wRetry := httptest.NewRecorder()
+	gwHandler.ServeHTTP(wRetry, rRetry)
+	if wRetry.Code != http.StatusOK || wRetry.Header().Get("X-Agy-Pi-Account") != pinnedAcc {
+		t.Fatalf("expected immediate retry of established session to stay pinned to %q (200 OK), got %d acc=%q body=%s", pinnedAcc, wRetry.Code, wRetry.Header().Get("X-Agy-Pi-Account"), wRetry.Body.String())
+	}
+
+	// 4. pi 1.12.0 auth-expired wording classification ("Please sign in again", "Use /login", "No API key found for").
+	for _, msg := range []string{
+		"403 Caller lacks scope. Please sign in again.",
+		"No API key found for google-ai-ultra.\n\nUse /login to log into a provider.",
+		"No credentials for provider: google-ai-ultra",
+	} {
+		markFakePiAccountReady(t, mgr, "acc-b")
+		status, errType, _, noRetry := mgr.RecordFailure("acc-b", "", msg)
+		if status != http.StatusUnauthorized || errType != "authentication_error" || !noRetry {
+			t.Fatalf("RecordFailure(%q) = (%d, %q, noRetry=%v), want (401, authentication_error, true)", msg, status, errType, noRetry)
+		}
+		mgr.mu.RLock()
+		authSt := mgr.accounts["acc-b"].AuthStatus
+		mgr.mu.RUnlock()
+		if authSt != "invalid" {
+			t.Fatalf("expected acc-b AuthStatus=invalid after %q, got %q", msg, authSt)
+		}
 	}
 }

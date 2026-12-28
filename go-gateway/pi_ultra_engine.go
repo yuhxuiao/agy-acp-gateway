@@ -434,6 +434,7 @@ func (p *PiUltraWorkerPool) EvictWorker(w *PiUltraWorker, reason string) {
 	}
 	p.mu.Unlock()
 	if !removed {
+		go w.Close()
 		return
 	}
 	w.mu.Lock()
@@ -536,6 +537,11 @@ func (p *PiUltraWorkerPool) FindParkedWorker(toolCallIDs []string, callerScope, 
 
 // AcquireWorker returns an existing warm idle worker for (accountID, callerScope, sessionKey, convRootHash, upstreamModel) or spawns a new one.
 func (p *PiUltraWorkerPool) AcquireWorker(ctx context.Context, acc *PiUltraAccount, proxyURL, callerScope, sessionKey, convRootHash, upstreamModel, thinking string) (*PiUltraWorker, bool, error) {
+	return p.AcquireWorkerOpts(ctx, acc, proxyURL, callerScope, sessionKey, convRootHash, upstreamModel, thinking, false)
+}
+
+// AcquireWorkerOpts behaves like AcquireWorker, except when forceFresh is true it bypasses warm session reuse and always spawns a brand-new worker.
+func (p *PiUltraWorkerPool) AcquireWorkerOpts(ctx context.Context, acc *PiUltraAccount, proxyURL, callerScope, sessionKey, convRootHash, upstreamModel, thinking string, forceFresh bool) (*PiUltraWorker, bool, error) {
 	expectedDir := ""
 	if !acc.ImplicitDefault && strings.TrimSpace(acc.AgentDir) != "" && !strings.EqualFold(strings.TrimSpace(acc.AgentDir), "default") {
 		expectedDir = acc.AgentDir
@@ -548,7 +554,7 @@ func (p *PiUltraWorkerPool) AcquireWorker(ctx context.Context, acc *PiUltraAccou
 		return nil, false, err
 	}
 	sk := piSessionCompositeKey(acc.ID, callerScope, sessionKey, convRootHash, upstreamModel)
-	if sessionKey != "" {
+	if !forceFresh && sessionKey != "" {
 		if existing, ok := p.bySession[sk]; ok && existing != nil && existing.proxyURL == proxyURL && existing.agentDir == expectedDir && existing.callerScope == callerScope {
 			existing.mu.Lock()
 			settlingWait := !existing.dead && existing.busy && existing.activeTurn == nil && len(existing.parked) == 0 && existing.settledCh != nil
@@ -922,14 +928,16 @@ func (w *PiUltraWorker) Close() {
 			_ = w.stdin.Close()
 		}
 		w.stdinMu.Unlock()
-		select {
-		case <-w.doneCh:
-		case <-time.After(3 * time.Second):
-			if w.cmd != nil && w.cmd.Process != nil {
-				_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGKILL)
-				_ = w.cmd.Process.Kill()
+		if w.doneCh != nil {
+			select {
+			case <-w.doneCh:
+			case <-time.After(3 * time.Second):
+				if w.cmd != nil && w.cmd.Process != nil {
+					_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGKILL)
+					_ = w.cmd.Process.Kill()
+				}
+				<-w.doneCh
 			}
-			<-w.doneCh
 		}
 	}
 }

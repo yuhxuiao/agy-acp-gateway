@@ -3322,6 +3322,7 @@ func (am *AccountManager) PerformAccountActionEx(req AccountActionRequest) (map[
 			return nil, err
 		}
 		am.ClearStickyForAccount(id)
+		GlobalTelemetryProxy.InvalidateAccount(id)
 		am.ResetRoutingWeights()
 		if isPrimary {
 			if GlobalEngine != nil {

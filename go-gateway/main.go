@@ -180,6 +180,7 @@ func main() {
 		}()
 	}
 	stopWg.Wait()
+	GlobalTelemetryProxy.Close()
 	GlobalStore.Close()
 	FlushLogs()
 }

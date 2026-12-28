@@ -1686,7 +1686,13 @@ def probe_auth_candidates(pool_view=None, from_host=True, allow_monitor_tripped=
         sched = str(a.get("schedState") or ("active" if enabled else "disabled")).strip().lower()
         if not enabled or sched == "disabled" or sched not in ("", "active", "draining"):
             continue
-        tok = TOKEN if is_primary else (DATA / "accounts" / acc_id / ".gemini/antigravity-cli/antigravity-oauth-token")
+        if is_primary:
+            cli_dir = TOKEN.parent
+        else:
+            cli_dir = DATA / "accounts" / acc_id / ".gemini/antigravity-cli"
+        unified_tok = cli_dir / "antigravity-oauth-token-unified"
+        legacy_tok = TOKEN if is_primary else (cli_dir / "antigravity-oauth-token")
+        tok = unified_tok if _is_safe_data_file(unified_tok) else legacy_tok
         if not _is_safe_data_file(tok) or not account_allows_flash(a):
             continue
         tos_marker = (DATA / "tos-tripped") if is_primary else None
@@ -2004,13 +2010,18 @@ def test_container(agy_binary, stage, auth=None, data_dir=None):
                         os.close(fd)
                 run(["docker", "rm", "-f", TEST_CONTAINER], check=False)
                 started_container = True
+                tok_name = tok.name if tok.name in ("antigravity-oauth-token", "antigravity-oauth-token-unified") else "antigravity-oauth-token"
+                tok_mounts = ["-v", f"{tok}:/data/.gemini/antigravity-cli/{tok_name}:ro"]
+                sess_file = tok.parent / "antigravity-oauth-token-unified-session"
+                if tok_name == "antigravity-oauth-token-unified" and _is_safe_data_file(sess_file):
+                    tok_mounts.extend(["-v", f"{sess_file}:/data/.gemini/antigravity-cli/antigravity-oauth-token-unified-session:ro"])
                 run(["docker", "run", "-d", "--name", TEST_CONTAINER,
                      "--memory", "768m", "--memory-swap", "768m", "--cpus", "1.0",
                      "-p", f"127.0.0.1:{TEST_PORT}:18890",
                      "--env-file", env_file, "-e", "AGY_ACP_BIN=/cand/agy-acp-900k", "-e", "AGY_QUOTA_BIN=/cand/agy-acp-900k",
                      "-e", "AGY_MAX_LIVE_WORKERS=1", "-e", "GOMEMLIMIT=128MiB", *extra_docker_args,
                      "-v", f"{agy_binary}:/cand/agy-acp-900k:ro", "-v", f"{data}:/data",
-                     "-v", f"{tok}:/data/.gemini/antigravity-cli/antigravity-oauth-token:ro", IMAGE])
+                     *tok_mounts, IMAGE])
             finally:
                 if created_env:
                     with contextlib.suppress(FileNotFoundError):

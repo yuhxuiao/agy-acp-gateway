@@ -737,6 +737,7 @@ func quotaCmdEnvWithProxy(baseEnv []string, proxy string) []string {
 	if tz, lang := resolvePrimaryAccountLocaleEnv(proxy); tz != "" || lang != "" {
 		env = applyAccountLocaleEnv(env, tz, lang)
 	}
+	env = appendIsolatedXDGAndTmpEnv(env, quotaHome, "")
 	return env
 }
 
@@ -1193,7 +1194,13 @@ func resolveAuthoritativePlanTierFromCredits(binPath string, cmdEnv []string, pu
 	defer cancel()
 	args := append([]string{"-p", "/credits", "--output-format", "json"}, quotaAppDataArgs(pureHome)...)
 	cmd := exec.CommandContext(ctx, binPath, args...)
-	cmd.Env = cmdEnv
+	cmd.Dir = ensureDefaultAgentEmptyCwd()
+	cmd.Env = wrapLeafAgyEnvWithTelemetryProxy(
+		currentProcessAccountID(),
+		lookupEnvSliceValue(cmdEnv, "HTTPS_PROXY"),
+		[]string{pureHome, resolveIsolatedAgyHome(pureHome)},
+		cmdEnv,
+	)
 	configureQuotaSubprocess(cmd)
 	stdoutW := &authPromptAbortWriter{cancel: cancel}
 	stderrW := &authPromptAbortWriter{cancel: cancel}
@@ -1300,6 +1307,132 @@ func InvalidatePrimaryQuotaTierCache(overrideTier string) {
 	dashViewGen = 0
 	dashViewQuotaKey = ""
 	dashStepsCacheMu.Unlock()
+}
+
+const (
+	maxOfficialUsageJSONBytes       = 1 * 1024 * 1024
+	maxOfficialUsageGroups          = 16
+	maxOfficialUsageBucketsPerGroup = 32
+)
+
+func sanitizeOfficialUsageText(raw string, maxRunes int) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r == '\t' || r == '\n' || r == '\r' {
+			b.WriteByte(' ')
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return truncateRunes(strings.TrimSpace(b.String()), maxRunes)
+}
+
+func parseAndValidateOfficialUsageJSON(out []byte) (QuotaSnapshot, error) {
+	if len(out) == 0 {
+		return QuotaSnapshot{}, errors.New("empty /usage output")
+	}
+	if len(out) > maxOfficialUsageJSONBytes {
+		return QuotaSnapshot{}, fmt.Errorf("/usage output exceeds %d byte limit", maxOfficialUsageJSONBytes)
+	}
+	var raw struct {
+		Status  string `json:"status"`
+		Command struct {
+			Name string `json:"name"`
+			Data struct {
+				Description string `json:"description"`
+				Groups      []struct {
+					Name        string `json:"name"`
+					Description string `json:"description"`
+					Buckets     []struct {
+						ID                string   `json:"id"`
+						Name              string   `json:"name"`
+						Description       string   `json:"description"`
+						Window            string   `json:"window"`
+						Disabled          bool     `json:"disabled"`
+						RemainingFraction *float64 `json:"remaining_fraction"`
+						ResetTime         string   `json:"reset_time"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return QuotaSnapshot{}, err
+	}
+	if st := strings.TrimSpace(raw.Status); st != "" && !strings.EqualFold(st, "SUCCESS") && !strings.EqualFold(st, "ok") {
+		return QuotaSnapshot{}, fmt.Errorf("unexpected /usage status %q", sanitizeOfficialUsageText(st, 64))
+	}
+	if cn := strings.TrimSpace(raw.Command.Name); cn != "" && !strings.EqualFold(cn, "usage") {
+		return QuotaSnapshot{}, fmt.Errorf("unexpected /usage command name %q", sanitizeOfficialUsageText(cn, 64))
+	}
+	if len(raw.Command.Data.Groups) > maxOfficialUsageGroups {
+		return QuotaSnapshot{}, fmt.Errorf("/usage groups count %d exceeds limit %d", len(raw.Command.Data.Groups), maxOfficialUsageGroups)
+	}
+
+	groups := make([]QuotaGroup, 0, len(raw.Command.Data.Groups))
+	for _, g := range raw.Command.Data.Groups {
+		if len(g.Buckets) > maxOfficialUsageBucketsPerGroup {
+			return QuotaSnapshot{}, fmt.Errorf("/usage buckets count %d exceeds limit %d", len(g.Buckets), maxOfficialUsageBucketsPerGroup)
+		}
+		gName := sanitizeOfficialUsageText(g.Name, 128)
+		gDesc := sanitizeOfficialUsageText(g.Description, 512)
+		var bkts []QuotaBucket
+		for _, b := range g.Buckets {
+			// Skip disabled, count-only, and agy >= 1.5.28 unavailable buckets whose
+			// remaining_fraction is omitted (nil); truly exhausted buckets emit 0.
+			if b.Disabled || b.RemainingFraction == nil {
+				continue
+			}
+			rem := *b.RemainingFraction
+			if math.IsNaN(rem) || math.IsInf(rem, 0) || rem < -1e-6 || rem > 1.0+1e-6 {
+				return QuotaSnapshot{}, fmt.Errorf("invalid remaining_fraction %v", rem)
+			}
+			if rem < 0 {
+				rem = 0
+			} else if rem > 1 {
+				rem = 1
+			}
+			used := math.Max(0, 1.0-rem)
+			resetTime := sanitizeOfficialUsageText(b.ResetTime, 64)
+			if resetTime != "" {
+				if parsed, err := time.Parse(time.RFC3339Nano, resetTime); err == nil {
+					resetTime = parsed.UTC().Format(time.RFC3339)
+				} else {
+					resetTime = ""
+				}
+			}
+			bkts = append(bkts, QuotaBucket{
+				ID:                sanitizeOfficialUsageText(b.ID, 128),
+				Name:              sanitizeOfficialUsageText(b.Name, 128),
+				Description:       sanitizeOfficialUsageText(b.Description, 512),
+				Window:            sanitizeOfficialUsageText(b.Window, 64),
+				RemainingFraction: rem,
+				UsedFraction:      used,
+				ResetTime:         resetTime,
+			})
+		}
+		if gName == "" {
+			continue
+		}
+		groups = append(groups, QuotaGroup{
+			Name:        gName,
+			Description: gDesc,
+			Buckets:     bkts,
+		})
+	}
+	return QuotaSnapshot{
+		Status:             "ok",
+		UpdatedAt:          time.Now().UTC().Format(time.RFC3339),
+		SummaryDescription: sanitizeOfficialUsageText(raw.Command.Data.Description, 512),
+		Groups:             groups,
+	}, nil
 }
 
 func fetchOfficialQuotaDo() QuotaSnapshot {
@@ -1479,7 +1612,13 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 	stderrW := &authPromptAbortWriter{cancel: cancel}
 	args := buildQuotaUsageCLIArgs(pureHome)
 	cmd := exec.CommandContext(ctx, binPath, args...)
-	cmd.Env = cmdEnv
+	cmd.Dir = ensureDefaultAgentEmptyCwd()
+	cmd.Env = wrapLeafAgyEnvWithTelemetryProxy(
+		currentProcessAccountID(),
+		lookupEnvSliceValue(cmdEnv, "HTTPS_PROXY"),
+		[]string{pureHome, resolveIsolatedAgyHome(pureHome)},
+		cmdEnv,
+	)
 	configureQuotaSubprocess(cmd)
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
@@ -1546,28 +1685,9 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 		return errSnap
 	}
 
-	var raw struct {
-		Command struct {
-			Data struct {
-				Description string `json:"description"`
-				Groups      []struct {
-					Name        string `json:"name"`
-					Description string `json:"description"`
-					Buckets     []struct {
-						ID                string   `json:"id"`
-						Name              string   `json:"name"`
-						Description       string   `json:"description"`
-						Window            string   `json:"window"`
-						Disabled          bool     `json:"disabled"`
-						RemainingFraction *float64 `json:"remaining_fraction"`
-						ResetTime         string   `json:"reset_time"`
-					} `json:"buckets"`
-				} `json:"groups"`
-			} `json:"data"`
-		} `json:"command"`
-	}
-	if err := json.Unmarshal(out, &raw); err != nil {
-		errMsg := "Unparseable /usage output: " + gwcfg.RedactSecretsInString(err.Error())
+	snap, parseErr := parseAndValidateOfficialUsageJSON(out)
+	if parseErr != nil {
+		errMsg := "Unparseable /usage output: " + gwcfg.RedactSecretsInString(parseErr.Error())
 		if snippet := strings.TrimSpace(string(out)); snippet != "" {
 			maxSnip := 160
 			if isVerificationRequiredMessage(snippet) {
@@ -1606,41 +1726,7 @@ func fetchOfficialQuotaDoWithHome(binPath string, cmdEnv []string, pureHome stri
 		lastQuotaErr = &errSnap
 		return errSnap
 	}
-
-	var groups []QuotaGroup
-	for _, g := range raw.Command.Data.Groups {
-		var bkts []QuotaBucket
-		for _, b := range g.Buckets {
-			// Skip disabled, count-only, and agy >= 1.5.28 unavailable buckets whose
-			// remaining_fraction is omitted (nil); truly exhausted buckets emit 0.
-			if b.Disabled || b.RemainingFraction == nil {
-				continue
-			}
-			rem := *b.RemainingFraction
-			used := math.Max(0, 1.0-rem)
-			bkts = append(bkts, QuotaBucket{
-				ID:                b.ID,
-				Name:              b.Name,
-				Description:       b.Description,
-				Window:            b.Window,
-				RemainingFraction: rem,
-				UsedFraction:      used,
-				ResetTime:         b.ResetTime,
-			})
-		}
-		groups = append(groups, QuotaGroup{
-			Name:        g.Name,
-			Description: g.Description,
-			Buckets:     bkts,
-		})
-	}
-
-	snap := QuotaSnapshot{
-		Status:             "ok",
-		UpdatedAt:          time.Now().UTC().Format(time.RFC3339),
-		SummaryDescription: strings.TrimSpace(raw.Command.Data.Description),
-		Groups:             groups,
-	}
+	groups := snap.Groups
 	needBgCredits := false
 	if len(groups) > 0 {
 		if ov := authoritativeAccountPlanTierOverride(); ov != "" {

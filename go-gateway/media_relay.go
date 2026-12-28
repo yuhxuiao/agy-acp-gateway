@@ -1366,6 +1366,8 @@ func ensureMediaRelayHomeForMode(pureHome, agentMode string) (string, error) {
 		forceReplace bool
 	}{
 		{rel: "antigravity-oauth-token", forceReplace: true},
+		{rel: "antigravity-oauth-token-unified", forceReplace: true},
+		{rel: "antigravity-oauth-token-unified-session", forceReplace: true},
 		{rel: "installation_id", forceReplace: true},
 		{rel: filepath.Join("cache", "antigravity-keyring-unavailable"), forceReplace: false},
 	} {

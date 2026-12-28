@@ -64,6 +64,8 @@ type Snapshot struct {
 	CheckpointLosslessRollover      bool
 	CcPromptTooLong400              bool
 	AcpClientInfoMode               string
+	TelemetryProxyMode              string
+	SystemCABundle                  string
 	AllowLegacyCreditsProbe         bool
 	EgressIPDedupGuard              bool
 	UtilityLocalFastpath            bool
@@ -547,6 +549,8 @@ func LoadFromEnv() *Snapshot {
 		CheckpointLosslessRollover:      EnvBool("AGY_CHECKPOINT_LOSSLESS_ROLLOVER", false),
 		CcPromptTooLong400:              EnvBool("AGY_CC_PROMPT_TOO_LONG_400", false),
 		AcpClientInfoMode:               EnvStr("AGY_ACP_CLIENT_INFO_MODE", "omit"),
+		TelemetryProxyMode:              EnvStr("AGY_TELEMETRY_PROXY_MODE", "selective"),
+		SystemCABundle:                  strings.TrimSpace(os.Getenv("AGY_SYSTEM_CA_BUNDLE")),
 		AllowLegacyCreditsProbe:         EnvBool("AGY_ALLOW_LEGACY_CREDITS_PROBE", false),
 		EgressIPDedupGuard:              EnvBool("AGY_EGRESS_IP_DEDUP_GUARD", true),
 		UtilityLocalFastpath:            EnvBool("AGY_UTILITY_LOCAL_FASTPATH", true),
